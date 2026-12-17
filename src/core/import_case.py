@@ -59,6 +59,12 @@ SUPPORTED_SCHEMA_VERSIONS = [1, 2, 3]
 MIN_SCHEMA_VERSION = 1
 MAX_SCHEMA_VERSION = 3
 
+# Packages written before #196 can hold the image files of an evidence under
+# this folder ("Source evidence files"). A case never holds its image, so the
+# import does not write them (they are checked by the validation as every
+# entry of the manifest).
+SOURCE_FILES_FOLDER = "evidence_sources"
+
 # OVERWRITE keeps the case it replaces: its folder is renamed to
 # ``<case folder>.replaced-<UTC time>`` (``-2``, ``-3``, ... if that is taken)
 REPLACED_FOLDER_INFIX = ".replaced-"
@@ -111,6 +117,9 @@ class ImportResult:
         error_message: Error message if failed (None if succeeded)
         replaced_case_path: With OVERWRITE, the folder the replaced case was
             moved to (None if no case was replaced)
+        skipped_source_files: Number of image files of the package that were
+            not imported (entries under ``evidence_sources/`` of a package
+            written before #196)
     """
 
     success: bool
@@ -121,6 +130,7 @@ class ImportResult:
     duration_seconds: float = 0.0
     error_message: Optional[str] = None
     replaced_case_path: Optional[Path] = None
+    skipped_source_files: int = 0
 
 
 def validate_export_package(
@@ -326,6 +336,16 @@ def validate_export_package(
     )
 
     return result
+
+
+def is_source_file_entry(rel_path: str) -> bool:
+    """True for an entry of the image files of an evidence (``evidence_sources/...``).
+
+    Packages of versions before #196 hold the image of an evidence there,
+    when the option Source evidence files was chosen at the export. Import
+    Case does not write these files into the case.
+    """
+    return rel_path.split("/", 1)[0] == SOURCE_FILES_FOLDER
 
 
 def case_folder_name(case_id: object) -> str:
@@ -562,7 +582,9 @@ def import_case(
 
     Extracts case from ZIP to destination directory, applying collision
     strategy if case ID already exists. Updates case metadata to record
-    import provenance.
+    import provenance. The image files that a package written before #196
+    can hold (``evidence_sources/``) are not extracted
+    (``ImportResult.skipped_source_files``).
 
     Security:
         - Validates all paths against zip slip attacks
@@ -626,7 +648,20 @@ def import_case(
         manifest = json.loads(manifest_data.decode("utf-8"))
 
         original_case_id = manifest["case_id"]
-        file_list = manifest.get("file_list", [])
+        # The image files of a package written before #196 are not imported
+        file_list = []
+        skipped_source_files = 0
+        for entry in manifest.get("file_list", []):
+            if is_source_file_entry(entry["rel_path"]):
+                skipped_source_files += 1
+            else:
+                file_list.append(entry)
+        if skipped_source_files:
+            LOGGER.info(
+                "Not imported: %d image file(s) of the package under %s/ "
+                "(a case does not hold its image)",
+                skipped_source_files, SOURCE_FILES_FOLDER,
+            )
 
         # Handle collision
         # The folder of the case is named after the case id of the package;
@@ -857,6 +892,7 @@ def import_case(
             total_size_bytes=total_bytes,
             duration_seconds=duration,
             replaced_case_path=replaced_folder,
+            skipped_source_files=skipped_source_files,
         )
 
         LOGGER.info(

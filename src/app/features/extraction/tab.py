@@ -2473,7 +2473,7 @@ class ExtractionTab(QWidget):
             )
 
         from pathlib import Path
-        from core.evidence_fs import PyEwfTskFS, MountedFS, find_ewf_segments
+        from core.evidence_fs import PyEwfTskFS, MountedFS, find_ewf_segments, is_ewf_first_segment
 
         # Helper to handle dict/object attribute access
         def get_attr(obj, key, default=None):
@@ -2523,7 +2523,7 @@ class ExtractionTab(QWidget):
                 )
 
         # Case 2: E01 image - use PyEwfTskFS
-        if source_path.suffix.lower() in ['.e01', '.e02', '.e03']:
+        if is_ewf_first_segment(source_path):
             try:
                 # Discover all segments (.E01, .E02, .E03, ...)
                 segments = find_ewf_segments(source_path)

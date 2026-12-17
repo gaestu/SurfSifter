@@ -189,6 +189,31 @@ def test_success_records_the_evidence_once(env):
     assert env.window._evidence_log_widgets.get(rows[0][0]) is not None
 
 
+def test_a_file_that_is_not_a_first_segment_is_not_added(env):
+    """Only the first segment of an image (.E01) is added; one message names the others (#196)."""
+    folder = env.images[0].parent
+    others = [folder / name for name in ("Disk Image.E02", "split.001", "disk.dd", "new.Ex01")]
+    for path in others:
+        path.write_bytes(b"not a first segment")
+    env.selected[:] = [others[0], others[1], env.images[0], others[2], others[3]]
+
+    env.window._add_evidence_dialog()
+
+    rows = _new_rows(env)
+    assert [(label, has_partitions) for _, label, has_partitions in rows] == [("Disk Image", 1)]
+    assert [title for title, _ in env.warnings] == ["Not Added"]
+    text = env.warnings[0][1]
+    assert text == (
+        "These files were not added:\n\n"
+        + "\n".join(f"- {path}" for path in others)
+        + "\n\nAn image is added by its first segment (.E01); its other segments (.E02, …) are "
+        "found beside it. Other image formats (raw or split raw such as .dd or .001, Ex01) are not "
+        "supported. A folder is added with Add Folder."
+    )
+    assert env.window.main_tabs.count() == 3
+    assert len(env.file_list_runs) == 1
+
+
 def test_failed_partition_detection_records_the_evidence_once(env):
     def failing_detection(segments):
         raise OSError("cannot read partition table")

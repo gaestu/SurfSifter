@@ -793,51 +793,6 @@ class TestImportResultPath:
         assert result.imported_path is None
 
 
-class TestMultiSegmentE01Export:
-    """Tests for multi-segment E01 evidence export."""
-
-    def test_collect_multi_segment_evidence_single(self, tmp_path: Path):
-        """Test collecting single-segment E01."""
-        from core.export import _collect_multi_segment_evidence
-
-        # Create single E01
-        e01_file = tmp_path / "image.E01"
-        e01_file.write_bytes(b"EWF data")
-
-        segments = _collect_multi_segment_evidence(e01_file, "EV001")
-
-        # Returns list of (source_path, arcname, category) tuples
-        assert len(segments) == 1
-        assert segments[0][0] == e01_file
-        assert "EV001" in segments[0][1]
-
-    def test_collect_multi_segment_evidence_multiple(self, tmp_path: Path):
-        """Test collecting multi-segment E01/E02/E03."""
-        from core.export import _collect_multi_segment_evidence
-
-        # Create multi-segment E01
-        for ext in ["E01", "E02", "E03", "E04"]:
-            (tmp_path / f"image.{ext}").write_bytes(b"EWF segment")
-
-        segments = _collect_multi_segment_evidence(tmp_path / "image.E01", "EV001")
-
-        assert len(segments) == 4
-        assert all(s[0].exists() for s in segments)
-
-    def test_collect_multi_segment_case_insensitive(self, tmp_path: Path):
-        """Test multi-segment collection is case-insensitive."""
-        from core.export import _collect_multi_segment_evidence
-
-        # Create mixed-case segments
-        (tmp_path / "image.E01").write_bytes(b"EWF segment")
-        (tmp_path / "image.e02").write_bytes(b"EWF segment")
-        (tmp_path / "image.E03").write_bytes(b"EWF segment")
-
-        segments = _collect_multi_segment_evidence(tmp_path / "image.E01", "EV001")
-
-        assert len(segments) == 3
-
-
 class TestSQLiteCompanionFiles:
     """Tests for SQLite companion file handling."""
 

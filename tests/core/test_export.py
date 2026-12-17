@@ -109,17 +109,16 @@ def full_case(case_factory) -> Path:
 def test_export_options_defaults():
     """Test ExportOptions has correct defaults."""
     options = ExportOptions()
-    assert options.include_source_evidence is False
     assert options.include_cached_artifacts is False
+    assert options.include_logs is False
+    assert options.include_reports is True
 
 
 def test_export_options_custom():
     """Test ExportOptions with custom values."""
     options = ExportOptions(
-        include_source_evidence=True,
         include_cached_artifacts=True,
     )
-    assert options.include_source_evidence is True
     assert options.include_cached_artifacts is True
 
 

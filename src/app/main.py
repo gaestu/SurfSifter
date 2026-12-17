@@ -2049,14 +2049,22 @@ class MainWindow(QMainWindow):
             self,
             "Select EWF files",
             str(self.case_path),
-            "EWF Images (*.E01 *.e01 *.e0*);;All files (*)",
+            "EWF Images, first segment (*.E01 *.e01);;All files (*)",
         )
         if not files:
             return
 
         added = 0
+        refused: List[Path] = []
         for path_str in files:
             path = Path(path_str)
+
+            # An image is added by its first segment (.E01); its other
+            # segments are found beside it. Nothing opens another file
+            # (issue #196).
+            if not is_first_segment(path):
+                refused.append(path)
+                continue
 
             # The name of the evidence; asked for when the case cannot take
             # the file name or has this image already (issue #157)
@@ -2065,138 +2073,141 @@ class MainWindow(QMainWindow):
                 continue
             tab_title = label if label != path.stem else None
 
-            # Check if E01 file - show partition selection
-            is_ewf = path.suffix.lower() in {'.e01', '.e02', '.e03', '.e04', '.e05',
-                                              '.e06', '.e07', '.e08', '.e09'}
+            # The identity record of the image, for a later Relink Image
+            # (issue #41); read in the detection thread below
+            ewf_info_json: Optional[str] = None
+            # Discover segments and partitions in background thread.
+            # Only the partition detection is inside this try: its except
+            # branch reports a failed detection, and the evidence is then
+            # recorded once, with or without partitions (issue #106).
+            try:
+                ewf_segments = find_ewf_segments(path)
 
-            if is_ewf:
-                # The identity record of the image, for a later Relink Image
-                # (issue #41); read in the detection thread below
-                ewf_info_json: Optional[str] = None
-                # Discover segments and partitions in background thread.
-                # Only the partition detection is inside this try: its except
-                # branch reports a failed detection, and the evidence is then
-                # recorded once, with or without partitions (issue #106).
-                try:
-                    ewf_segments = find_ewf_segments(path)
-
-                    # Show progress dialog during partition detection
-                    progress = QProgressDialog(
-                        "Analyzing E01 image structure...\nThis may take a moment for large images.",
-                        "Cancel",
-                        0, 0,
-                        self
-                    )
-                    progress.setWindowTitle("Detecting Partitions")
-                    progress.setWindowModality(Qt.WindowModal)
-                    progress.setMinimumDuration(500)  # Show after 500ms
-                    progress.setCancelButton(None)  # Can't cancel partition detection
-                    progress.show()
-                    QApplication.processEvents()  # Force immediate display
-
-                    # Run partition detection in thread
-                    from PySide6.QtCore import QThread
-
-                    class PartitionDetectionThread(QThread):
-                        def __init__(self, ewf_segments):
-                            super().__init__()
-                            self.ewf_segments = ewf_segments
-                            self.partitions = None
-                            self.error = None
-                            self.identity = None
-                            self.identity_error = None
-
-                        def run(self):
-                            # Read first: a failed partition detection keeps it
-                            try:
-                                self.identity = read_ewf_identity(self.ewf_segments)
-                            except Exception as e:
-                                self.identity_error = e
-                            try:
-                                self.partitions = list_ewf_partitions(self.ewf_segments)
-                            except Exception as e:
-                                self.error = e
-
-                    detection_thread = PartitionDetectionThread(ewf_segments)
-                    detection_thread.start()
-
-                    # Wait for thread to finish while keeping UI responsive
-                    while detection_thread.isRunning():
-                        QApplication.processEvents()
-                        detection_thread.wait(100)
-
-                    progress.close()
-
-                    if detection_thread.identity is not None:
-                        ewf_info_json = identity_json(detection_thread.identity)
-                    else:
-                        self.logger.warning(
-                            "The image record of %s could not be read (Relink Image will compare "
-                            "less): %s", path, detection_thread.identity_error,
-                        )
-
-                    # Check for errors
-                    if detection_thread.error:
-                        raise detection_thread.error
-
-                    partitions = detection_thread.partitions
-
-                    # Store ALL partitions - user will select which to scan in Disk tab
-                    import json
-                    partition_info_json = json.dumps(partitions)
-
-                except Exception as exc:
-                    self.logger.exception("Failed to detect partitions")
-                    partitions = None
-                    partition_info_json = None
-                    _show_plain_warning(
-                        self,
-                        "Partition Detection Failed",
-                        f"Could not detect partitions: {exc}\n\n"
-                        "The evidence will be added without partition selection."
-                    )
-
-                # Add evidence with all partition data (None after a failed
-                # detection). No specific partition: partition_index=None.
-                evidence_id = self._record_new_evidence(
-                    path, partition_info_json, label=label, ewf_info_json=ewf_info_json
+                # Show progress dialog during partition detection
+                progress = QProgressDialog(
+                    "Analyzing E01 image structure...\nThis may take a moment for large images.",
+                    "Cancel",
+                    0, 0,
+                    self
                 )
-                if evidence_id is None:
-                    continue
-                added += 1
+                progress.setWindowTitle("Detecting Partitions")
+                progress.setWindowModality(Qt.WindowModal)
+                progress.setMinimumDuration(500)  # Show after 500ms
+                progress.setCancelButton(None)  # Can't cancel partition detection
+                progress.show()
+                QApplication.processEvents()  # Force immediate display
 
-                auto_file_list = self.app_config.extraction.auto_generate_file_list
-                extraction_tab = self._open_new_evidence_tab(
-                    evidence_id,
-                    path,
-                    failure_note=(
-                        "Its file list was not generated: run File List from its "
-                        "Extractors tab after opening the case again."
-                        if auto_file_list else ""
-                    ),
-                    tab_title=tab_title,
-                )
-                if extraction_tab is None:
-                    continue
+                # Run partition detection in thread
+                from PySide6.QtCore import QThread
 
-                if partitions is not None:
-                    self.logger.info(
-                        "Added E01 evidence with %d partition(s). Use Disk tab to select which to scan.",
-                        len(partitions)
+                class PartitionDetectionThread(QThread):
+                    def __init__(self, ewf_segments):
+                        super().__init__()
+                        self.ewf_segments = ewf_segments
+                        self.partitions = None
+                        self.error = None
+                        self.identity = None
+                        self.identity_error = None
+
+                    def run(self):
+                        # Read first: a failed partition detection keeps it
+                        try:
+                            self.identity = read_ewf_identity(self.ewf_segments)
+                        except Exception as e:
+                            self.identity_error = e
+                        try:
+                            self.partitions = list_ewf_partitions(self.ewf_segments)
+                        except Exception as e:
+                            self.error = e
+
+                detection_thread = PartitionDetectionThread(ewf_segments)
+                detection_thread.start()
+
+                # Wait for thread to finish while keeping UI responsive
+                while detection_thread.isRunning():
+                    QApplication.processEvents()
+                    detection_thread.wait(100)
+
+                progress.close()
+
+                if detection_thread.identity is not None:
+                    ewf_info_json = identity_json(detection_thread.identity)
+                else:
+                    self.logger.warning(
+                        "The image record of %s could not be read (Relink Image will compare "
+                        "less): %s", path, detection_thread.identity_error,
                     )
 
-                # Auto-generate the file list if enabled, also when the
-                # partition detection above failed (the File List extractor
-                # detects the partitions itself).
-                if auto_file_list:
-                    self._auto_generate_file_list(extraction_tab)
-            else:
-                # Non-E01 file - add directly
-                evidence_id = self._record_new_evidence(path, None, label=label)
-                if evidence_id is None:
-                    continue
-                added += 1
-                self._open_new_evidence_tab(evidence_id, path, tab_title=tab_title)
+                # Check for errors
+                if detection_thread.error:
+                    raise detection_thread.error
+
+                partitions = detection_thread.partitions
+
+                # Store ALL partitions - user will select which to scan in Disk tab
+                import json
+                partition_info_json = json.dumps(partitions)
+
+            except Exception as exc:
+                self.logger.exception("Failed to detect partitions")
+                partitions = None
+                partition_info_json = None
+                _show_plain_warning(
+                    self,
+                    "Partition Detection Failed",
+                    f"Could not detect partitions: {exc}\n\n"
+                    "The evidence will be added without partition selection."
+                )
+
+            # Add evidence with all partition data (None after a failed
+            # detection). No specific partition: partition_index=None.
+            evidence_id = self._record_new_evidence(
+                path, partition_info_json, label=label, ewf_info_json=ewf_info_json
+            )
+            if evidence_id is None:
+                continue
+            added += 1
+
+            auto_file_list = self.app_config.extraction.auto_generate_file_list
+            extraction_tab = self._open_new_evidence_tab(
+                evidence_id,
+                path,
+                failure_note=(
+                    "Its file list was not generated: run File List from its "
+                    "Extractors tab after opening the case again."
+                    if auto_file_list else ""
+                ),
+                tab_title=tab_title,
+            )
+            if extraction_tab is None:
+                continue
+
+            if partitions is not None:
+                self.logger.info(
+                    "Added E01 evidence with %d partition(s). Use Disk tab to select which to scan.",
+                    len(partitions)
+                )
+
+            # Auto-generate the file list if enabled, also when the
+            # partition detection above failed (the File List extractor
+            # detects the partitions itself).
+            if auto_file_list:
+                self._auto_generate_file_list(extraction_tab)
+
+        if refused:
+            self.logger.warning(
+                "Not added, not the first segment of an EWF image (.E01): %s",
+                ", ".join(str(path) for path in refused),
+            )
+            _show_plain_warning(
+                self,
+                "Not Added",
+                "These files were not added:\n\n"
+                + "\n".join(f"- {path}" for path in refused)
+                + "\n\nAn image is added by its first segment (.E01); its other segments "
+                "(.E02, …) are found beside it. Other image formats (raw or split raw such "
+                "as .dd or .001, Ex01) are not supported. A folder is added with Add Folder.",
+            )
 
         self.logger.info("Added %d evidence file(s).", added)
 
@@ -3394,8 +3405,7 @@ class MainWindow(QMainWindow):
 
         evidence_path_str = evidence_data.get("source_path")
         evidence_path = Path(evidence_path_str) if evidence_path_str else None
-        is_ewf = evidence_path and evidence_path.suffix.lower() in {'.e01', '.e02', '.e03', '.e04', '.e05',
-                                                                      '.e06', '.e07', '.e08', '.e09'}
+        is_ewf = evidence_path is not None and is_first_segment(evidence_path)
 
         config_kwargs = {
             "case_root": self.case_path,
@@ -4117,8 +4127,7 @@ class MainWindow(QMainWindow):
         source_path = Path(evidence_data['source_path'])
 
         # Check if it's an E01 file
-        if source_path.suffix.lower() not in {'.e01', '.e02', '.e03', '.e04', '.e05',
-                                               '.e06', '.e07', '.e08', '.e09'}:
+        if not is_first_segment(source_path):
             QMessageBox.information(
                 self,
                 "Not an E01 Image",

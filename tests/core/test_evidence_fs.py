@@ -256,6 +256,123 @@ def test_find_ewf_segments_unusual_extension(tmp_path: Path) -> None:
 
 
 # =============================================================================
+# The segments of an image: the EWF naming in full (#196)
+# =============================================================================
+
+
+def _segment_set(folder: Path, stem: str, extensions: list) -> list:
+    paths = []
+    for extension in extensions:
+        path = folder / f"{stem}{extension}"
+        path.write_bytes(b"")
+        paths.append(path)
+    return paths
+
+
+def _upper_extensions(count: int) -> list:
+    from core.evidence_fs import ewf_segment_extension
+
+    return [ewf_segment_extension(".E01", number) for number in range(1, count + 1)]
+
+
+def test_ewf_segment_extension_follows_the_naming_of_libewf() -> None:
+    from core.evidence_fs import ewf_segment_extension
+
+    assert [ewf_segment_extension(".E01", n) for n in (1, 2, 9, 10, 99)] == [".E01", ".E02", ".E09", ".E10", ".E99"]
+    assert [ewf_segment_extension(".E01", n) for n in (100, 101, 125, 126, 775, 776, 777)] == [
+        ".EAA", ".EAB", ".EAZ", ".EBA", ".EZZ", ".FAA", ".FAB",
+    ]
+    assert [ewf_segment_extension(".e01", n) for n in (99, 100, 776)] == [".e99", ".eaa", ".faa"]
+    # The naming ends with .ZZZ
+    last = 100 + 22 * 26 * 26 - 1
+    assert ewf_segment_extension(".E01", last) == ".ZZZ"
+    assert ewf_segment_extension(".E01", last + 1) is None
+    assert ewf_segment_extension(".e01", last) == ".zzz"
+
+
+def test_a_set_that_runs_past_ezz_is_taken_whole(tmp_path: Path) -> None:
+    # .E01 to .E99, .EAA to .EZZ, .FAA, .FAB: 777 segments
+    expected = _segment_set(tmp_path, "disk", _upper_extensions(777))
+
+    segments = find_ewf_segments(expected[0])
+
+    assert segments == expected
+    assert [path.suffix for path in segments[97:101]] == [".E98", ".E99", ".EAA", ".EAB"]
+    assert [path.suffix for path in segments[-3:]] == [".EZZ", ".FAA", ".FAB"]
+
+
+def test_a_lower_case_set_past_e99_keeps_its_case(tmp_path: Path) -> None:
+    from core.evidence_fs import ewf_segment_extension
+
+    expected = _segment_set(tmp_path, "case", [ewf_segment_extension(".e01", n) for n in range(1, 103)])
+
+    assert find_ewf_segments(expected[0]) == expected
+
+
+def test_files_beside_an_image_are_not_segments(tmp_path: Path) -> None:
+    expected = _segment_set(tmp_path, "disk", [".E01", ".E02"])
+    _segment_set(tmp_path, "disk", [".exe", ".sha256", ".sqlite", ".Env", ".E01.txt", ".S01", ".Ex01"])
+    _segment_set(tmp_path, "other", [".E03"])
+
+    assert find_ewf_segments(expected[0]) == expected
+
+
+def test_the_list_ends_at_the_first_missing_letter_segment(tmp_path: Path) -> None:
+    extensions = _upper_extensions(102)  # up to .EAC
+    expected = _segment_set(tmp_path, "disk", extensions[:100])  # up to .EAA
+    _segment_set(tmp_path, "disk", extensions[101:])  # .EAC, .EAB is missing
+
+    assert find_ewf_segments(expected[0]) == expected
+
+
+@pytest.mark.parametrize("later", [".E02", ".e05", ".EAA"])
+def test_a_later_segment_is_not_the_start_of_a_set(tmp_path: Path, later: str) -> None:
+    from core.evidence_fs import is_ewf_first_segment
+
+    segment = _segment_set(tmp_path, "disk", [later])[0]
+    _segment_set(tmp_path, "disk", [".E03", ".E06", ".EAB"])
+
+    assert is_ewf_first_segment(segment) is False
+    assert find_ewf_segments(segment) == [segment]
+
+
+@pytest.mark.parametrize(
+    "name, first",
+    [("disk.E01", True), ("disk.e01", True), ("DISK.e01", True), ("disk.E02", False), ("disk.Ex01", False),
+     ("disk.001", False), ("disk.dd", False), ("disk.E01.zip", False), ("disk", False)],
+)
+def test_is_ewf_first_segment(name: str, first: bool) -> None:
+    from core.evidence_fs import is_ewf_first_segment
+
+    assert is_ewf_first_segment(Path(name)) is first
+
+
+@pytest.mark.pyewf
+@pytest.mark.parametrize(
+    "extensions",
+    [
+        pytest.param(".E", id="upper case past EZZ"),
+        pytest.param(".e", id="lower case past e99"),
+        pytest.param("gap", id="a gap after EAA"),
+    ],
+)
+def test_the_segments_are_those_pyewf_glob_gives(tmp_path: Path, extensions: str) -> None:
+    pyewf = pytest.importorskip("pyewf")
+    from core.evidence_fs import ewf_segment_extension
+
+    if extensions == ".E":
+        names = _upper_extensions(778)
+    elif extensions == ".e":
+        names = [ewf_segment_extension(".e01", n) for n in range(1, 105)]
+    else:
+        names = _upper_extensions(100) + _upper_extensions(103)[101:]  # .EAB is missing
+    paths = _segment_set(tmp_path, "disk", names)
+    _segment_set(tmp_path, "disk", [".exe", ".sha256"])
+
+    assert [str(path) for path in find_ewf_segments(paths[0])] == list(pyewf.glob(str(paths[0])))
+
+
+# =============================================================================
 # Junction Loop Detection Tests (- Sync Data Hang Fix)
 # =============================================================================
 

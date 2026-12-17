@@ -14,36 +14,21 @@ Opens the **Export Case** dialog. A case must be open first. The export always i
 
 | Option | Description |
 |--------|-------------|
-| **Source evidence files** | Original image files (E01 segments, DD, etc.). May be very large. A folder that was added as evidence is not included; keep or copy the folder yourself. See **Sources that are not exported** below. |
 | **Cached artifacts** | Extracted files from `carved/`, `cache/`, and `thumbnails/` folders. |
 | **Reports** | Generated PDF reports from `reports/`. Included by default. |
 | **Audit logs** | Case audit log and evidence logs, every file of each (`case_audit.log`, `logs/evidence_<id>.log` and the numbered full files), also the logs of an evidence that was removed from the case. |
 
 A live **size estimate** updates as options change. Export runs in the background with a progress indicator and can be cancelled at any time.
 
-**Sources that are not exported.** With **Source evidence files** chosen, **Export** first checks the source of each evidence in the background (the button reads *Checking sources...*). An image file is copied when its path is found and its files can be opened for reading (and its numbered segments have no gap, see *incomplete* below); for an E01, Ex01 or S01 image these are the files in its folder with the same name (case ignored) and an extension of `.E` with two digits or letters, or one that begins with `.S` or `.Ex`: its segments, and also files such as `disk.sha256` beside them. If one of these files cannot be opened, the image is left out as not readable. A source is left out when its path is:
-
-- a folder (a folder that was added as evidence is not exported),
-- not found at this path (for example the drive is not attached or the image was moved),
-- not readable (the path cannot be looked at, the folder of an E01, Ex01 or S01 image cannot be listed, or the image or one of the files taken with it cannot be opened for reading),
-- not a regular file,
-- incomplete: an E01, Ex01 or S01 image of which a numbered segment is missing between the first one and the highest numbered one found, for example `.E02` when `.E01` and `.E03` are there (only extensions with the same letters as the image's own and two digits count; `.EAA` and the like are not looked at).
-
-If a source will be left out, the dialog names each such evidence with its path and the reason and asks whether to export without them; **No** starts no export. The summary at the end of the export names them again.
-
-The package records this in `export_manifest.json` under `evidence_sources`, one entry per evidence: `evidence_id`, `label`, `source_path`, `included`, `reason` and `files` (the names of its files in the package). `reason` is `null` for a source that is included, otherwise `folder`, `not_found`, `not_readable`, `not_a_file` or `incomplete`; without **Source evidence files** every evidence has `not_selected`.
-
-`included` means the files listed under `files` were copied; whether the last segment of the image is there is not checked.
-
-A file of a source that cannot be found or read while it is copied ends the export with an error, and the partial ZIP file is removed.
-
-**Names of the source files in the package.** The files of a source are written as `evidence_sources/<evidence id>_<label>/<file name>`, for example `evidence_sources/1_Laptop/Laptop.E01`, so the files of each evidence lie in a folder of their own, also when two evidences have the same label or the same file name. For an evidence without a label, `evidence_<id>` takes the place of the label (for example `evidence_sources/3_evidence_3/disk.E01`). A label that is not usable as a folder name (for example one with `/` or `:`, or the label `..`) is changed for the folder as described under [[features/extraction/Overview|Extraction → Names of the copies]]; `label` in `export_manifest.json` is not changed. Packages of earlier versions name the files `evidence_sources/<label>_<file name>`. **Import Case** puts each file of a package at the path of its name in the case folder, in both forms. The evidences of the imported case still name the paths of the exported case; point each one at its copy in the case folder with **Relink Image** (see [[general/evidence-and-cases|Evidence and Cases]] → Moving an image).
+**The image is not part of a package.** A package is for archiving a case and opening it again: it holds the databases and what the options above add, never the image of an evidence (or a folder that was added as evidence). Keep the image yourself, as you keep the original. An evidence of an imported case names its image by the path the image had in the exported case. Where the image is found at that path, the imported case reads it as before; otherwise point the evidence at the image in its place with **Relink Image** (see [[general/evidence-and-cases|Evidence and Cases]] → Moving an image). Versions up to 0.5.1-beta had the option **Source evidence files**, which copied the image into the package; see Import Case for such packages.
 
 No name is written twice into a package. If two files of an export would get the same name, the export ends with an error that names it, before the ZIP file is opened: no package is written, and a file that was at the destination stays as it was.
 
 ### Import Case (`Ctrl+Shift+I`)
 
 Opens the **Import Case** dialog. Select a previously exported `.zip` file — SurfSifter validates the archive before importing. After import you are offered to open the case immediately. If the case that is open cannot be closed yet (see [[general/evidence-and-cases|Evidence and Cases]] → Opening another case), the imported case is not opened; it stays where it was imported, and the message names its database.
+
+A package written with **Source evidence files** by version 0.5.1-beta or earlier holds the image files under `evidence_sources/`. Import Case reads such a package and does not write these files into the case: they are checked with the other files of the package, but not imported. The details shown after the validation and the message at the end of the import say how many image files are left out. The evidences keep the paths of their images; point each one at its image with **Relink Image**. To keep such a copy of an image, take it out of the ZIP file yourself.
 
 The case is imported into a folder named after its case id. A case id that is not usable as a folder name (for example one with `/` or `:`) is changed as described under [[features/extraction/Overview|Extraction → Names of the copies]], and the case is imported under the changed id.
 

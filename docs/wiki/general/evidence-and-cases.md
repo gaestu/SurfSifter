@@ -1,7 +1,7 @@
 # Evidence and Cases
 
 ## Supported evidence formats
-- **E01/EWF disk images** (including multi-part images), added with **Add Evidence**
+- **E01/EWF disk images** (including multi-part images), added with **Add Evidence** by their first segment (`.E01`)
 - **Multi-partition** evidence is supported with automatic segment detection
 - **Folders** (directory evidence), for example a mounted image or a logical copy, added with **Add Folder**
 
@@ -10,6 +10,8 @@
 - Source images are never modified. A folder is only read: SurfSifter writes nothing to it. On a folder that is not mounted read-only, the operating system can update the access times of the folders and files that are read (when the file list is made and when an extractor copies a file). A read-only mount prevents that.
 
 ## Adding an image
+**Add Evidence** takes an image by its first segment, the file with the extension `.E01` (in any case). Its other segments are found beside it with the same name: `.E02` to `.E99`, then `.EAA` to `.EZZ`, `.FAA` and on up to `.ZZZ`, in the case of the first segment (`disk.e01` has `disk.e02` and `disk.eaa`), as libewf names them. They are taken up to the first one that is not there. A file beside the image with another extension (`disk.sha256`, `disk.txt`) is not a segment. Any other file is not added: a later segment (`.E02`), a raw or split raw image (`.dd`, `.001`), an Ex01 image. One message names the files that were not added; the images among the selected files are added. Versions up to 0.5.1-beta added such a file as an evidence that no extractor could read, and found at most 99 segments of an image, so a read past the 99th segment of a larger image failed.
+
 **Add Evidence** names an image after its file, without the extension (`suspect.E01` gives `suspect`). The name also gives the name of the evidence's folder in the case, which holds the evidence database and the output of the extractors: `evidences/<name>/`, with the name in lower case, every character other than a-z and 0-9 as a dash, several dashes in a row as one and no dash at either end, and with `ev-` in front when the result starts with a digit (`4Dell Latitude CPi` gives `evidences/ev-4dell-latitude-cpi/`). A new evidence cannot get a name that gives the folder name of an evidence the case has.
 
 When the case already has an evidence whose name gives that folder name (for example a second `suspect.E01` from another disk, or the names `PC_A` and `pc-a`), or when the image is already an evidence of the case (the same path, or the same file reached by another path while the path of the earlier evidence can still be reached; an image whose earlier path is gone, for example a disk that is mounted elsewhere now, is recognised only by its name), the **Evidence Name** dialog asks for the name of the evidence:
@@ -56,7 +58,6 @@ What a folder cannot give:
 
 - no deleted files, no unallocated space and no slack: only the files that are in the folder can be found;
 - no partitions: the folder is one file system. A folder with several mounted partitions below it is listed as one tree, and nothing records where one file system ends;
-- no copy in a case export: **Include source evidence files** exports image files only, not a folder (see Exports);
 - no inode numbers, and no protection against change: a file is read from the folder as it is when an extractor runs. If the folder changed after the file list was made, run **File List** again; it adds new files and keeps the rows that are there, also of files that are gone.
 
 ## Moving an image: Relink Image
@@ -81,7 +82,7 @@ The path is changed only if no compared value differs and at least one value tha
 
 **Add Evidence** records the media size, the sector values, the stored hashes and the header values of an image when it is added. An evidence added with an earlier version has only the size of its first segment file and its partitions recorded: the check compares these (and the integrity of the copy). The other values are listed as not compared. After a relink that passed, the evidence has the full record of the image with its computed hashes, so the next relink compares everything. For an image without stored hashes, the computed hashes of the first relink cannot be compared with anything: they are listed as not compared, the other values decide, and the next relink compares them.
 
-Each relink, and each refused relink (also a cancelled check and a check that could not read the image), is written to the case audit log (`Evidence image relinked: …` at the level INFO, `Evidence image not relinked: …` at the level WARNING) and to the evidence log, with the old and the new path, every compared value and the computed hashes; the entry of a relink in the `case_audit_log` table also keeps the image record the evidence had before (`old_ewf_info_json`). The old path stays only in these logs; the `manifest.json` files and the `process_log` rows of earlier runs keep the path they recorded. A case imported with **Source evidence files** has the copies of the images in its folder (`evidence_sources/…`), while its evidences still name the paths of the exported case: relink each evidence to its copy.
+Each relink, and each refused relink (also a cancelled check and a check that could not read the image), is written to the case audit log (`Evidence image relinked: …` at the level INFO, `Evidence image not relinked: …` at the level WARNING) and to the evidence log, with the old and the new path, every compared value and the computed hashes; the entry of a relink in the `case_audit_log` table also keeps the image record the evidence had before (`old_ewf_info_json`). The old path stays only in these logs; the `manifest.json` files and the `process_log` rows of earlier runs keep the path they recorded. An imported case does not hold its images (see Exports → Export Case): its evidences name the paths of the exported case; relink each evidence whose image is somewhere else.
 
 ## Case directories
 - When you create a case, you select a directory to store all outputs.

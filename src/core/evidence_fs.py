@@ -197,49 +197,79 @@ class EvidenceFileStat:
     is_dir: bool = False           # True if directory
 
 
+def is_ewf_first_segment(path: Path) -> bool:
+    """True if ``path`` names the first segment of an EWF image.
+
+    The one rule of the application for an image: its first segment, the
+    extension ``.E01`` in any case. Add Evidence, Relink Image and every
+    place that opens an image use it. A later segment (``.E02``) is not an
+    image: libewf does not open a set from it.
+    """
+    return path.suffix.lower() == ".e01"
+
+
+def ewf_segment_extension(first_extension: str, number: int) -> Optional[str]:
+    """The extension of segment ``number`` (1 for the first) of an EWF image.
+
+    The naming of libewf for ``.E01`` images: ``.E01`` to ``.E99``, then
+    ``.EAA`` to ``.EZZ``, ``.FAA`` to ``.FZZ`` and on up to ``.ZZZ``. The
+    letters take the case of the first letter of ``first_extension``
+    (``.e01`` gives ``.e02`` and ``.eaa``). None past ``.ZZZ``, where the
+    naming ends.
+    """
+    upper = first_extension[1:2].isupper()
+    base = "E" if upper else "e"
+    if number < 100:
+        return f".{base}{number:02d}"
+    rest = number - 100
+    third = rest % 26
+    rest //= 26
+    second = rest % 26
+    rest //= 26
+    first = ord(base) + rest
+    if first > ord("Z" if upper else "z"):
+        return None
+    letter_a = ord("A" if upper else "a")
+    return f".{chr(first)}{chr(letter_a + second)}{chr(letter_a + third)}"
+
+
 def find_ewf_segments(first_segment: Path) -> List[Path]:
     """
-    Given the first segment of an EWF image (e.g., image.E01 or image.e01),
-    discover all related segments in the same directory.
+    The segment files of the EWF image whose first segment is ``first_segment``.
 
-    Supports:
-    - Uppercase: .E01, .E02, ..., .E99
-    - Lowercase: .e01, .e02, ..., .e99
-    - Mixed extensions: .e0x pattern
+    The segments lie in the folder of the first one and have its name with
+    the extension of each segment number (``ewf_segment_extension``: ``.E01``
+    to ``.E99``, ``.EAA`` to ``.EZZ``, ``.FAA`` and on; the case of the
+    first segment), the names ``pyewf.glob`` gives. The list ends before the
+    first number whose file is not there. Another file beside the image
+    (``disk.exe``, ``disk.sha256``) is never a segment.
 
-    Returns a sorted list of all found segments.
+    A path that is not a first segment (``is_ewf_first_segment``) gives a
+    list of itself alone, with a warning in the log.
+
+    Raises:
+        FileNotFoundError: If ``first_segment`` does not exist
     """
     if not first_segment.exists():
         raise FileNotFoundError(f"E01 segment not found: {first_segment}")
 
-    # Determine naming pattern from first segment
+    if not is_ewf_first_segment(first_segment):
+        LOGGER.warning("Not the first segment of an EWF image (.E01): %s", first_segment.name)
+        return [first_segment]
+
     stem = first_segment.stem
-    suffix = first_segment.suffix.lower()
     parent = first_segment.parent
-
-    # Match .e01, .e02, etc. or .e0x pattern
-    if not re.match(r'\.e\d{2}', suffix) and suffix != '.e01':
-        # Try uppercase
-        suffix = first_segment.suffix.upper()
-        if not re.match(r'\.E\d{2}', suffix) and suffix != '.E01':
-            LOGGER.warning("Unexpected EWF extension: %s", first_segment.suffix)
-            return [first_segment]
-
     segments = [first_segment]
-    is_uppercase = first_segment.suffix[1].isupper()
-
-    # Look for additional segments (.E02, .E03, etc.)
-    for i in range(2, 100):
-        if is_uppercase:
-            next_path = parent / f"{stem}.E{i:02d}"
-        else:
-            next_path = parent / f"{stem}.e{i:02d}"
-
-        if next_path.exists():
-            segments.append(next_path)
-        else:
-            # No more segments found
+    number = 2
+    while True:
+        extension = ewf_segment_extension(first_segment.suffix, number)
+        if extension is None:
             break
+        next_path = parent / f"{stem}{extension}"
+        if not next_path.exists():
+            break
+        segments.append(next_path)
+        number += 1
 
     LOGGER.info("Discovered %d EWF segment(s) for %s", len(segments), first_segment.name)
     return segments

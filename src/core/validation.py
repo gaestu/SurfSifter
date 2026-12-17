@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any
 
 from .database import init_db, DatabaseManager
-from .evidence_fs import find_ewf_segments
+from .evidence_fs import find_ewf_segments, is_ewf_first_segment
 from .logging import get_logger
 from .tool_registry import ToolRegistry
 
@@ -279,7 +279,7 @@ class EvidenceFilesCheck(ValidationCheck):
                     continue
 
                 # If it's an E01 file, check all segments
-                if source_path.suffix.lower() in (".e01", ".e0x"):
+                if is_ewf_first_segment(source_path):
                     try:
                         segments = find_ewf_segments(source_path)
                         missing_segments = [str(seg) for seg in segments if not seg.exists()]

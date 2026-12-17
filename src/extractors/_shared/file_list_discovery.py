@@ -64,7 +64,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
 
-from core.evidence_fs import listed_metadata_address
+from core.evidence_fs import is_ewf_first_segment, listed_metadata_address
 from core.logging import get_logger
 from .file_list_marks import is_realloc as _is_realloc
 from .listed_file_read import listed_row
@@ -1212,7 +1212,7 @@ def get_ewf_paths_from_evidence_fs(evidence_fs) -> Optional[List[Path]]:
     source_path = getattr(evidence_fs, 'source_path', None)
     if source_path:
         source = Path(source_path)
-        if source.suffix.lower() in ('.e01', '.ex01') and not source.is_dir():
+        if is_ewf_first_segment(source) and not source.is_dir():
             return [source]
 
     return None

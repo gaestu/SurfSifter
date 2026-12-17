@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from PySide6.QtCore import QObject, QRunnable, QThread, QThreadPool, Signal, Slot
 
-from core.evidence_fs import MountedFS, PyEwfTskFS, find_ewf_segments
+from core.evidence_fs import MountedFS, PyEwfTskFS, find_ewf_segments, is_ewf_first_segment
 from core.validation import validate_case_quick, validate_case_full
 from core.logging import get_logger
 
@@ -2814,7 +2814,7 @@ class CaseWideExtractAndIngestWorker(QThread):
             except Exception:
                 return None
 
-        if source_path.suffix.lower() in ['.e01', '.e02', '.e03']:
+        if is_ewf_first_segment(source_path):
             try:
                 segments = find_ewf_segments(source_path)
                 # Use partition_index from evidence data (from get_evidence())

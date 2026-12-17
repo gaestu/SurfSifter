@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from core.evidence_fs import EvidenceFS, MountedFS, PyEwfTskFS, find_ewf_segments
+from core.evidence_fs import EvidenceFS, MountedFS, PyEwfTskFS, find_ewf_segments, is_ewf_first_segment
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -67,8 +67,8 @@ def open_evidence_fs(evidence: Dict[str, Any]) -> EvidenceFS:
                 f"Failed to mount directory {source_path}: {exc}"
             ) from exc
 
-    # E01 image → PyEwfTskFS
-    if source_path.suffix.lower() in (".e01", ".e02", ".e03"):
+    # E01 image (its first segment) → PyEwfTskFS
+    if is_first_segment(source_path):
         try:
             segments = find_ewf_segments(source_path)
             if not segments:
@@ -95,7 +95,10 @@ def open_evidence_fs(evidence: Dict[str, Any]) -> EvidenceFS:
                 f"Failed to mount E01 {source_path.name}: {exc}"
             ) from exc
 
-    raise EvidenceAccessError(f"Unsupported evidence format: {source_path.suffix}")
+    raise EvidenceAccessError(
+        f"Unsupported evidence format: {source_path.suffix} "
+        "(an image is opened by its first segment, .E01)"
+    )
 
 
 def evidence_has_source(evidence: Optional[Dict[str, Any]]) -> bool:
@@ -129,8 +132,8 @@ def is_image_evidence(evidence: Dict[str, Any]) -> bool:
     Decided by the extension of the stored path (``.E00`` to ``.E99``, any
     case), since the path itself may be gone (Relink Image, #41). A folder
     that still exists under such a name is a folder. This is wider than
-    what ``open_evidence_fs`` mounts (``.e01`` to ``.e03``): it only decides
-    which evidences Relink Image lists.
+    what ``open_evidence_fs`` mounts (the first segment, ``.E01``): it only
+    decides which evidences Relink Image lists.
     """
     source = evidence.get("source_path") or ""
     if not _EWF_SEGMENT.search(source):
@@ -141,6 +144,6 @@ def is_image_evidence(evidence: Dict[str, Any]) -> bool:
         return True
 
 
-def is_first_segment(path: Path) -> bool:
-    """True if ``path`` names the first segment of an EWF image (``.E01``)."""
-    return path.suffix.lower() == ".e01"
+# True if a path names the first segment of an EWF image (``.E01``): the one
+# rule of core.evidence_fs, under the name the app uses
+is_first_segment = is_ewf_first_segment

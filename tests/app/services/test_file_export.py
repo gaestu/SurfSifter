@@ -77,6 +77,19 @@ class TestOpenEvidenceFs:
         with pytest.raises(EvidenceAccessError, match="Unsupported"):
             open_evidence_fs({"source_path": str(f)})
 
+    @pytest.mark.parametrize("name", ["image.E02", "image.e03", "image.Ex01", "image.001"])
+    def test_a_later_segment_or_another_format_is_not_opened(self, tmp_path: Path, name: str):
+        # An image is opened by its first segment, .E01 (#196); libewf does
+        # not open a set from a later segment
+        f = tmp_path / name
+        f.write_bytes(b"\x00")
+        with (
+            patch("app.services.evidence_access.PyEwfTskFS") as mock_cls,
+            pytest.raises(EvidenceAccessError, match=r"Unsupported evidence format.*first segment, \.E01"),
+        ):
+            open_evidence_fs({"source_path": str(f)})
+        mock_cls.assert_not_called()
+
     def test_e01_opens_pyewf(self, tmp_path: Path):
         f = tmp_path / "image.E01"
         f.write_bytes(b"\x00")
