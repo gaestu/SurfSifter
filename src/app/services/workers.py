@@ -1827,7 +1827,12 @@ class ExtractAndIngestWorker(QThread):
                 except Exception as e:
                     logger.warning(f"Failed to finalize extraction (fallback): {e}")
 
-            if success:
+            # A run whose manifest says error failed, also when the extractor
+            # returned success (#190): it was listed under Succeeded, or with
+            # an ingestion under Skipped. A manifest that says cancelled
+            # without a cancel stays under Skipped, with the reason of the
+            # ingestion (#96)
+            if success and status != "error":
                 return _ExtractionOutcome(True, "")
             # The reason, as the ingestion side names it (#155, #190): the
             # error the extractor reported, else what its manifest says

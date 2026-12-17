@@ -20,7 +20,7 @@ from extractors._shared.carving.enrichment import ingest_with_enrichment
 from extractors._shared.extracted_files_audit import record_carved_files
 from extractors._shared.extracted_paths import stored_path
 from core.statistics_collector import StatisticsCollector
-from extractors._shared.output_reuse import mark_run_cancelled
+from extractors._shared.output_reuse import mark_run_cancelled, write_error_manifest
 from extractors._shared.run_id import is_run_id, run_id_for
 from extractors._shared.carving.common import (
     image_manifest_tool_fields,
@@ -360,6 +360,18 @@ class BulkExtractorExtractor(BaseExtractor):
                 LOGGER.warning("Failed to write the manifest of the cancelled run: %s", exc)
                 callbacks.on_log(f"The manifest of the cancelled run could not be written: {exc}", "warning")
 
+        def write_failed_manifest(reason: str) -> None:
+            """manifest.json of a call that failed (#190): what it wrote is
+            incomplete, so it is neither reused nor ingested. A failure is
+            logged."""
+            try:
+                write_error_manifest(
+                    output_dir, reason, extractor_name=self.metadata.name, run_id=run_id,
+                )
+            except OSError as exc:
+                LOGGER.warning("Failed to write the manifest of the failed run: %s", exc)
+                callbacks.on_log(f"The manifest of the failed run could not be written: {exc}", "warning")
+
         def on_line(line: str) -> None:
             if "Offset" in line and "%" in line:
                 import re
@@ -369,6 +381,10 @@ class BulkExtractorExtractor(BaseExtractor):
                     callbacks.on_progress(int(percent), 100, f"Processing... {percent:.1f}%")
             callbacks.on_log(line.strip(), "debug")
 
+        # Set once the outcome of the call is decided (cancelled, failed or
+        # complete): an error after that, for example of the statistics,
+        # leaves the manifest of the call as it is (#190)
+        call_outcome_known = False
         try:
             try:
                 ended = run_streamed(call, on_line=on_line, is_cancelled=callbacks.is_cancelled)
@@ -378,6 +394,7 @@ class BulkExtractorExtractor(BaseExtractor):
                 raise
             record_call()
             if ended.cancelled:
+                call_outcome_known = True
                 callbacks.on_log("bulk_extractor cancelled by user", "warning")
                 write_cancelled_manifest()
                 if stats:
@@ -396,9 +413,12 @@ class BulkExtractorExtractor(BaseExtractor):
                     f"bulk_extractor failed with exit code {exit_code}",
                     stderr_str
                 )
+                call_outcome_known = True
+                write_failed_manifest(f"bulk_extractor failed with exit code {exit_code}")
                 if stats:
                     stats.complete_run(self.metadata.name, evidence_id, "failed", error=f"Exit code {exit_code}")
                 return False
+            call_outcome_known = True
             callbacks.on_log(
                 f"✓ bulk_extractor completed in {duration:.1f}s",
                 "info"
@@ -419,6 +439,9 @@ class BulkExtractorExtractor(BaseExtractor):
             return True
         except Exception as e:
             callbacks.on_error(f"Extraction failed: {e}", str(e))
+            if output_dir.exists() and not call_outcome_known:
+                # What the call left is incomplete (#190)
+                write_failed_manifest(f"Extraction failed: {type(e).__name__}: {e}")
             if stats:
                 stats.complete_run(self.metadata.name, evidence_id, "failed", error=str(e))
             return False

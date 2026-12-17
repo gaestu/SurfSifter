@@ -184,3 +184,58 @@ def test_the_file_list_run_writes_the_rows_and_names_them_in_its_manifest(
     assert [call["process_log_id"] for call in manifest["fls_calls"]] == [row["id"] for row in rows]
     assert [call["pass_type"] for call in manifest["fls_calls"]] == ["allocated", "deleted"]
     assert manifest["notes"] == []
+
+
+# fls that writes nothing until it is ended (``exec``: the process that is
+# ended is the one that runs), #190
+SILENT_FLS = """#!/bin/sh
+if [ "$1" = "-V" ]; then echo "The Sleuth Kit ver 4.12.1"; exit 0; fi
+exec sleep 60
+"""
+
+
+def test_a_cancel_ends_fls_while_it_writes_nothing(
+    case_context, evidence_db, detected, tmp_path, monkeypatch
+):
+    import stat
+    import subprocess
+    import time
+
+    program = tmp_path / "bin" / "fls"
+    program.parent.mkdir()
+    program.write_text(SILENT_FLS)
+    program.chmod(program.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(generator_module, "get_sleuthkit_bin", lambda name: str(program))
+    started: list = []
+    real_popen = subprocess.Popen
+
+    class RecordingPopen(real_popen):  # type: ignore[misc, valid-type]
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    monkeypatch.setattr(generator_module.subprocess, "Popen", RecordingPopen)
+    detected[:] = [partition(1, EFI)]
+    deadline = time.monotonic() + 0.5
+    generator = SleuthKitFileListGenerator(
+        evidence_db, case_context.evidence_id, EWF_PATHS,
+        tool_calls=_tool_calls(evidence_db, tmp_path),
+        is_cancelled=lambda: time.monotonic() >= deadline,
+    )
+    begin = time.monotonic()
+
+    try:
+        with pytest.raises(GenerationCancelled):
+            generator.generate()
+
+        assert time.monotonic() - begin < 10
+        # No fls is left running
+        assert started and all(process.poll() is not None for process in started)
+        (row,) = _fls_rows(evidence_db)
+        assert row["status"] == "cancelled"
+        assert json.loads(row["warnings_json"])["stopped"] == "terminated after Cancel"
+    finally:
+        for process in started:
+            if process.poll() is None:
+                process.kill()
+                process.wait()

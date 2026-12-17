@@ -46,7 +46,13 @@ from .sleuthkit_utils import (
 )
 from ..._shared.file_list_marks import REALLOC_METADATA  # "(deleted-realloc)" rows (#121)
 from ..._shared.log_text import log_safe
-from ..._shared.tool_calls import CANCELLED, ERROR, ToolCallLog, status_of_exit
+from ..._shared.tool_calls import (
+    CANCEL_POLL_SECONDS,
+    CANCELLED,
+    ERROR,
+    ToolCallLog,
+    status_of_exit,
+)
 from core.evidence_fs import list_ewf_partitions, pytsk3_sleuthkit_version
 from core.subprocess_env import clean_subprocess_env
 from core.logging import get_logger
@@ -155,6 +161,7 @@ class SleuthKitFileListGenerator:
         evidence_id: int,
         ewf_paths: List[Path],
         tool_calls: Optional[ToolCallLog] = None,
+        is_cancelled: Optional[Callable[[], bool]] = None,
     ):
         """
         Initialize generator.
@@ -165,6 +172,11 @@ class SleuthKitFileListGenerator:
             ewf_paths: List of EWF segment paths (E01, E02, etc.)
             tool_calls: Records every fls call in process_log, one row per
                 pass (issue #126); None records them only in the result
+            is_cancelled: Asked every ``CANCEL_POLL_SECONDS`` while fls runs
+                (#190); when it answers True, fls is terminated and the pass
+                ends as a cancel, also while fls writes nothing. Without it
+                a cancel is seen only through ``progress_callback``, once
+                per batch of rows.
         """
         self.evidence_conn = evidence_conn
         self.evidence_id = evidence_id
@@ -175,6 +187,7 @@ class SleuthKitFileListGenerator:
         self._tool_calls = tool_calls if tool_calls is not None else ToolCallLog.records_only()
         self._fls_calls: List["ToolCall"] = []
         self._log_callback: Optional[Callable[[str, str], None]] = None
+        self._is_cancelled = is_cancelled
 
     @property
     def fls_available(self) -> bool:
@@ -737,6 +750,31 @@ class SleuthKitFileListGenerator:
         stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
         stderr_thread.start()
 
+        # A cancel while fls writes nothing, or fewer lines than a batch
+        # (#190): terminating fls ends its output, and the pass ends as a
+        # cancel below
+        cancel_seen = threading.Event()
+        pass_ended = threading.Event()
+
+        def watch_cancel() -> None:
+            while not pass_ended.wait(CANCEL_POLL_SECONDS):
+                try:
+                    cancelled = self._is_cancelled() is True
+                except Exception:
+                    cancelled = False
+                if cancelled:
+                    cancel_seen.set()
+                    try:
+                        process.terminate()
+                    except OSError:
+                        pass
+                    return
+
+        watcher: Optional[threading.Thread] = None
+        if self._is_cancelled is not None:
+            watcher = threading.Thread(target=watch_cancel, daemon=True)
+            watcher.start()
+
         # Track how many new rows were actually inserted into SQLite.
         # IMPORTANT: The schema enforces a unique key per row (#159):
         #   idx_file_list_unique_entry (evidence_id, COALESCE(partition_index,-1),
@@ -770,6 +808,10 @@ class SleuthKitFileListGenerator:
                 batch.append(entry)
 
                 if len(batch) >= self.BATCH_SIZE:
+                    if cancel_seen.is_set():
+                        # fls was terminated after Cancel: what is left in
+                        # the pipe can end in a cut-off line
+                        raise InterruptedError("Generation cancelled by user")
                     self._insert_batch(batch, import_timestamp)
                     parsed_in_pass += len(batch)
 
@@ -782,6 +824,17 @@ class SleuthKitFileListGenerator:
                         )
 
                     batch = []
+
+            # Output ended: the watcher stops before the check, so a cancel
+            # after this point no longer terminates fls; its exit code says
+            # how it ended, and the cancel is seen by the next pass or the
+            # worker
+            pass_ended.set()
+            if watcher is not None:
+                watcher.join(timeout=5)
+            if cancel_seen.is_set():
+                # fls was terminated after Cancel: its output is incomplete
+                raise InterruptedError("Generation cancelled by user")
 
             # Insert remaining batch
             if batch:
@@ -815,6 +868,9 @@ class SleuthKitFileListGenerator:
             raise
 
         finally:
+            pass_ended.set()
+            if watcher is not None:
+                watcher.join(timeout=5)
             if process and stopped is None:
                 # stdout ended: fls is closing; its exit code, not a
                 # terminate, says how the pass ended

@@ -152,11 +152,12 @@ def generator_stub(monkeypatch):
             duration_seconds=0.0,
         )
 
-        def __init__(self, evidence_conn, evidence_id, ewf_paths, tool_calls=None):
+        def __init__(self, evidence_conn, evidence_id, ewf_paths, tool_calls=None, is_cancelled=None):
             self.evidence_conn = evidence_conn
             self.evidence_id = evidence_id
             self.ewf_paths = ewf_paths
             self.tool_calls = tool_calls
+            self.is_cancelled = is_cancelled
             self.fls_available = True
             self.generate_calls = 0
             self.log_callbacks = []
@@ -417,6 +418,18 @@ def test_csv_keys_of_an_old_configuration_are_inert(
 # ---------------------------------------------------------------------------
 # Generation
 # ---------------------------------------------------------------------------
+
+def test_the_generator_asks_the_callbacks_for_a_cancel(
+    extractor, collector, generator_stub, fls_present, context_config, tmp_path
+):
+    """fls is ended on a cancel also while it writes nothing (#190)."""
+    callbacks = RecordingCallbacks()
+
+    extractor.run_extraction(fake_ewf_fs(), tmp_path / "file_list", context_config, callbacks)
+
+    (generator,) = generator_stub.instances
+    assert generator.is_cancelled == callbacks.is_cancelled
+
 
 def test_generation_lists_every_partition_and_logs_fls_errors(
     extractor, collector, generator_stub, fls_present, context_config, evidence_db, tmp_path

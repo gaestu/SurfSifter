@@ -235,7 +235,7 @@ def test_generation_that_raised_is_shown_as_failed(
     class FlsGenerator:
         """Stands for the fls generator: writes a row, then raises."""
 
-        def __init__(self, evidence_conn, evidence_id, ewf_paths, tool_calls=None):  # noqa: ARG002
+        def __init__(self, evidence_conn, evidence_id, ewf_paths, tool_calls=None, is_cancelled=None):  # noqa: ARG002
             self.evidence_conn, self.evidence_id = evidence_conn, evidence_id
 
         def generate(self, progress_callback=None, log_callback=None):  # noqa: ARG002

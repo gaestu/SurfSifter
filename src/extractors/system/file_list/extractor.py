@@ -313,6 +313,8 @@ class SystemFileListExtractor(BaseExtractor):
             evidence_id=evidence_id,
             ewf_paths=evidence_fs.ewf_paths,
             tool_calls=tool_calls,
+            # fls is ended on a cancel also while it writes nothing (#190)
+            is_cancelled=callbacks.is_cancelled,
         )
 
         callbacks.on_log("Starting file list generation...", "info")

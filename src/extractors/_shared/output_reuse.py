@@ -555,6 +555,40 @@ def mark_run_cancelled(
     return mark
 
 
+def write_error_manifest(
+    output_dir: Path, note: str, *, extractor_name: str, run_id: str,
+) -> Path:
+    """
+    Write ``output_dir/manifest.json`` that says ``error`` (#190).
+
+    For an extractor that writes no manifest of its own (bulk_extractor),
+    after a run that failed: the output it left is incomplete, so it is
+    neither reused nor ingested, and the next run deletes it. The manifest
+    has the extractor name, the run id, the status and ``note``. It is
+    written to a temporary file first, so a manifest is never left half
+    written. Returns its path; raises ``OSError`` if it cannot be written.
+    """
+    manifest_path = Path(output_dir) / MANIFEST_NAME
+    manifest = {
+        "extractor": extractor_name,
+        "run_id": run_id,
+        "status": "error",
+        "notes": [note],
+    }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = manifest_path.with_name(manifest_path.name + ".error.tmp")
+    try:
+        temp_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        os.replace(temp_path, manifest_path)
+    except OSError:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return manifest_path
+
+
 # Longest text of the manifest notes in a message
 _NOTES_MAX_CHARS = 500
 

@@ -199,6 +199,83 @@ def test_bulk_extractor_failure_has_its_exit_code_and_stderr_in_the_row(
     assert "no jpeg scanner" in row["stderr"]
 
 
+def test_bulk_extractor_failure_writes_a_manifest_that_says_error(bulk, case_context, evidence_db, tmp_path):
+    """The url.txt of a failed call is neither reused nor ingested (#190)."""
+    from extractors._shared.output_reuse import has_reusable_output, unusable_run_status
+
+    extractor, program, image = bulk
+    (program.parent / "exit").write_text("3\n")
+    output_dir = tmp_path / "out"
+
+    ok = extractor.run_extraction(image, output_dir, _config(case_context, evidence_db), _callbacks())
+
+    assert ok is False
+    assert (output_dir / "url.txt").exists()
+    manifest = json.loads((output_dir / "manifest.json").read_text())
+    assert (manifest["extractor"], manifest["run_id"], manifest["status"]) == ("bulk_extractor", RUN_ID, "error")
+    assert manifest["notes"] == ["bulk_extractor failed with exit code 3"]
+    assert unusable_run_status(output_dir) == "error"
+    assert has_reusable_output(extractor, output_dir) is False
+
+
+def test_bulk_extractor_error_after_the_call_started_writes_a_manifest_that_says_error(
+    bulk, case_context, evidence_db, tmp_path, monkeypatch
+):
+    """An exception once the output folder exists (#190)."""
+    from extractors.carvers.bulk_extractor import extractor as module
+
+    def broken_run(call, **kwargs):
+        # bulk_extractor makes the folder (it is removed before the call)
+        output_dir.mkdir()
+        (output_dir / "url.txt").write_text("partial\n")
+        raise RuntimeError("pipe broke")
+
+    monkeypatch.setattr(module, "run_streamed", broken_run)
+    extractor, _program, image = bulk
+    output_dir = tmp_path / "out"
+
+    ok = extractor.run_extraction(image, output_dir, _config(case_context, evidence_db), _callbacks())
+
+    assert ok is False
+    manifest = json.loads((output_dir / "manifest.json").read_text())
+    assert manifest["status"] == "error"
+    assert manifest["notes"] == ["Extraction failed: RuntimeError: pipe broke"]
+
+
+@pytest.mark.parametrize("exit_code, cancelled, status, note", [
+    (3, False, "error", "bulk_extractor failed with exit code 3"),
+    (0, True, "cancelled", "bulk_extractor was ended after Cancel; its output files are incomplete"),
+])
+def test_bulk_extractor_error_after_the_outcome_keeps_the_manifest_of_the_call(
+    bulk, case_context, evidence_db, tmp_path, monkeypatch, exit_code, cancelled, status, note
+):
+    """An error of the statistics after the manifest was written leaves it
+    as it is (#190)."""
+    from extractors.carvers.bulk_extractor import extractor as module
+    from extractors._shared.tool_calls import StreamedRun
+
+    extractor, program, image = bulk
+    output_dir = tmp_path / "out"
+    stats = MagicMock()
+    stats.complete_run.side_effect = [RuntimeError("database is locked"), None]
+    monkeypatch.setattr(module.StatisticsCollector, "instance", classmethod(lambda cls: stats))
+    if cancelled:
+        def cancelled_run(call, **kwargs):
+            output_dir.mkdir(parents=True, exist_ok=True)
+            return StreamedRun(exit_code=-15, stderr="", cancelled=True, duration_seconds=0.1)
+
+        monkeypatch.setattr(module, "run_streamed", cancelled_run)
+    else:
+        (program.parent / "exit").write_text(f"{exit_code}\n")
+
+    ok = extractor.run_extraction(image, output_dir, _config(case_context, evidence_db), _callbacks())
+
+    assert ok is False
+    manifest = json.loads((output_dir / "manifest.json").read_text())
+    assert manifest["status"] == status
+    assert note in manifest["notes"]
+
+
 def test_bulk_extractor_failure_writes_the_record_of_the_call(bulk, case_context, evidence_db, tmp_path):
     extractor, program, image = bulk
     (program.parent / "exit").write_text("3\n")
