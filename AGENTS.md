@@ -149,7 +149,7 @@ src/
   extractors/              # Modular, self-contained
     base.py                # BaseExtractor interface
     extractor_registry.py  # Auto-discovery
-    _shared/               # Shared utilities (TYPE_CHECKING-only core imports)
+    _shared/               # Shared utilities (import core, never app)
     browser/{family}/{artifact}/   # 3-level: chromium, firefox, ie_legacy, safari, tor
     system/                # registry, jump_lists, file_list
     media/                 # filesystem_images, foremost_carver, scalpel
