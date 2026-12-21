@@ -26,7 +26,7 @@ AppCompatCache subtab - the program files Windows recorded in its Application Co
 - Search: keeps the rows whose program path holds the text (any case).
 - Export CSV: the shown rows with the time as stored, and the key path, the two flag numbers, the file size and the package as further columns.
 - The rows are in the order hive, partition, control set, position. The table cannot be sorted by a column.
-- The rows cannot be tagged, have no detail dialog, are in no report module and are not in the timeline. They are also listed in [[./registry-findings|Registry Findings]] (type `presence:shimcache`). The Application Execution subtab and report module do not show them: an entry is no execution.
+- The rows cannot be tagged, have no detail dialog, are in no report module and are not in the timeline. They are also listed in [[./registry-findings|Registry Findings]] (type `presence:shimcache`) when its check box **Show Shellbags and AppCompatCache entries** is on. The Application Execution subtab and report module do not show them: an entry is no execution.
 
 ## Layouts
 | Layout | Read from | Checked on |
@@ -51,6 +51,7 @@ AppCompatCache subtab - the program files Windows recorded in its Application Co
   - on Server 2003 to Windows 7: a first entry that reads neither as a 32-bit nor as a 64-bit entry (no entry is read then). Bytes after the table of entries are not looked at;
   - on Windows XP a header that counts more entries than the value has room for, or a list of last use that names an entry twice or one that is not there.
 - Of one value at most 20 reports about its entries are listed; one more report says how many are left out.
+- A hive that gives more than 200,000 entries: reading stops there, and each value that was not read, or not read to its end, is reported. A cache holds at most 1,024 entries per control set; only a crafted hive reaches this.
 - Not reported: a time of 0, a key without the value.
 
 ## What is not read

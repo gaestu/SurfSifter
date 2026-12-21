@@ -477,6 +477,52 @@ class TestFakeKeys:
             f"about its entries are not listed"
         )
 
+    def test_rows_of_a_hive_stop_at_the_limit(self, parse, monkeypatch):
+        """A crafted hive: many control set keys, each with a full value."""
+        from extractors.system.registry import parser
+
+        monkeypatch.setattr(parser, "_SHIMCACHE_MAX_ROWS", 5)
+        hive = FakeHive(*[
+            FakeKey(f"ControlSet{n:03d}", [FakeKey("Control", [FakeKey("Session Manager", [
+                FakeKey("AppCompatCache", values=[FakeValue("AppCompatCache", win10_cache_value())]),
+            ])])])
+            for n in range(1, 5)
+        ])
+
+        found, problems = parse(hive)
+
+        # 3 entries per value: the second value is cut, the others not read
+        assert len(found) == 5
+        assert [extra_of(f)["control_set"] for f in found] == (
+            ["ControlSet001"] * 3 + ["ControlSet002"] * 2
+        )
+        assert [(p.subject, p.detail) for p in problems] == [
+            (
+                f"AppCompatCache key ControlSet002\\{CACHE_KEY}",
+                "value 'AppCompatCache': reading stopped after 2 of its 3 entries, the hive "
+                "gave 5 entries; the other entries are missing",
+            ),
+            (
+                f"AppCompatCache key ControlSet003\\{CACHE_KEY}",
+                "value 'AppCompatCache' was not read: the hive gave 5 entries before it; "
+                "its entries are missing",
+            ),
+            (
+                f"AppCompatCache key ControlSet004\\{CACHE_KEY}",
+                "value 'AppCompatCache' was not read: the hive gave 5 entries before it; "
+                "its entries are missing",
+            ),
+        ]
+
+    def test_a_value_that_ends_at_the_limit_is_not_reported(self, parse, monkeypatch):
+        from extractors.system.registry import parser
+
+        monkeypatch.setattr(parser, "_SHIMCACHE_MAX_ROWS", 3)
+
+        found, problems = parse(cache_hive(FakeValue("AppCompatCache", win10_cache_value())))
+
+        assert (len(found), problems) == (3, [])
+
     def test_entries_read_before_a_damaged_one_are_kept(self, parse):
         found, problems = parse(cache_hive(FakeValue("AppCompatCache", win10_cache_value()[:-5])))
 

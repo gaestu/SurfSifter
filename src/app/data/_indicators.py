@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from ._base import BaseDataAccess
 
@@ -38,12 +38,16 @@ class IndicatorQueryMixin(BaseDataAccess):
         evidence_id: int,
         *,
         indicator_type: Optional[str] = None,
+        exclude_types: Sequence[str] = (),
     ) -> List[Dict[str, Any]]:
         """Retrieve OS indicators with optional type filter.
 
         Args:
             evidence_id: Evidence ID
             indicator_type: Optional filter by indicator type
+            exclude_types: Types whose rows are left out (the Registry
+                Findings table leaves out the types that have a subtab of
+                their own unless the investigator asks for them)
 
         Returns:
             List of indicator dicts with keys: id, type, name, value, path,
@@ -56,6 +60,9 @@ class IndicatorQueryMixin(BaseDataAccess):
         if indicator_type:
             where.append("type = ?")
             params.append(indicator_type)
+        if exclude_types:
+            where.append(f"type NOT IN ({', '.join('?' for _ in exclude_types)})")
+            params.extend(exclude_types)
         sql = f"""
             SELECT id, type, name, value, path, hive, confidence, detected_at_utc, provenance,
                    partition_index
@@ -68,11 +75,14 @@ class IndicatorQueryMixin(BaseDataAccess):
                 cursor = conn.execute(sql, params)
                 return [dict(row) for row in cursor.fetchall()]
 
-    def list_indicator_types(self, evidence_id: int) -> List[str]:
+    def list_indicator_types(
+        self, evidence_id: int, exclude_types: Sequence[str] = (),
+    ) -> List[str]:
         """Get distinct indicator types for filter dropdowns.
 
         Args:
             evidence_id: Evidence ID
+            exclude_types: Types that are left out of the list
 
         Returns:
             Sorted list of distinct indicator type strings
@@ -86,7 +96,8 @@ class IndicatorQueryMixin(BaseDataAccess):
         with self._use_evidence_conn(evidence_id):
             with self._connect() as conn:
                 cursor = conn.execute(sql, (evidence_id,))
-                return [row[0] for row in cursor.fetchall()]
+                left_out = set(exclude_types)
+                return [row[0] for row in cursor.fetchall() if row[0] not in left_out]
 
     def get_system_indicators(self, evidence_id: int) -> Dict[str, Any]:
         """

@@ -579,12 +579,6 @@ from .helpers import (
     update_credit_card_decrypted,
     batch_update_credentials_decrypted,
     batch_update_cookies_decrypted,
-    # Browser Indicators
-    insert_browser_indicator,
-    insert_browser_indicators,
-    get_browser_indicators,
-    delete_browser_indicators_by_run,
-    aggregate_tor_indicators,
 )
 
 # Internal function for upgrade path tests (exposed for test compatibility)
@@ -1100,10 +1094,4 @@ __all__ = [
     "get_firefox_cache_index_entries",
     "get_firefox_cache_index_stats",
     "delete_firefox_cache_index_by_run",
-    # Browser Indicators
-    "insert_browser_indicator",
-    "insert_browser_indicators",
-    "get_browser_indicators",
-    "delete_browser_indicators_by_run",
-    "aggregate_tor_indicators",
 ]

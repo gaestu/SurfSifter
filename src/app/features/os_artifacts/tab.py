@@ -37,6 +37,11 @@ from core.logging import get_logger
 
 LOGGER = get_logger(__name__)
 
+# The types with a subtab of their own (#17, #18): a system has hundreds of
+# such rows, far more than of all other types together, so Registry Findings
+# leaves them out unless its check box asks for them
+OWN_SUBTAB_TYPES = (ShellbagsModel.INDICATOR_TYPE, AppCompatCacheModel.INDICATOR_TYPE)
+
 # What an entry proves, shown above the table (issues #17 and #18)
 SHELLBAGS_NOTE = (
     "An entry shows that the folder (or other item of the shell) was shown through the "
@@ -69,6 +74,8 @@ class OSArtifactsTab(QWidget):
         self.case_data = case_data
         self.evidence_id: Optional[int] = None
         self.filters = IndicatorFilters()
+        # True while rows of OWN_SUBTAB_TYPES are left out of Registry Findings
+        self._own_subtab_rows_left_out = False
 
         # Phase 3: Lazy loading state
         self._data_loaded = False
@@ -98,6 +105,15 @@ class OSArtifactsTab(QWidget):
         self.type_combo.addItem("All", userData="")
         self.type_combo.currentIndexChanged.connect(self._on_filters_changed)
         registry_filter_layout.addWidget(self.type_combo)
+
+        # Off: the rows of OWN_SUBTAB_TYPES are not in the table, the type
+        # list and the export
+        self.own_subtab_checkbox = QCheckBox("Show Shellbags and AppCompatCache entries")
+        self.own_subtab_checkbox.setToolTip(
+            "These entries have their own subtabs. Check to list them here too."
+        )
+        self.own_subtab_checkbox.toggled.connect(self._on_own_subtab_types_toggled)
+        registry_filter_layout.addWidget(self.own_subtab_checkbox)
 
         # Export button for registry
         export_registry_btn = QPushButton("📄 Export CSV")
@@ -564,13 +580,18 @@ class OSArtifactsTab(QWidget):
     def _populate_filters(self) -> None:
         """Populate registry indicator type filters."""
         if not self.case_data or self.evidence_id is None:
+            self._own_subtab_rows_left_out = False
             self.type_combo.blockSignals(True)
             self.type_combo.clear()
             self.type_combo.addItem("All", userData="")
             self.type_combo.blockSignals(False)
             self._on_filters_changed()
             return
-        types = self.case_data.list_indicator_types(int(self.evidence_id))
+        all_types = self.case_data.list_indicator_types(int(self.evidence_id))
+        excluded = self._excluded_types()
+        types = [indicator_type for indicator_type in all_types if indicator_type not in excluded]
+        # For the summary line: rows are left out of the table
+        self._own_subtab_rows_left_out = len(types) != len(all_types)
         current = self.type_combo.currentData()
         self.type_combo.blockSignals(True)
         self.type_combo.clear()
@@ -586,18 +607,31 @@ class OSArtifactsTab(QWidget):
         # Apply the (possibly reset) selection to the model once
         self._on_filters_changed()
 
+    def _excluded_types(self) -> tuple:
+        """The types Registry Findings leaves out: those with a subtab of
+        their own, unless the check box asks for them."""
+        return () if self.own_subtab_checkbox.isChecked() else OWN_SUBTAB_TYPES
+
+    def _on_own_subtab_types_toggled(self) -> None:
+        # The type list changes with the check box; it applies the filters
+        self._populate_filters()
+
     def _on_filters_changed(self) -> None:
         self.filters.indicator_type = self.type_combo.currentData() or ""
         indicator_type = self.filters.indicator_type or None
-        self.model.set_filter_type(indicator_type)
+        self.model.set_filters(indicator_type, self._excluded_types())
         self._update_summary()
 
     def _update_summary(self) -> None:
         count = self.model.rowCount()
+        left_out = (
+            " Shellbags and AppCompatCache entries are not listed here (see the check box)."
+            if self._own_subtab_rows_left_out else ""
+        )
         if count == 0:
-            self.summary_label.setText("No indicators found for current filters.")
+            self.summary_label.setText(f"No indicators found for current filters.{left_out}")
             return
-        self.summary_label.setText(f"Indicators: {count}")
+        self.summary_label.setText(f"Indicators: {count}{'.' if left_out else ''}{left_out}")
 
     # ===== Jump Lists Methods =====
 
@@ -775,7 +809,10 @@ class OSArtifactsTab(QWidget):
 
                 # Write data
                 indicator_type = self.filters.indicator_type or None
-                for indicator in self.case_data.iter_indicators(self.evidence_id, indicator_type=indicator_type):
+                for indicator in self.case_data.iter_indicators(
+                    self.evidence_id, indicator_type=indicator_type,
+                    exclude_types=self._excluded_types(),
+                ):
                     writer.writerow([
                         indicator.get("type", ""),
                         indicator.get("name", ""),
@@ -790,10 +827,17 @@ class OSArtifactsTab(QWidget):
                         indicator.get("partition_index", ""),
                     ])
 
+            left_out = (
+                "\n\nShellbags and AppCompatCache entries are not in the file "
+                "(see the check box)."
+                if self._own_subtab_rows_left_out else ""
+            )
             QMessageBox.information(
                 self,
                 "Export Complete",
-                plain_text(f"Exported {self.model.rowCount()} registry indicators to:\n{file_path}")
+                plain_text(
+                    f"Exported {self.model.rowCount()} registry indicators to:\n{file_path}{left_out}"
+                )
             )
             LOGGER.info(f"Exported {self.model.rowCount()} registry indicators to {file_path}")
         except Exception as e:

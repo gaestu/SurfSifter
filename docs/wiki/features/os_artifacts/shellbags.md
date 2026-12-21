@@ -31,7 +31,7 @@ Shellbags subtab - the folders the Windows shell showed, per user profile.
 - Search: keeps the rows whose folder path holds the text (any case).
 - Export CSV: the shown rows, with the key path, the value name and the `NodeSlot` number as further columns.
 - The rows keep the order in which they are stored: hive by hive, each folder followed by the folders below it. The table cannot be sorted by a column.
-- The rows cannot be tagged, have no detail dialog, are in no report module and are not in the timeline. They are also listed in [[./registry-findings|Registry Findings]] (type `shellbag:folder_access`).
+- The rows cannot be tagged, have no detail dialog, are in no report module and are not in the timeline. They are also listed in [[./registry-findings|Registry Findings]] (type `shellbag:folder_access`) when its check box **Show Shellbags and AppCompatCache entries** is on.
 
 ## Rows with a mark instead of a name
 - `<UNREADABLE>`: the value of the entry could not be read as a shell item. The row is kept so that the entries below it keep their place; the first 64 bytes of the value are in `extra_json` (`raw_value`). It is reported (see below).

@@ -5,7 +5,7 @@ Covers:
   A – Extension dedup (manifest + DB)
   B – Path normalization via normalize_evidence_path()
   C – get_latest_browser_inventory() collapses rerun duplicates
-  D – browser_indicators table + aggregate_tor_indicators() scanner
+  D – (removed: the Tor indicator scanner was never called by the application)
   E – Tor state discovery pattern fix (pt_state/*, keys/*)
   F – Unsupported artifact discovery constants
   G – Chrome Preferences config parser → browser_config
@@ -236,113 +236,6 @@ class TestLatestInventory:
         result = get_latest_browser_inventory(conn, eid, browser="chrome")
         assert len(result) == 1
         assert result[0]["browser"] == "chrome"
-
-
-# ---------------------------------------------------------------------------
-# Workstream D: Tor Indicators
-# ---------------------------------------------------------------------------
-
-class TestTorIndicators:
-    """Workstream D: Tor residual indicator coverage."""
-
-    def test_aggregate_tor_from_os_indicators(self, evidence_db):
-        """UserAssist Tor references should be aggregated."""
-        conn = evidence_db
-        eid = 1
-
-        conn.execute(
-            """INSERT INTO os_indicators
-                   (evidence_id, type, name, value, path, run_id)
-               VALUES (?, 'user_assist', 'Tor Browser',
-                       'C:\\Users\\test\\Desktop\\Tor Browser\\Browser\\firefox.exe',
-                       NULL, 'run_1')""",
-            (eid,),
-        )
-        conn.commit()
-
-        from core.database.helpers.browser_indicators import aggregate_tor_indicators
-
-        indicators = aggregate_tor_indicators(conn, eid, "scan_run_1")
-        assert len(indicators) > 0
-        assert indicators[0]["browser"] == "tor"
-        assert indicators[0]["confidence"] == "high"
-
-    def test_aggregate_tor_from_urls(self, evidence_db):
-        """Tor-related URLs should be aggregated."""
-        conn = evidence_db
-        eid = 1
-
-        conn.execute(
-            """INSERT INTO urls (evidence_id, url, discovered_by, run_id)
-               VALUES (?, 'https://www.torproject.org/download/',
-                       'bulk_extractor', 'run_1')""",
-            (eid,),
-        )
-        conn.commit()
-
-        from core.database.helpers.browser_indicators import aggregate_tor_indicators
-
-        indicators = aggregate_tor_indicators(conn, eid, "scan_run_1")
-        assert len(indicators) > 0
-        assert any("torproject.org" in i["indicator_value"] for i in indicators)
-
-    def test_aggregate_tor_from_jump_lists(self, evidence_db):
-        """Jump list references to Tor Browser should be detected."""
-        conn = evidence_db
-        eid = 1
-
-        conn.execute(
-            """INSERT INTO jump_list_entries
-                   (evidence_id, appid, jumplist_path, target_path,
-                    arguments, lnk_access_time, source_path, run_id)
-               VALUES (?, 'tor_app', '/jumplists/auto.jl',
-                       'C:\\Tor Browser\\Browser\\firefox.exe', '-profile',
-                       '2024-01-15T10:00:00Z', '/jumplists/auto.jl', 'run_1')""",
-            (eid,),
-        )
-        conn.commit()
-
-        from core.database.helpers.browser_indicators import aggregate_tor_indicators
-
-        indicators = aggregate_tor_indicators(conn, eid, "scan_run_1")
-        assert len(indicators) > 0
-        assert indicators[0]["source_table"] == "jump_list_entries"
-
-    def test_aggregate_tor_onion_urls_high_confidence(self, evidence_db):
-        """.onion URLs should yield high confidence indicators."""
-        conn = evidence_db
-        eid = 1
-
-        conn.execute(
-            """INSERT INTO urls (evidence_id, url, discovered_by, run_id)
-               VALUES (?, 'http://exampleonion.onion/page', 'history', 'run_1')""",
-            (eid,),
-        )
-        conn.commit()
-
-        from core.database.helpers.browser_indicators import aggregate_tor_indicators
-
-        indicators = aggregate_tor_indicators(conn, eid, "scan_run_1")
-        # .onion URL may match multiple LIKE patterns; all should be high confidence
-        assert len(indicators) >= 1
-        assert all(i["confidence"] == "high" for i in indicators)
-
-    def test_no_false_positives(self, evidence_db):
-        """Non-Tor URLs should not be picked up."""
-        conn = evidence_db
-        eid = 1
-
-        conn.execute(
-            """INSERT INTO urls (evidence_id, url, discovered_by, run_id)
-               VALUES (?, 'https://www.google.com/', 'bulk_extractor', 'run_1')""",
-            (eid,),
-        )
-        conn.commit()
-
-        from core.database.helpers.browser_indicators import aggregate_tor_indicators
-
-        indicators = aggregate_tor_indicators(conn, eid, "scan_run_1")
-        assert len(indicators) == 0
 
 
 # ---------------------------------------------------------------------------

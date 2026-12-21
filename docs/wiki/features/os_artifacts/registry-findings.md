@@ -10,7 +10,8 @@ Registry Findings subtab - extracted registry indicators.
 - OS indicators table in the evidence database.
 
 ## Filters and controls
-- Filter: indicator type.
+- Filter: indicator type (all types, or one).
+- Check box **Show Shellbags and AppCompatCache entries**, off at first: the rows of the types `shellbag:folder_access` and `presence:shimcache` are left out of the table, of the type list and of the CSV export until it is checked. They have their own subtabs, and a system has hundreds of them. While such rows are left out, the line below the table and the message after an export say so.
 - Export CSV button.
 - Table view with sortable columns.
 
@@ -66,9 +67,9 @@ Registry Findings subtab - extracted registry indicators.
 - The parser was checked against a hive made for the tests with hivex and against key objects built in the tests, not against a hive of a real Windows system.
 
 ## Shellbags and AppCompatCache entries
-- Registry Reader reads the Shellbags of every `NTUSER.DAT` and `UsrClass.dat` (rows of the type `shellbag:folder_access`, the value is the folder path) and the AppCompatCache (ShimCache) of every control set of a SYSTEM hive (type `presence:shimcache`, the value is the program path as stored). They are listed here as every finding is; the [[./shellbags|Shellbags]] and [[./appcompatcache|AppCompatCache]] subtabs show their times, positions and flags and say what an entry proves.
+- Registry Reader reads the Shellbags of every `NTUSER.DAT` and `UsrClass.dat` (rows of the type `shellbag:folder_access`, the value is the folder path) and the AppCompatCache (ShimCache) of every control set of a SYSTEM hive (type `presence:shimcache`, the value is the program path as stored). They are listed here when **Show Shellbags and AppCompatCache entries** is checked (see Filters and controls); the [[./shellbags|Shellbags]] and [[./appcompatcache|AppCompatCache]] subtabs always show them, with their times, positions and flags, and say what an entry proves.
 - A `presence:shimcache` row shows that a program file was present, not that it was run. A `shellbag:folder_access` row shows that a folder was shown through the Windows shell in the user profile (an Explorer window, the file dialog of a program) or lies on the path to such a folder.
-- A system with much use has several thousand such rows. The type filter shows all types or one: pick `presence:shimcache` to see only them, or another type to see that one. It cannot leave one type out and show all others.
+- A cache holds at most 1,024 entries per control set (on the real systems at hand between 211 and 1,024 per system), and a profile in long use has hundreds of shellbag entries. All other rules together give some dozen rows per hive, which is why these rows are left out of the table at first. With the check box on, the type filter shows all types or one of them.
 - Since #17, to find the key a rule names, Registry Reader always walks the hive from its root key by key. Before, it first asked regipy for the key by its path; regipy drops the first part of a path that does not start with a backslash, so a rule for `Local Settings\Software\…` of a `UsrClass.dat` got the key `Software\…` of the root when the hive has one. One earlier rule was read from the wrong key for this reason: the machine-wide Internet Settings policies (`network:internet_policy`, `Policies\Microsoft\Windows\CurrentVersion\Internet Settings` of the SOFTWARE hive) got the values of `Microsoft\Windows\CurrentVersion\Internet Settings`, which is not the policy key, and stored them with the path of the policy key. On all 11 SOFTWARE hive copies of real systems at hand this was so: 5 values of the other key per hive, where the policy key holds one value (on one hive none). Since #17 the rows are those of the policy key. For every other key path that the earlier rules name (686 of the 697 lookups on 85 hive copies) regipy found no key, and the walk was used as it is now: their rows are the same as before. A case ingested before keeps the wrong `network:internet_policy` rows until the results of Registry Reader are ingested again (**Ingest Results**).
 
 ## Keys and values that cannot be read

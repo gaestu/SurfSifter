@@ -6,7 +6,7 @@ Displays OS-level detection indicators with filtering support.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 
@@ -38,6 +38,8 @@ class IndicatorsTableModel(QAbstractTableModel):
         self.evidence_id: Optional[int] = None
         self._rows: List[Dict[str, Any]] = []
         self._filter_type: Optional[str] = None
+        # Types whose rows are left out (those with a subtab of their own)
+        self._excluded_types: Tuple[str, ...] = ()
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
         if parent.isValid():
@@ -95,6 +97,14 @@ class IndicatorsTableModel(QAbstractTableModel):
         self._filter_type = indicator_type if indicator_type else None
         self.reload()
 
+    def set_filters(
+        self, indicator_type: Optional[str], excluded_types: Sequence[str] = (),
+    ) -> None:
+        """Show one type (None: all) without the rows of ``excluded_types``."""
+        self._filter_type = indicator_type if indicator_type else None
+        self._excluded_types = tuple(excluded_types)
+        self.reload()
+
     def reload(self) -> None:
         if not self.case_data or self.evidence_id is None:
             self.beginResetModel()
@@ -102,5 +112,9 @@ class IndicatorsTableModel(QAbstractTableModel):
             self.endResetModel()
             return
         self.beginResetModel()
-        self._rows = self.case_data.iter_indicators(int(self.evidence_id), indicator_type=self._filter_type)
+        self._rows = self.case_data.iter_indicators(
+            int(self.evidence_id),
+            indicator_type=self._filter_type,
+            exclude_types=self._excluded_types,
+        )
         self.endResetModel()

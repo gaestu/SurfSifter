@@ -2011,6 +2011,11 @@ _SHIMCACHE_VALUE = "appcompatcache"
 # are left out (a crafted value can give a report per 12 bytes)
 _SHIMCACHE_MAX_REPORTS = 20
 
+# The rule gives at most this many rows per hive; then reading stops and says
+# so. A cache holds at most 1024 entries per control set; a crafted hive can
+# point a thousand control set keys at one value of some ten thousand entries
+_SHIMCACHE_MAX_ROWS = 200_000
+
 
 def _process_shimcache(
     key,
@@ -2055,7 +2060,9 @@ def _process_shimcache(
     that cannot be read, a value that ends early and a second value of the
     name go to ``problems`` (at most ``_SHIMCACHE_MAX_REPORTS`` about the
     entries of one value, then their number); the entries that could be
-    read are kept.
+    read are kept. ``findings`` holds the rows of this rule for the hive:
+    at ``_SHIMCACHE_MAX_ROWS`` reading stops, and each value that is not
+    read, or not read to its end, is reported.
     """
     parts = [p for p in key_path_str.split("\\") if p]
     if len(parts) < 2 or not _CONTROL_SET_NAME.fullmatch(parts[0]):
@@ -2091,6 +2098,13 @@ def _process_shimcache(
             f"(type {getattr(val, 'value_type', None)}); no entry was read",
         )
         return
+    if len(findings) >= _SHIMCACHE_MAX_ROWS:
+        _report(
+            problems, subject,
+            f"value {val_name!r} was not read: the hive gave {_SHIMCACHE_MAX_ROWS:d} "
+            f"entries before it; its entries are missing",
+        )
+        return
 
     result = parse_appcompatcache(data)
     for problem in result.problems[:_SHIMCACHE_MAX_REPORTS]:
@@ -2103,7 +2117,15 @@ def _process_shimcache(
         )
 
     value_path = f"{key_path_str}\\{val_name}"
-    for entry in result.entries:
+    for stored, entry in enumerate(result.entries):
+        if len(findings) >= _SHIMCACHE_MAX_ROWS:
+            _report(
+                problems, subject,
+                f"value {val_name!r}: reading stopped after {stored:d} of its "
+                f"{len(result.entries):d} entries, the hive gave {_SHIMCACHE_MAX_ROWS:d} "
+                f"entries; the other entries are missing",
+            )
+            break
         findings.append(RegistryFinding(
             detector_id=target.get("name"),
             name=indicator,

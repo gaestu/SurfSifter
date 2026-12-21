@@ -2123,6 +2123,10 @@ DECRYPT_AUDIT_SCHEMA = TableSchema(
 )
 
 
+# The table is in every evidence database (migration 0003). Nothing writes to
+# it or reads it: the helpers for it, with a scan of other tables for traces
+# of the Tor Browser, were never called and are removed. The table and this
+# schema stay, so that an evidence database of any version validates
 BROWSER_INDICATORS_SCHEMA = TableSchema(
     name="browser_indicators",
     columns=[

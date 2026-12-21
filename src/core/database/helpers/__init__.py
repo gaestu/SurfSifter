@@ -762,15 +762,6 @@ from .dpapi import (
     reset_decrypt_status_by_evidence,
 )
 
-# Browser Indicators
-from .browser_indicators import (
-    insert_browser_indicator,
-    insert_browser_indicators,
-    get_browser_indicators,
-    delete_browser_indicators_by_run,
-    aggregate_tor_indicators,
-)
-
 __all__ = [
     # Generic CRUD
     "delete_by_run",
@@ -1343,10 +1334,4 @@ __all__ = [
     "delete_chromium_app_keys_by_evidence",
     "delete_decrypt_audit_by_evidence",
     "reset_decrypt_status_by_evidence",
-    # Browser Indicators
-    "insert_browser_indicator",
-    "insert_browser_indicators",
-    "get_browser_indicators",
-    "delete_browser_indicators_by_run",
-    "aggregate_tor_indicators",
 ]
