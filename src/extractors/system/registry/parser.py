@@ -403,6 +403,28 @@ class _NamedValues:
             self._check_list()
         return value
 
+    def read(self, name: str) -> Tuple[Any, Optional[bytes]]:
+        """
+        ``(data, inline)`` of the value ``name`` as ``_value_data`` gives
+        them; ``(None, None)`` when it is not there or could not be read.
+
+        ``get_value`` hands over the data without the value's type. Data of
+        at most 4 bytes kept in the value record arrives as a number (#244):
+        only for a number, the value is looked up again in the key's values
+        the way ``get_value`` finds it (the first of that name), to learn
+        its type. A number whose value is not found again stays the number.
+        """
+        data = self.get(name)
+        if not isinstance(data, int) or isinstance(data, bool):
+            return data, None
+        try:
+            for val in self._key.iter_values(trim_values=False):
+                if getattr(val, "name", None) == name:
+                    return _value_data(val)
+        except Exception as e:
+            LOGGER.debug("Type of value %r of %s could not be read: %s", name, self._subject, e)
+        return data, None
+
 
 def _report_values_without_row(
     problems: Optional[List[HiveProblem]],
@@ -754,7 +776,9 @@ def _process_registry_key(
     # Check if we need to extract all values (e.g. Run keys)
     if key_def.get("extract_all_values"):
         def all_values_entry(val, val_name) -> None:
-            val_content = val.value
+            # Data of at most 4 bytes kept in the value record is read from
+            # those 4 bytes, not stored as regipy's number (#244)
+            val_content, inline = _value_data(val)
 
             if isinstance(val_content, bytes) and str(
                 getattr(val, "value_type", "")
@@ -783,7 +807,8 @@ def _process_registry_key(
                     "type": key_def.get("indicator"),
                     "value_name": val_name,
                     "raw_value": raw_for_json,
-                    "key_last_modified": str(key.header.last_modified)
+                    "key_last_modified": str(key.header.last_modified),
+                    **_inline_extra(inline),
                 }, default=str)
             ))
 
@@ -816,16 +841,18 @@ def _process_registry_key(
         val_name = val_def.get("name")
         val_regex = val_def.get("regex")
 
-        registry_value = key_values.get(val_name)
+        # Data of at most 4 bytes kept in the value record is read from those
+        # 4 bytes, not taken as regipy's number (#244)
+        registry_value, inline = key_values.read(val_name)
 
         if registry_value is None:
             continue
 
         value_content = registry_value
         display_value = value_content  # Human-readable display value
-        extra_data = {}  # Additional metadata for extra_json
+        extra_data = _inline_extra(inline)  # Additional metadata for extra_json
 
-        # Regex check
+        # Regex check (against the text read)
         if val_regex:
             if not re.match(val_regex, str(value_content)):
                 continue
@@ -1011,16 +1038,32 @@ def _process_software_entry(
     }
 
     display_name = None
+    # Hive value name -> hex of the 4 bytes of its value record, for each
+    # field read from them (#244)
+    inline_values: Dict[str, str] = {}
 
     try:
         for field_name in SOFTWARE_FIELDS:
             try:
-                value = named_values.get(field_name)
+                # Data of at most 4 bytes kept in the value record is read
+                # from those 4 bytes, which are kept per value (#244)
+                value, inline = named_values.read(field_name)
+                if inline is not None:
+                    inline_values[field_name] = inline.hex()
                 if value is not None:
                     # Convert to appropriate type
                     if field_name == "EstimatedSize":
-                        # Size in KB
-                        software_data["size_kb"] = value
+                        # Size in KB: a number (REG_DWORD) or a text of
+                        # digits. Anything else (binary data, read as hex
+                        # since #244) is kept as read, not as a size
+                        if (
+                            isinstance(value, int) and not isinstance(value, bool)
+                        ) or (isinstance(value, str) and value.isascii() and value.isdigit()):
+                            software_data["size_kb"] = value
+                        else:
+                            software_data["estimated_size_raw"] = (
+                                value.hex() if isinstance(value, bytes) else str(value)
+                            )
                     elif field_name == "InstallDate":
                         # YYYYMMDD format - parse if valid
                         software_data["install_date"] = str(value)
@@ -1058,6 +1101,10 @@ def _process_software_entry(
     # Skip entries without DisplayName (likely orphan/system entries)
     if not display_name:
         return
+
+    if inline_values:
+        # regipy does not hand over how many of the 4 bytes are data
+        software_data["data_inline_values"] = inline_values
 
     # Check for forensically interesting software
     is_forensic = False
@@ -1124,10 +1171,16 @@ def _process_typed_urls(
     # Read URL values (whole: by default regipy cuts a text after 256
     # characters, #219)
     url_values: Dict[str, str] = {}
+    # Value name -> the 4 bytes of its value record, for a URL read from
+    # them (data of at most 4 bytes, #244)
+    url_inline: Dict[str, bytes] = {}
 
     def url_entry(val, val_name) -> None:
         if val_name and val_name.lower() != "(default)":
-            url_values[val_name] = str(val.value)
+            data, inline = _value_data(val)
+            url_values[val_name] = str(data)
+            if inline is not None:
+                url_inline[val_name] = inline
 
     _read_each_value(key, _key_subject(key_path_str), problems, url_entry)
 
@@ -1171,6 +1224,7 @@ def _process_typed_urls(
         }
         if timestamp:
             extra_data["timestamp_utc"] = timestamp.isoformat()
+        extra_data.update(_inline_extra(url_inline.get(val_name)))
 
         findings.append(RegistryFinding(
             detector_id=target.get("name"),
@@ -1338,6 +1392,53 @@ def _inline_data(val) -> Optional[bytes]:
     return None
 
 
+# The text types of ``_INLINE_FIELD_TYPES`` (regipy decodes their data as text)
+_INLINE_TEXT_TYPES = frozenset({"REG_SZ", "REG_EXPAND", "REG_EXPAND_SZ"})
+
+
+def _inline_text(inline: bytes) -> Tuple[str, bool]:
+    """
+    The text of the 4 bytes of a value record: UTF-16LE up to the first
+    terminator (0x00 0x00 on a 2-byte boundary), all 4 bytes when there is
+    none; an empty string when the terminator comes first. The second item
+    is False when the text is not valid UTF-16 (U+FFFD in its place, #219).
+    """
+    end = len(inline)
+    for i in range(0, len(inline) - 1, 2):
+        if inline[i] == 0 and inline[i + 1] == 0:
+            end = i
+            break
+    return _decode_utf16le(inline[:end])
+
+
+def _value_data(val) -> Tuple[Any, Optional[bytes]]:
+    """
+    ``(data, inline)`` of a value as regipy hands it over (``val.value``,
+    ``val.value_type``). Data of at most 4 bytes that the hive keeps in the
+    value record and regipy hands over as a number (``_inline_data``) is read
+    from those 4 bytes (#244): a text (``REG_SZ``, ``REG_EXPAND_SZ``) as the
+    text up to its terminator (``_inline_text``), binary data (``REG_BINARY``,
+    ``REG_NONE``) as the hex of the 4 bytes; ``inline`` is then the 4 bytes.
+    How many of them are data is not handed over. Any other value gives
+    ``(val.value, None)``: a ``REG_DWORD`` or ``REG_QWORD`` stays its number.
+    """
+    inline = _inline_data(val)
+    if inline is None:
+        return getattr(val, "value", None), None
+    if str(getattr(val, "value_type", "")) in _INLINE_TEXT_TYPES:
+        return _inline_text(inline)[0], inline
+    return inline.hex(), inline
+
+
+def _inline_extra(inline: Optional[bytes]) -> Dict[str, Any]:
+    """The keys of ``extra_json`` of a row whose value was read from the 4
+    bytes of its value record (``data_inline``, ``data_inline_hex``, as
+    #216 names them); none for any other row."""
+    if inline is None:
+        return {}
+    return {"data_inline": True, "data_inline_hex": inline.hex()}
+
+
 def _process_word_wheel_query(
     key,
     key_def: Dict[str, Any],
@@ -1409,8 +1510,7 @@ def _process_word_wheel_query(
         if inline is not None:
             # Read from the 4 bytes of the value record, which are kept:
             # how many of them are data is not known (#216)
-            extra_data["data_inline"] = True
-            extra_data["data_inline_hex"] = inline.hex()
+            extra_data.update(_inline_extra(inline))
         if not term_valid and term_bytes is not None:
             # Kept with U+FFFD in place of what cannot be decoded, and
             # the value's data as stored (#219)

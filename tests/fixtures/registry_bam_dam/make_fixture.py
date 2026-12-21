@@ -9,7 +9,10 @@
   ``fill_values_hive.pl``;
 - ``time_zone_SYSTEM.hive`` and ``time_zone_SOFTWARE.hive``, the hives of the
   tests of network profile times in local time (#187), filled by
-  ``fill_time_zone_hives.pl``.
+  ``fill_time_zone_hives.pl``;
+- ``registry_inline.hive``, the hive of the tests of data of at most 4 bytes
+  that the hive keeps in the value record itself (#244), filled by
+  ``fill_inline_hive.pl``.
 
 The tests read the committed hives with regipy and need nothing of this. Only
 making the hives again needs Perl with ``Win::Hivex`` (the Perl binding of
@@ -46,6 +49,8 @@ VALUES_FILL = HERE / "fill_values_hive.pl"
 TZ_SYSTEM_HIVE = HERE / "time_zone_SYSTEM.hive"
 TZ_SOFTWARE_HIVE = HERE / "time_zone_SOFTWARE.hive"
 TZ_FILL = HERE / "fill_time_zone_hives.pl"
+INLINE_HIVE = HERE / "registry_inline.hive"
+INLINE_FILL = HERE / "fill_inline_hive.pl"
 
 # Written as UTF-16 by fill_names_hive.pl; the 2 bytes of the middle
 # character become a lone high surrogate
@@ -155,6 +160,10 @@ def main() -> int:
     )
     for hive in (TZ_SYSTEM_HIVE, TZ_SOFTWARE_HIVE):
         print(f"{hive}: {hive.stat().st_size} bytes")
+
+    INLINE_HIVE.write_bytes(empty_hive("INLINE"))
+    subprocess.run(["perl", str(INLINE_FILL), str(INLINE_HIVE)], check=True)
+    print(f"{INLINE_HIVE}: {INLINE_HIVE.stat().st_size} bytes")
     return 0
 
 
