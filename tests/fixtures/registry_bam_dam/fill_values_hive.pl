@@ -67,12 +67,15 @@ my $EXPLORER = ["Software", "Microsoft", "Windows", "CurrentVersion", "Explorer"
 
 # --- NTUSER: WordWheelQuery, RecentDocs, TypedURLs and TypedURLsTime
 $h->node_set_values(key_at(@$EXPLORER, "WordWheelQuery"), [
-    value("MRUListEx", $BINARY, mru(3, 2, 1, 0)),
+    value("MRUListEx", $BINARY, mru(4, 3, 2, 1, 0)),
     value("0", $BINARY, utf16z("Rechnung 2024")),
     value("1", $BINARY, utf16z($LONG_TERM)),
     value("2", $BINARY, $BROKEN_TERM),
     # "AB" and its end, with a last byte too many: an odd length
     value("3", $BINARY, "A\x00B\x00\x00\x00\x00"),
+    # A search for one letter: "a" and its end, 4 bytes, which the hive keeps
+    # in the value record itself (regipy hands them over as a number, #216)
+    value("4", $BINARY, utf16z("a")),
 ]);
 $h->node_set_values(key_at(@$EXPLORER, "RecentDocs", ".jpg"), [
     value("MRUListEx", $BINARY, mru(2, 1, 0)),

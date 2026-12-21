@@ -16,7 +16,7 @@ from core.logging import get_logger
 from ...callbacks import ExtractorCallbacks
 from ..._shared.extracted_paths import resolve_stored_path, stored_path
 from .local_time import ExportedHive, add_utc_to_local_times
-from .parser import process_hive_file
+from .parser import HiveOpenError, process_hive_file
 from .rules_util import load_registry_rules
 
 LOGGER = get_logger("extractors.system.registry.ingestion")
@@ -142,7 +142,9 @@ def run_registry_ingestion(
             "original_path": hive_info.get("original_path"),
             "partition_index": hive_partition,
             "matched_rules": [],
-            "findings": 0
+            "findings": 0,
+            # False when regipy could not open the hive (#216)
+            "opened": True,
         }
 
         # We need to match the hive to the target based on the original path
@@ -154,6 +156,14 @@ def run_registry_ingestion(
         original_path = hive_info.get("original_path", "")
         # Normalize path separators for matching
         original_path_normalized = original_path.replace("\\", "/")
+
+        # The hive as reports name it, and what was reported of it: several
+        # rules pass the same key, and the same problem is reported once per
+        # hive (#216)
+        where = source_hive_path
+        if hive_partition is not None:
+            where = f"{where} (partition {hive_partition})"
+        reported_of_hive: set = set()
 
         for target in registry_targets:
             if callbacks.is_cancelled() is True:
@@ -183,17 +193,18 @@ def run_registry_ingestion(
             if matches_target:
                 callbacks.on_log(f"Hive {hive_info.get('filename')} matches target '{target.get('name')}'", "info")
                 try:
-                    # What a handler could not read in the hive (#19)
+                    # What is in the hive and could not be read: a key, a
+                    # list of subkeys or of values, a value (#19, #216)
                     problems: list = []
                     findings = process_hive_file(hive_full_path, target, problems=problems)
                     for problem in problems:
                         # Reported as an error: the findings that could be
                         # read are stored, others may be missing and the
                         # ingestion ends partial
-                        where = source_hive_path
-                        if hive_partition is not None:
-                            where = f"{where} (partition {hive_partition})"
                         message = f"{problem.subject} of {where}: {problem.detail}"
+                        if message in reported_of_hive:
+                            continue
+                        reported_of_hive.add(message)
                         callbacks.on_error(message)
                         summary["errors"].append(message)
                         hive_errors += 1
@@ -207,6 +218,21 @@ def run_registry_ingestion(
                         callbacks.on_log(f"  -> Found {len(findings)} indicators for '{target.get('name')}'", "info")
                     else:
                         callbacks.on_log(f"  -> No indicators found for '{target.get('name')}'", "info")
+
+                except HiveOpenError as e:
+                    # None of its keys can be read: reported once, not as
+                    # "No indicators found", and no other rule is tried on
+                    # it (#216). The ingestion ends partial, or error when
+                    # no hive gave a finding
+                    message = (
+                        f"Hive {where} could not be opened ({e}); none of its keys "
+                        f"were read"
+                    )
+                    callbacks.on_error(message)
+                    summary["errors"].append(message)
+                    hive_summary["opened"] = False
+                    hive_errors += 1
+                    break
 
                 except Exception as e:
                     LOGGER.error("Error processing hive %s with target %s: %s",

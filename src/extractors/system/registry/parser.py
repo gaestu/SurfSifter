@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import codecs
 import json
+from collections import Counter
 import re
 import struct
 from dataclasses import dataclass
@@ -212,19 +213,234 @@ class RegistryFinding:
     extra_json: str | None = None
 
 
-def _get_key_robust(hive, path: str):
+# =============================================================================
+# What could not be read (#19, #216)
+# =============================================================================
+
+@dataclass(slots=True)
+class HiveProblem:
+    """
+    Something in a hive that is there and could not be read, so that
+    findings can be missing: ``subject`` names what (for example
+    ``Key <path>`` or ``BAM/DAM key <path>``), ``detail`` what happened. The
+    caller adds the hive it read.
+    """
+    subject: str
+    detail: str
+
+
+class HiveOpenError(Exception):
+    """regipy could not open the hive file: none of its keys was read. The
+    text says why."""
+
+
+def _report(problems: Optional[List[HiveProblem]], subject: str, detail: str) -> None:
+    """
+    The one way the parser reports what it could not read: a warning in
+    ``processing.log`` and, when the caller passed a list, a ``HiveProblem``
+    in it. Several rules can pass the same key, so the list can hold the
+    same problem more than once: the ingestion reports each once per hive
+    (with a set; a check of the list here would take time that grows with
+    the square of the number of problems a crafted hive can give).
+    """
+    LOGGER.warning("%s: %s", subject, detail)
+    if problems is not None:
+        problems.append(HiveProblem(subject=subject, detail=detail))
+
+
+def _key_subject(path: str) -> str:
+    """The subject of a report about the key at ``path`` (the walked path)."""
+    return f"Key {path}" if path else "The root key"
+
+
+def _count_of(key, name: str) -> Optional[int]:
+    """``subkey_count`` or ``values_count`` of a key record; None when the
+    key object has no such number."""
+    count = getattr(key, name, None)
+    if not isinstance(count, int) or isinstance(count, bool):
+        return None
+    return count
+
+
+class _ListRead:
+    """
+    How far a list of a key (its subkeys or its values) was read: regipy
+    hands over nothing, without an error, for a list of subkeys whose
+    signature it does not know, and stops without an error at a value record
+    it cannot parse; only the count in the key record shows it.
+    """
+    __slots__ = ("count", "read", "error")
+
+    def __init__(self, count: Optional[int]):
+        self.count = count
+        self.read = 0
+        self.error: Optional[Exception] = None
+
+    def _of(self) -> str:
+        return f" of {self.count}" if self.count is not None else ""
+
+    def _short(self) -> bool:
+        return self.count is not None and self.read < self.count
+
+    def subkeys_detail(self) -> Optional[str]:
+        """What a report of a list of subkeys not read in full says; None
+        when it was read in full."""
+        if self.error is not None:
+            return (
+                f"reading the list of its subkeys stopped after {self.read:d}{self._of()} "
+                f"({type(self.error).__name__}: {self.error}); the keys below the others "
+                f"were not read, and findings below them may be missing"
+            )
+        if self._short():
+            return (
+                f"{self.read:d} of its {self.count:d} subkeys could be read; the other "
+                f"{self.count - self.read:d} were not read, and findings below them "
+                f"may be missing"
+            )
+        return None
+
+    def values_detail(self) -> Optional[str]:
+        """What a report of a list of values not read in full says (the
+        texts of BAM/DAM since #19); None when it was read in full."""
+        if self.error is not None:
+            return (
+                f"reading its values stopped after {self.read:d}{self._of()} "
+                f"({type(self.error).__name__}: {self.error}); the others were not "
+                f"read, and entries among them may be missing"
+            )
+        if self._short():
+            return (
+                f"{self.read:d} of its {self.count:d} values could be read; the other "
+                f"{self.count - self.read:d} were not read, and entries among them "
+                f"may be missing"
+            )
+        return None
+
+
+def _iter_subkeys_counted(key, listing: _ListRead):
+    """
+    The subkeys of ``key`` as regipy hands them over, counted in
+    ``listing``; what regipy raises ends the iteration and is kept in
+    ``listing.error``.
+    """
+    try:
+        subkeys = key.iter_subkeys()
+        if subkeys is None:
+            return
+        for subkey in subkeys:
+            listing.read += 1
+            yield subkey
+    except Exception as e:
+        listing.error = e
+
+
+def _read_each_value(
+    key,
+    subject: str,
+    problems: Optional[List[HiveProblem]],
+    handle: Callable[[Any, Optional[str]], None],
+) -> None:
+    """
+    Every value of ``key`` (read whole, ``trim_values=False``, #219) with its
+    name as the hive stores it (``names.iter_named_values``, #213) to
+    ``handle(value, name)``.
+
+    A value whose handling raises is reported and the others are read. When
+    regipy hands over fewer values than the key has (it stops at a value
+    record it cannot read, skips a value whose large data it cannot read or
+    whose data type is 0x200000) or reading the list raises, the values
+    handed over are kept and that is reported.
+    """
+    listing = _ListRead(_count_of(key, "values_count"))
+    try:
+        for val, val_name in iter_named_values(key, trim_values=False):
+            listing.read += 1
+            try:
+                handle(val, val_name)
+            except Exception as e:
+                _report(
+                    problems, subject,
+                    f"value {val_name!r} could not be processed "
+                    f"({type(e).__name__}: {e}); no row was made for it",
+                )
+    except Exception as e:
+        listing.error = e
+    detail = listing.values_detail()
+    if detail:
+        _report(problems, subject, detail)
+
+
+class _NamedValues:
+    """
+    Values of a key looked up by name with ``key.get_value``, as before
+    #216. regipy's ``get_value`` returns None for a value that is not in the
+    key and also when it stopped reading the key's values before it: the
+    first time a value is missing (or ``get_value`` raises), the key's list
+    of values is read once with ``_read_each_value``, which reports a list
+    that cannot be read in full.
+    """
+
+    def __init__(self, key, subject: str, problems: Optional[List[HiveProblem]]):
+        self._key = key
+        self._subject = subject
+        self._problems = problems
+        self._checked = False
+
+    def _check_list(self) -> None:
+        if not self._checked:
+            self._checked = True
+            _read_each_value(self._key, self._subject, self._problems, lambda _v, _n: None)
+
+    def get(self, name: str) -> Any:
+        """The data of the value ``name`` (``key.get_value(name)``); None
+        when it is not there or could not be read."""
+        try:
+            value = self._key.get_value(name)
+        except Exception as e:
+            LOGGER.debug("Value %r of %s could not be read: %s", name, self._subject, e)
+            value = None
+        if value is None:
+            self._check_list()
+        return value
+
+
+def _report_values_without_row(
+    problems: Optional[List[HiveProblem]],
+    subject: str,
+    what: str,
+    reasons: "Counter[str]",
+) -> None:
+    """Values of a key that are there and gave no row because their data
+    cannot be read as ``what``: one report per key, with the count of each
+    reason."""
+    total = sum(reasons.values())
+    if not total:
+        return
+    listed = "; ".join(f"{reason}: {count:d}" for reason, count in sorted(reasons.items()))
+    _report(
+        problems, subject,
+        f"{total:d} of its values could not be read as {what} ({listed}); "
+        f"no rows were made for them",
+    )
+
+
+def _get_key_robust(hive, path: str, problems: Optional[List[HiveProblem]] = None):
     """
     Robustly get a registry key, handling path separators and case sensitivity.
 
     Args:
         hive: RegistryHive object
         path: Path string (e.g. "Microsoft\\Windows\\CurrentVersion")
+        problems: Optional list for what could not be read (``HiveProblem``)
 
     Returns:
         RegistryKey object
 
     Raises:
-        ValueError: If key not found
+        ValueError: If key not found. When a list of subkeys on the way
+            could not be read in full and the key was not among the subkeys
+            read, that is reported first (``_report``); a key that is not
+            in a list read in full is not reported.
 
     Note:
         Always uses manual traversal for WOW6432Node paths because regipy's
@@ -247,27 +463,41 @@ def _get_key_robust(hive, path: str):
     # Use manual traversal (case-insensitive) - required for WOW6432Node
     parts = [p for p in path.split("\\") if p]
     current_key = hive.root
+    walked: List[str] = []
 
     for part in parts:
-        found = False
-        for subkey in current_key.iter_subkeys():
-            if key_name(subkey).lower() == part.lower():
-                current_key = subkey
-                found = True
+        found = None
+        seen: List[str] = []
+        listing = _ListRead(_count_of(current_key, "subkey_count"))
+        for subkey in _iter_subkeys_counted(current_key, listing):
+            name = key_name(subkey)
+            if name.lower() == part.lower():
+                found = subkey
                 break
+            if len(seen) <= 10:
+                seen.append(name)
 
-        if not found:
-            # Detailed error for debugging
-            available = [key_name(k) for k in current_key.iter_subkeys()]
-            # Limit available list in error message
-            avail_str = ", ".join(available[:10]) + ("..." if len(available) > 10 else "")
+        if found is None:
+            detail = listing.subkeys_detail()
+            if detail:
+                # The key may be among the subkeys that could not be read
+                _report(problems, _key_subject("\\".join(walked)), detail)
+                raise ValueError(
+                    f"Key not found: {path} (failed at '{part}'): the list of "
+                    f"subkeys could not be read in full"
+                )
+            # Detailed error for debugging (at most 10 names)
+            avail_str = ", ".join(seen[:10]) + ("..." if len(seen) > 10 else "")
             raise ValueError(f"Key not found: {path} (failed at '{part}'). Available: {avail_str}")
+
+        current_key = found
+        walked.append(key_name(found))
 
     return current_key
 
 
 def _resolve_wildcard_path(
-    hive, path_pattern: str
+    hive, path_pattern: str, problems: Optional[List[HiveProblem]] = None,
 ) -> List[tuple]:
     """
     Resolve a registry path pattern that may contain wildcards (*) at any position.
@@ -282,29 +512,57 @@ def _resolve_wildcard_path(
     Args:
         hive: RegistryHive object
         path_pattern: Path pattern with optional * wildcards
+        problems: Optional list for what could not be read (``HiveProblem``)
 
     Returns:
         List of (resolved_path_str, key_object) tuples
+
+    A key that is not in the hive is left out without a report. A list of
+    subkeys on the way that cannot be read in full is reported when the keys
+    the pattern looks for may be among the subkeys not read: always at a
+    ``*``; at an exact part when the part was not among the subkeys read
+    (the walk stops at the part it looks for, as regipy's does).
     """
     parts = [p for p in path_pattern.replace("/", "\\").split("\\") if p]
 
     if "*" not in parts:
         # No wildcards — resolve directly
         try:
-            key = _get_key_robust(hive, path_pattern)
+            key = _get_key_robust(hive, path_pattern, problems)
             return [(path_pattern, key)]
-        except Exception as e:
+        except ValueError as e:
+            # Not in the hive, or reported by _get_key_robust
             LOGGER.debug("Failed to get key %s: %s", path_pattern, e)
+            return []
+        except Exception as e:
+            _report(
+                problems, _key_subject(path_pattern),
+                f"could not be found ({type(e).__name__}: {e}); findings of it "
+                f"may be missing",
+            )
             return []
 
     # Recursive expansion of wildcards
     results: List[tuple] = []
-    _expand_wildcard_parts(hive.root, parts, 0, [], results)
+    try:
+        _expand_wildcard_parts(hive.root, parts, 0, [], results, problems)
+    except Exception as e:
+        # The keys found up to here are kept
+        _report(
+            problems, f"Keys of the pattern {path_pattern}",
+            f"could not be walked in full ({type(e).__name__}: {e}); findings "
+            f"below them may be missing",
+        )
     return results
 
 
 def _expand_wildcard_parts(
-    current_key, parts: List[str], index: int, path_acc: List[str], results: List[tuple]
+    current_key,
+    parts: List[str],
+    index: int,
+    path_acc: List[str],
+    results: List[tuple],
+    problems: Optional[List[HiveProblem]] = None,
 ) -> None:
     """
     Recursively expand wildcard parts in a registry path.
@@ -315,6 +573,8 @@ def _expand_wildcard_parts(
         index: Current index into parts
         path_acc: Accumulated resolved path components
         results: Output list of (path_str, key) tuples
+        problems: Optional list for what could not be read (see
+            ``_resolve_wildcard_path``)
     """
     if index >= len(parts):
         # All parts resolved — add the current key
@@ -322,53 +582,41 @@ def _expand_wildcard_parts(
         return
 
     part = parts[index]
+    listing = _ListRead(_count_of(current_key, "subkey_count"))
 
     if part == "*":
-        # Expand: iterate all subkeys at this level
-        try:
-            for subkey in current_key.iter_subkeys():
-                _expand_wildcard_parts(
-                    subkey, parts, index + 1,
-                    path_acc + [key_name(subkey)], results
-                )
-        except Exception as e:
-            LOGGER.debug("Failed to expand wildcard at %s: %s", "\\".join(path_acc), e)
+        # Expand: iterate all subkeys at this level; the subkeys that could
+        # be read are walked
+        for subkey in _iter_subkeys_counted(current_key, listing):
+            _expand_wildcard_parts(
+                subkey, parts, index + 1,
+                path_acc + [key_name(subkey)], results, problems,
+            )
+        detail = listing.subkeys_detail()
+        if detail:
+            _report(problems, _key_subject("\\".join(path_acc)), detail)
     else:
         # Exact match: case-insensitive lookup
         found = None
-        try:
-            for subkey in current_key.iter_subkeys():
-                if key_name(subkey).lower() == part.lower():
-                    found = subkey
-                    break
-        except Exception:
-            pass
+        for subkey in _iter_subkeys_counted(current_key, listing):
+            if key_name(subkey).lower() == part.lower():
+                found = subkey
+                break
 
         if found is not None:
             _expand_wildcard_parts(
                 found, parts, index + 1,
-                path_acc + [key_name(found)], results
+                path_acc + [key_name(found)], results, problems,
             )
         else:
-            LOGGER.debug(
-                "Key part '%s' not found under %s", part, "\\".join(path_acc) or "(root)"
-            )
-
-
-@dataclass(slots=True)
-class HiveProblem:
-    """
-    Something a handler could not read in a hive, so that findings are
-    missing: ``subject`` names what (for example ``BAM/DAM key <path>``),
-    ``detail`` what happened. The caller adds the hive it read.
-    """
-    subject: str
-    detail: str
-
-
-# Handlers that report what they could not read (keyword ``problems``); the
-# other handlers are called as before
-_HANDLERS_REPORTING_PROBLEMS = frozenset({"bam_dam"})
+            detail = listing.subkeys_detail()
+            if detail:
+                # The part may be among the subkeys that could not be read
+                _report(problems, _key_subject("\\".join(path_acc)), detail)
+            else:
+                LOGGER.debug(
+                    "Key part '%s' not found under %s", part, "\\".join(path_acc) or "(root)"
+                )
 
 
 def process_hive_file(
@@ -382,12 +630,17 @@ def process_hive_file(
     Args:
         hive_path: Path to the local hive file
         target: Target definition from rules
-        problems: Optional list; a handler that reports what it could not
-            read (``_HANDLERS_REPORTING_PROBLEMS``) appends a ``HiveProblem``
-            to it
+        problems: Optional list; what is in the hive and could not be read
+            (a key, a list of subkeys, a list of values, a value) is
+            appended to it as a ``HiveProblem`` (``_report``). A key that is
+            not in the hive is not reported.
 
     Returns:
-        List of RegistryFinding objects
+        List of RegistryFinding objects: what could be read, also when
+        problems were reported
+
+    Raises:
+        HiveOpenError: regipy could not open the hive
     """
     try:
         from regipy.registry import RegistryHive  # type: ignore
@@ -399,7 +652,11 @@ def process_hive_file(
 
     try:
         hive = RegistryHive(str(hive_path))
+    except Exception as e:
+        LOGGER.warning("Hive %s could not be opened: %s", hive_path, e)
+        raise HiveOpenError(f"{type(e).__name__}: {e}") from e
 
+    try:
         for action in target.get("actions", []):
             if action.get("type") != "registry_reader":
                 continue
@@ -411,7 +668,7 @@ def process_hive_file(
                     continue
 
                 # Resolve wildcard patterns into concrete key paths
-                resolved_paths = _resolve_wildcard_path(hive, key_path_pattern)
+                resolved_paths = _resolve_wildcard_path(hive, key_path_pattern, problems)
 
                 for resolved_path, resolved_key in resolved_paths:
                     try:
@@ -426,10 +683,19 @@ def process_hive_file(
                             problems=problems,
                         )
                     except Exception as e:
-                        LOGGER.debug("Failed to process key %s in hive %s: %s", resolved_path, hive_path, e)
+                        _report(
+                            problems, _key_subject(resolved_path),
+                            f"could not be read ({type(e).__name__}: {e}); findings "
+                            f"of it may be missing",
+                        )
 
     except Exception as e:
-        LOGGER.warning("Error processing hive %s: %s", hive_path, e)
+        # The findings read up to here are kept
+        _report(
+            problems, "The analysis",
+            f"stopped ({type(e).__name__}: {e}); findings of the keys after it "
+            f"may be missing",
+        )
 
     return findings
 
@@ -455,72 +721,76 @@ def _process_registry_key(
     key_path_str: str,
     problems: Optional[List[HiveProblem]] = None,
 ):
-    """Process a single registry key and extract values."""
+    """
+    Process a single registry key and extract values. What is in the key
+    and cannot be read is reported to ``problems`` (see
+    ``process_hive_file``).
+    """
 
     # Dispatch to custom handler if specified
     handler_name = key_def.get("custom_handler")
     if handler_name:
         handler = CUSTOM_HANDLERS.get(handler_name)
         if handler:
-            if handler_name in _HANDLERS_REPORTING_PROBLEMS:
-                handler(
-                    key, key_def, target, action, hive_path, findings, key_path_str,
-                    problems=problems,
-                )
-            else:
-                handler(key, key_def, target, action, hive_path, findings, key_path_str)
+            handler(
+                key, key_def, target, action, hive_path, findings, key_path_str,
+                problems=problems,
+            )
             return
         LOGGER.warning("Unknown custom handler: %s", handler_name)
 
     # Check if we need to extract specific values
     values_to_check = key_def.get("values", [])
+    subject = _key_subject(key_path_str)
 
     # Check if this is a software entry (Uninstall key) - extract full metadata
     if key_def.get("extract_software_entry"):
-        _process_software_entry(key, key_def, target, action, hive_path, findings, key_path_str)
+        _process_software_entry(
+            key, key_def, target, action, hive_path, findings, key_path_str,
+            problems=problems,
+        )
         return
 
     # Check if we need to extract all values (e.g. Run keys)
     if key_def.get("extract_all_values"):
-        try:
-            # trim_values=False: regipy hands binary data over as bytes and a
-            # text whole; by default it cuts binary data after 128 bytes (as
-            # hex text) and a text after 256 characters (#219)
-            for val, val_name in iter_named_values(key, trim_values=False):
-                val_content = val.value
+        def all_values_entry(val, val_name) -> None:
+            val_content = val.value
 
-                if isinstance(val_content, bytes) and str(
-                    getattr(val, "value_type", "")
-                ) in _BINARY_VALUE_TYPES:
-                    # Binary data is stored as hex, whole: what the row held
-                    # before #219 for data of at most 128 bytes
-                    display_content = val_content.hex()
-                    raw_for_json = display_content
-                elif isinstance(val_content, bytes):
-                    decoded = coerce_reg_string(val_content)
-                    display_content = decoded if decoded is not None else val_content.hex()
-                    raw_for_json = val_content.hex()
-                else:
-                    display_content = val_content
-                    raw_for_json = val_content
+            if isinstance(val_content, bytes) and str(
+                getattr(val, "value_type", "")
+            ) in _BINARY_VALUE_TYPES:
+                # Binary data is stored as hex, whole: what the row held
+                # before #219 for data of at most 128 bytes
+                display_content = val_content.hex()
+                raw_for_json = display_content
+            elif isinstance(val_content, bytes):
+                decoded = coerce_reg_string(val_content)
+                display_content = decoded if decoded is not None else val_content.hex()
+                raw_for_json = val_content.hex()
+            else:
+                display_content = val_content
+                raw_for_json = val_content
 
-                findings.append(RegistryFinding(
-                    detector_id=target.get("name"),
-                    name=key_def.get("indicator", target.get("name")),
-                    value=str(display_content),
-                    confidence=str(key_def.get("confidence", 1.0)),
-                    provenance=action.get("provenance", "registry"),
-                    hive=hive_path,
-                    path=f"{key_path_str}\\{val_name}",
-                    extra_json=json.dumps({
-                        "type": key_def.get("indicator"),
-                        "value_name": val_name,
-                        "raw_value": raw_for_json,
-                        "key_last_modified": str(key.header.last_modified)
-                    }, default=str)
-                ))
-        except Exception as e:
-            LOGGER.warning("Failed to iterate values for key %s: %s", key_path_str, e)
+            findings.append(RegistryFinding(
+                detector_id=target.get("name"),
+                name=key_def.get("indicator", target.get("name")),
+                value=str(display_content),
+                confidence=str(key_def.get("confidence", 1.0)),
+                provenance=action.get("provenance", "registry"),
+                hive=hive_path,
+                path=f"{key_path_str}\\{val_name}",
+                extra_json=json.dumps({
+                    "type": key_def.get("indicator"),
+                    "value_name": val_name,
+                    "raw_value": raw_for_json,
+                    "key_last_modified": str(key.header.last_modified)
+                }, default=str)
+            ))
+
+        # trim_values=False (in _read_each_value): regipy hands binary data
+        # over as bytes and a text whole; by default it cuts binary data
+        # after 128 bytes (as hex text) and a text after 256 characters (#219)
+        _read_each_value(key, subject, problems, all_values_entry)
         return
 
     # If no values specified, maybe we just want to flag the key existence?
@@ -538,15 +808,15 @@ def _process_registry_key(
         ))
         return
 
+    # A value that is missing because the key's list of values cannot be
+    # read in full is reported (#216)
+    key_values = _NamedValues(key, subject, problems)
+
     for val_def in values_to_check:
         val_name = val_def.get("name")
         val_regex = val_def.get("regex")
 
-        registry_value = None
-        try:
-            registry_value = key.get_value(val_name)
-        except Exception:
-            continue
+        registry_value = key_values.get(val_name)
 
         if registry_value is None:
             continue
@@ -711,7 +981,8 @@ def _process_software_entry(
     action: Dict[str, Any],
     hive_path: str,
     findings: List[RegistryFinding],
-    key_path_str: str
+    key_path_str: str,
+    problems: Optional[List[HiveProblem]] = None,
 ) -> None:
     """
     Process a software Uninstall key and extract full metadata.
@@ -727,7 +998,12 @@ def _process_software_entry(
         hive_path: Path to the hive file
         findings: List to append findings to
         key_path_str: Full registry path string
+        problems: Optional list for what could not be read; a value that is
+            missing because the key's list of values cannot be read in full
+            is reported (#216)
     """
+    named_values = _NamedValues(key, _key_subject(key_path_str), problems)
+
     # Collect all software metadata from this key
     software_data: Dict[str, Any] = {
         "registry_key": key_name(key),  # The Uninstall subkey name (e.g., "Google Chrome")
@@ -739,7 +1015,7 @@ def _process_software_entry(
     try:
         for field_name in SOFTWARE_FIELDS:
             try:
-                value = key.get_value(field_name)
+                value = named_values.get(field_name)
                 if value is not None:
                     # Convert to appropriate type
                     if field_name == "EstimatedSize":
@@ -833,42 +1109,56 @@ def _process_typed_urls(
     hive_path: str,
     findings: List[RegistryFinding],
     key_path_str: str,
+    problems: Optional[List[HiveProblem]] = None,
 ) -> None:
     """
     Process IE/Legacy Edge TypedURLs key.
 
     Correlates URL values with timestamps from the sibling TypedURLsTime key.
     Each value (url1, url2, ...) has a matching FILETIME timestamp.
+
+    A list of values of either key that cannot be read in full, and a list
+    of subkeys on the way to TypedURLsTime that cannot be read in full, are
+    reported to ``problems``; a TypedURLsTime that is not in the hive is not.
     """
-    # Read URL values
+    # Read URL values (whole: by default regipy cuts a text after 256
+    # characters, #219)
     url_values: Dict[str, str] = {}
-    try:
-        # trim_values=False: by default regipy cuts a text after 256
-        # characters (#219)
-        for val, val_name in iter_named_values(key, trim_values=False):
-            if val_name and val_name.lower() != "(default)":
-                url_values[val_name] = str(val.value)
-    except Exception as e:
-        LOGGER.debug("Failed to read TypedURLs values: %s", e)
-        return
+
+    def url_entry(val, val_name) -> None:
+        if val_name and val_name.lower() != "(default)":
+            url_values[val_name] = str(val.value)
+
+    _read_each_value(key, _key_subject(key_path_str), problems, url_entry)
 
     # Try to read sibling TypedURLsTime key for timestamps
     timestamps: Dict[str, Optional[datetime]] = {}
+    # Navigate to the parent and find TypedURLsTime
+    time_key_path = key_path_str.rsplit("\\", 1)[0] + "\\TypedURLsTime"
+    time_key = None
     try:
-        # Navigate to the parent and find TypedURLsTime
-        time_key_path = key_path_str.rsplit("\\", 1)[0] + "\\TypedURLsTime"
         from regipy.registry import RegistryHive  # type: ignore
         # The hive is already open; use _get_key_robust to find the sibling
         # We need to get the hive object — reconstruct from hive_path
         hive = RegistryHive(hive_path)
-        time_key = _get_key_robust(hive, time_key_path)
-        # trim_values=False: the FILETIME arrives as 8 bytes, not as hex text
-        # (#219)
-        for val, val_name in iter_named_values(time_key, trim_values=False):
+        time_key = _get_key_robust(hive, time_key_path, problems)
+    except ValueError as e:
+        # Not in the hive, or reported by _get_key_robust
+        LOGGER.debug("TypedURLsTime not available: %s", e)
+    except Exception as e:
+        _report(
+            problems, _key_subject(time_key_path),
+            f"could not be read ({type(e).__name__}: {e}); the URLs are stored "
+            f"without their times",
+        )
+
+    if time_key is not None:
+        def time_entry(val, val_name) -> None:
+            # The FILETIME arrives as 8 bytes, not as hex text (#219)
             if val_name and isinstance(val.value, bytes) and len(val.value) == 8:
                 timestamps[val_name] = filetime_to_datetime(val.value)
-    except Exception as e:
-        LOGGER.debug("TypedURLsTime not available: %s", e)
+
+        _read_each_value(time_key, _key_subject(time_key_path), problems, time_entry)
 
     # Create findings for each URL
     for val_name, url in url_values.items():
@@ -902,59 +1192,78 @@ def _process_recent_docs_extension(
     hive_path: str,
     findings: List[RegistryFinding],
     key_path_str: str,
+    problems: Optional[List[HiveProblem]] = None,
 ) -> None:
     """
     Process RecentDocs per-extension key (e.g., .jpg, .png).
 
     Each numbered value (0, 1, 2, ...) contains binary data with a
     UTF-16LE null-terminated filename followed by shell item data.
+
+    A list of values that cannot be read in full, a value that cannot be
+    processed, and the values whose data gives no file name (not binary,
+    shorter than 4 bytes, an empty name or one without its terminator;
+    counted) are reported to ``problems``.
     """
     # Determine the extension from the key path
     name_of_key = key_name(key)
     extension = name_of_key if name_of_key.startswith(".") else ""
+    subject = _key_subject(key_path_str)
+    without_row: Counter = Counter()
 
-    try:
-        # trim_values=False: the data arrives as bytes, not as hex text cut
-        # after 128 bytes (#219)
-        for val, val_name in iter_named_values(key, trim_values=False):
-            # Skip MRUListEx (the ordering value) and (Default)
-            if val_name and val_name.lower() in ("(default)", "mrulistex"):
-                continue
+    def recent_doc_entry(val, val_name) -> None:
+        # Skip MRUListEx (the ordering value) and (Default)
+        if val_name and val_name.lower() in ("(default)", "mrulistex"):
+            return
 
-            if not isinstance(val.value, bytes) or len(val.value) < 4:
-                continue
+        if _inline_data(val) is not None:
+            reason = "data of at most 4 bytes, kept in the value record"
+        elif not isinstance(val.value, bytes):
+            reason = "data not binary"
+        elif len(val.value) < 4:
+            reason = "data shorter than 4 bytes"
+        else:
+            reason = None
+        if reason:
+            without_row[reason] += 1
+            return
 
-            # Extract filename: UTF-16LE null-terminated string at start of binary data
-            name_bytes = _utf16le_name_bytes(val.value)
-            if name_bytes is None:
-                continue
-            filename, valid = _decode_utf16le(name_bytes)
+        # Extract filename: UTF-16LE null-terminated string at start of binary data
+        name_bytes = _utf16le_name_bytes(val.value)
+        if name_bytes is None:
+            reason = "no file name before the terminator, or no terminator"
+            without_row[reason] += 1
+            return
+        filename, valid = _decode_utf16le(name_bytes)
 
-            extra_data = {
-                "type": key_def.get("indicator", "recent_documents:image"),
-                "filename": filename,
-                "extension": extension,
-                "MRU_position": val_name,
-                "key_last_modified": str(key.header.last_modified),
-            }
-            if not valid:
-                # Kept with U+FFFD in place of what cannot be decoded, and
-                # the stored bytes (#219)
-                extra_data["text_not_valid_utf16"] = True
-                extra_data["filename_hex"] = name_bytes.hex()
+        extra_data = {
+            "type": key_def.get("indicator", "recent_documents:image"),
+            "filename": filename,
+            "extension": extension,
+            "MRU_position": val_name,
+            "key_last_modified": str(key.header.last_modified),
+        }
+        if not valid:
+            # Kept with U+FFFD in place of what cannot be decoded, and
+            # the stored bytes (#219)
+            extra_data["text_not_valid_utf16"] = True
+            extra_data["filename_hex"] = name_bytes.hex()
 
-            findings.append(RegistryFinding(
-                detector_id=target.get("name"),
-                name=key_def.get("indicator", "recent_documents:image"),
-                value=filename,
-                confidence=str(key_def.get("confidence", 0.75)),
-                provenance=action.get("provenance", "registry"),
-                hive=hive_path,
-                path=f"{key_path_str}\\{val_name}",
-                extra_json=json.dumps(extra_data, default=str),
-            ))
-    except Exception as e:
-        LOGGER.debug("Failed to process RecentDocs extension key %s: %s", key_path_str, e)
+        findings.append(RegistryFinding(
+            detector_id=target.get("name"),
+            name=key_def.get("indicator", "recent_documents:image"),
+            value=filename,
+            confidence=str(key_def.get("confidence", 0.75)),
+            provenance=action.get("provenance", "registry"),
+            hive=hive_path,
+            path=f"{key_path_str}\\{val_name}",
+            extra_json=json.dumps(extra_data, default=str),
+        ))
+
+    # trim_values=False (in _read_each_value): the data arrives as bytes,
+    # not as hex text cut after 128 bytes (#219)
+    _read_each_value(key, subject, problems, recent_doc_entry)
+    _report_values_without_row(problems, subject, "file names", without_row)
 
 
 def _decode_utf16le(raw: bytes) -> Tuple[str, bool]:
@@ -1005,6 +1314,30 @@ def _extract_utf16le_filename(data: bytes) -> Optional[str]:
         return None
 
 
+# Types whose data of at most 4 bytes regipy 5.2.0 hands over as the number
+# made of the 4-byte data field of the value record (``vk.data_offset``);
+# for another type (REG_DWORD, REG_QWORD) a number is the value itself
+_INLINE_FIELD_TYPES = frozenset({"REG_BINARY", "REG_NONE", "REG_SZ", "REG_EXPAND", "REG_EXPAND_SZ"})
+
+
+def _inline_data(val) -> Optional[bytes]:
+    """
+    The 4 bytes of the value record of a value whose data the hive keeps in
+    the record itself (at most 4 bytes): regipy hands such data of the types
+    of ``_INLINE_FIELD_TYPES`` over as the number made of that 4-byte field
+    (little-endian), not as bytes. None when the value is no such number.
+    How many of the 4 bytes are data is not handed over.
+    """
+    data = getattr(val, "value", None)
+    if (
+        isinstance(data, int) and not isinstance(data, bool)
+        and 0 <= data <= 0xFFFFFFFF
+        and str(getattr(val, "value_type", "")) in _INLINE_FIELD_TYPES
+    ):
+        return data.to_bytes(4, "little")
+    return None
+
+
 def _process_word_wheel_query(
     key,
     key_def: Dict[str, Any],
@@ -1013,69 +1346,93 @@ def _process_word_wheel_query(
     hive_path: str,
     findings: List[RegistryFinding],
     key_path_str: str,
+    problems: Optional[List[HiveProblem]] = None,
 ) -> None:
     """
     Process Windows Explorer WordWheelQuery (search box history).
 
     Each numbered value (0, 1, 2, ...) is a UTF-16LE encoded search term
-    with a null terminator.
+    with a null terminator. Data of at most 4 bytes (a search for one
+    letter: the letter and the terminator) is kept in the value record and
+    handed over by regipy as a number: the term is read from those 4 bytes
+    and the row has ``data_inline`` true (#216).
+
+    A list of values that cannot be read in full, a value that cannot be
+    processed, and the values whose data is neither binary, nor text, nor
+    kept in the value record (counted) are reported to ``problems``. A value
+    whose term is empty gives no row and is not reported.
     """
-    try:
-        # trim_values=False: the data arrives as bytes, not as hex text cut
-        # after 128 bytes, which was stored as the search term (#219)
-        for val, val_name in iter_named_values(key, trim_values=False):
-            # Skip MRUListEx and (Default)
-            if val_name and val_name.lower() in ("(default)", "mrulistex"):
-                continue
+    subject = _key_subject(key_path_str)
+    without_row: Counter = Counter()
 
-            search_term = None
-            term_bytes: Optional[bytes] = None
-            term_valid = True
-            if isinstance(val.value, bytes):
-                # UTF-16LE encoded with null terminator: strip the trailing
-                # null characters (2 bytes each) and decode. Data of an odd
-                # length is not valid UTF-16: its last byte is left out and
-                # the term is marked (#219)
-                term_bytes = val.value
-                odd = len(term_bytes) % 2 == 1
-                end = len(term_bytes) - 1 if odd else len(term_bytes)
-                while end >= 2 and term_bytes[end - 2:end] == b'\x00\x00':
-                    end -= 2
-                search_term, term_valid = _decode_utf16le(term_bytes[:end])
-                if odd:
-                    term_valid = False
-            elif isinstance(val.value, str):
-                search_term = val.value
-            else:
-                continue
+    def search_entry(val, val_name) -> None:
+        # Skip MRUListEx and (Default)
+        if val_name and val_name.lower() in ("(default)", "mrulistex"):
+            return
 
-            if not search_term:
-                continue
+        search_term = None
+        term_bytes: Optional[bytes] = None
+        term_valid = True
+        data = val.value
+        inline = _inline_data(val)
+        if inline is not None:
+            data = inline
+        if isinstance(data, bytes):
+            # UTF-16LE encoded with null terminator: strip the trailing
+            # null characters (2 bytes each) and decode. Data of an odd
+            # length is not valid UTF-16: its last byte is left out and
+            # the term is marked (#219)
+            term_bytes = data
+            odd = len(term_bytes) % 2 == 1
+            end = len(term_bytes) - 1 if odd else len(term_bytes)
+            while end >= 2 and term_bytes[end - 2:end] == b'\x00\x00':
+                end -= 2
+            search_term, term_valid = _decode_utf16le(term_bytes[:end])
+            if odd:
+                term_valid = False
+        elif isinstance(data, str):
+            search_term = data
+        else:
+            reason = "data neither binary nor text"
+            without_row[reason] += 1
+            return
 
-            extra_data = {
-                "type": key_def.get("indicator", "user_activity:explorer_search"),
-                "search_term": search_term,
-                "MRU_position": val_name,
-                "key_last_modified": str(key.header.last_modified),
-            }
-            if not term_valid and term_bytes is not None:
-                # Kept with U+FFFD in place of what cannot be decoded, and
-                # the value's data as stored (#219)
-                extra_data["text_not_valid_utf16"] = True
-                extra_data["search_term_hex"] = term_bytes.hex()
+        if not search_term:
+            return
 
-            findings.append(RegistryFinding(
-                detector_id=target.get("name"),
-                name=key_def.get("indicator", "user_activity:explorer_search"),
-                value=search_term,
-                confidence=str(key_def.get("confidence", 0.80)),
-                provenance=action.get("provenance", "registry"),
-                hive=hive_path,
-                path=f"{key_path_str}\\{val_name}",
-                extra_json=json.dumps(extra_data, default=str),
-            ))
-    except Exception as e:
-        LOGGER.debug("Failed to process WordWheelQuery key %s: %s", key_path_str, e)
+        extra_data = {
+            "type": key_def.get("indicator", "user_activity:explorer_search"),
+            "search_term": search_term,
+            "MRU_position": val_name,
+            "key_last_modified": str(key.header.last_modified),
+        }
+        if inline is not None:
+            # Read from the 4 bytes of the value record, which are kept:
+            # how many of them are data is not known (#216)
+            extra_data["data_inline"] = True
+            extra_data["data_inline_hex"] = inline.hex()
+        if not term_valid and term_bytes is not None:
+            # Kept with U+FFFD in place of what cannot be decoded, and
+            # the value's data as stored (#219)
+            extra_data["text_not_valid_utf16"] = True
+            extra_data["search_term_hex"] = term_bytes.hex()
+
+        findings.append(RegistryFinding(
+            detector_id=target.get("name"),
+            name=key_def.get("indicator", "user_activity:explorer_search"),
+            value=search_term,
+            confidence=str(key_def.get("confidence", 0.80)),
+            provenance=action.get("provenance", "registry"),
+            hive=hive_path,
+            path=f"{key_path_str}\\{val_name}",
+            extra_json=json.dumps(extra_data, default=str),
+        ))
+
+    # trim_values=False (in _read_each_value): the data arrives as bytes,
+    # not as hex text cut after 128 bytes, which was stored as the search
+    # term (#219)
+    _read_each_value(key, subject, problems, search_entry)
+    _report_values_without_row(problems, subject, "search terms", without_row)
 
 
 # Forensically interesting patterns in UserAssist decoded paths
@@ -1098,6 +1455,7 @@ def _process_user_assist(
     hive_path: str,
     findings: List[RegistryFinding],
     key_path_str: str,
+    problems: Optional[List[HiveProblem]] = None,
 ) -> None:
     """
     Process UserAssist registry key (application execution history).
@@ -1105,102 +1463,116 @@ def _process_user_assist(
     Value names are ROT13-encoded paths. Value data is a binary struct:
     - Version 5 (Win7+, 72 bytes): session/run_count/focus_count/focus_time/last_run
     - Version 3 (XP, 16 bytes): session/run_count/last_run
+
+    A list of values that cannot be read in full, a value that cannot be
+    processed, and the values whose data cannot be read as an entry (not
+    binary, hex text that is not valid, shorter than 16 bytes; counted) are
+    reported to ``problems``.
     """
-    try:
-        # trim_values=False: the data arrives as bytes (#219)
-        for val, val_name in iter_named_values(key, trim_values=False):
-            # Skip default and version markers
-            # Note: value names are ROT13-encoded; UEME_ encodes as HRZR_
-            if not val_name or val_name.lower() == "(default)" or val_name.startswith("HRZR_"):
-                continue
+    subject = _key_subject(key_path_str)
+    without_row: Counter = Counter()
 
-            # Decode ROT13 path (only A-Z and a-z are rotated)
-            decoded_path = codecs.decode(val_name, "rot_13")
+    def user_assist_entry(val, val_name) -> None:
+        # Skip default and version markers
+        # Note: value names are ROT13-encoded; UEME_ encodes as HRZR_
+        if not val_name or val_name.lower() == "(default)" or val_name.startswith("HRZR_"):
+            return
 
-            # Parse binary data — bytes; a hex string from a key object that
-            # hands binary data over so is still read
-            data = val.value
-            if isinstance(data, str):
-                try:
-                    data = bytes.fromhex(data)
-                except ValueError:
-                    LOGGER.debug("UserAssist value not valid hex: %s", val_name)
-                    continue
-            if not isinstance(data, bytes):
-                continue
+        # Decode ROT13 path (only A-Z and a-z are rotated)
+        decoded_path = codecs.decode(val_name, "rot_13")
 
-            run_count = None
-            focus_count = None
-            focus_time_ms = None
-            last_run_dt = None
+        # Parse binary data — bytes; a hex string from a key object that
+        # hands binary data over so is still read
+        data = val.value
+        if _inline_data(val) is not None:
+            without_row["data shorter than 16 bytes"] += 1
+            return
+        if isinstance(data, str):
+            try:
+                data = bytes.fromhex(data)
+            except ValueError:
+                LOGGER.debug("UserAssist value not valid hex: %s", val_name)
+                without_row["hex text that is not valid"] += 1
+                return
+        if not isinstance(data, bytes):
+            without_row["data not binary"] += 1
+            return
 
-            if len(data) >= 72:
-                # Version 5 (Windows 7+)
-                # Bytes 4-7: run count (uint32 LE)
-                # Bytes 8-11: focus count (uint32 LE)
-                # Bytes 12-15: focus time in ms (uint32 LE)
-                # Bytes 60-67: last run time (FILETIME)
-                run_count = struct.unpack_from('<I', data, 4)[0]
-                focus_count = struct.unpack_from('<I', data, 8)[0]
-                focus_time_ms = struct.unpack_from('<I', data, 12)[0]
-                last_run_filetime = struct.unpack_from('<Q', data, 60)[0]
-                last_run_dt = filetime_to_datetime(last_run_filetime)
-            elif len(data) >= 16:
-                # Version 3 (Windows XP)
-                # Bytes 4-7: run count (uint32 LE) — subtract 5 for XP correction
-                # Bytes 8-15: last run time (FILETIME)
-                raw_count = struct.unpack_from('<I', data, 4)[0]
-                run_count = max(0, raw_count - 5)
-                last_run_filetime = struct.unpack_from('<Q', data, 8)[0]
-                last_run_dt = filetime_to_datetime(last_run_filetime)
-            else:
-                LOGGER.debug("UserAssist value too short (%d bytes): %s", len(data), val_name)
-                continue
+        run_count = None
+        focus_count = None
+        focus_time_ms = None
+        last_run_dt = None
 
-            # Detect forensic interest
-            forensic_category = None
-            decoded_lower = decoded_path.lower()
-            for category, patterns in USERASSIST_FORENSIC_PATTERNS:
-                for pattern in patterns:
-                    if pattern in decoded_lower:
-                        forensic_category = category
-                        break
-                if forensic_category:
+        if len(data) >= 72:
+            # Version 5 (Windows 7+)
+            # Bytes 4-7: run count (uint32 LE)
+            # Bytes 8-11: focus count (uint32 LE)
+            # Bytes 12-15: focus time in ms (uint32 LE)
+            # Bytes 60-67: last run time (FILETIME)
+            run_count = struct.unpack_from('<I', data, 4)[0]
+            focus_count = struct.unpack_from('<I', data, 8)[0]
+            focus_time_ms = struct.unpack_from('<I', data, 12)[0]
+            last_run_filetime = struct.unpack_from('<Q', data, 60)[0]
+            last_run_dt = filetime_to_datetime(last_run_filetime)
+        elif len(data) >= 16:
+            # Version 3 (Windows XP)
+            # Bytes 4-7: run count (uint32 LE) — subtract 5 for XP correction
+            # Bytes 8-15: last run time (FILETIME)
+            raw_count = struct.unpack_from('<I', data, 4)[0]
+            run_count = max(0, raw_count - 5)
+            last_run_filetime = struct.unpack_from('<Q', data, 8)[0]
+            last_run_dt = filetime_to_datetime(last_run_filetime)
+        else:
+            LOGGER.debug("UserAssist value too short (%d bytes): %s", len(data), val_name)
+            without_row["data shorter than 16 bytes"] += 1
+            return
+
+        # Detect forensic interest
+        forensic_category = None
+        decoded_lower = decoded_path.lower()
+        for category, patterns in USERASSIST_FORENSIC_PATTERNS:
+            for pattern in patterns:
+                if pattern in decoded_lower:
+                    forensic_category = category
                     break
-
-            extra_data: Dict[str, Any] = {
-                "type": key_def.get("indicator", "execution:user_assist"),
-                "decoded_path": decoded_path,
-                "rot13_name": val_name,
-                "run_count": run_count,
-                "key_last_modified": str(key.header.last_modified),
-            }
-            if focus_count is not None:
-                extra_data["focus_count"] = focus_count
-            if focus_time_ms is not None:
-                extra_data["focus_time_ms"] = focus_time_ms
-            if last_run_dt:
-                extra_data["last_run_utc"] = last_run_dt.isoformat()
             if forensic_category:
-                extra_data["forensic_interest"] = True
-                extra_data["forensic_category"] = forensic_category
+                break
 
-            display_value = decoded_path
-            if last_run_dt:
-                display_value = f"{decoded_path} (last: {format_datetime(last_run_dt)})"
+        extra_data: Dict[str, Any] = {
+            "type": key_def.get("indicator", "execution:user_assist"),
+            "decoded_path": decoded_path,
+            "rot13_name": val_name,
+            "run_count": run_count,
+            "key_last_modified": str(key.header.last_modified),
+        }
+        if focus_count is not None:
+            extra_data["focus_count"] = focus_count
+        if focus_time_ms is not None:
+            extra_data["focus_time_ms"] = focus_time_ms
+        if last_run_dt:
+            extra_data["last_run_utc"] = last_run_dt.isoformat()
+        if forensic_category:
+            extra_data["forensic_interest"] = True
+            extra_data["forensic_category"] = forensic_category
 
-            findings.append(RegistryFinding(
-                detector_id=target.get("name"),
-                name=key_def.get("indicator", "execution:user_assist"),
-                value=display_value,
-                confidence=str(key_def.get("confidence", 0.90)),
-                provenance=action.get("provenance", "registry"),
-                hive=hive_path,
-                path=f"{key_path_str}\\{val_name}",
-                extra_json=json.dumps(extra_data, default=str),
-            ))
-    except Exception as e:
-        LOGGER.debug("Failed to process UserAssist key %s: %s", key_path_str, e)
+        display_value = decoded_path
+        if last_run_dt:
+            display_value = f"{decoded_path} (last: {format_datetime(last_run_dt)})"
+
+        findings.append(RegistryFinding(
+            detector_id=target.get("name"),
+            name=key_def.get("indicator", "execution:user_assist"),
+            value=display_value,
+            confidence=str(key_def.get("confidence", 0.90)),
+            provenance=action.get("provenance", "registry"),
+            hive=hive_path,
+            path=f"{key_path_str}\\{val_name}",
+            extra_json=json.dumps(extra_data, default=str),
+        ))
+
+    # trim_values=False (in _read_each_value): the data arrives as bytes (#219)
+    _read_each_value(key, subject, problems, user_assist_entry)
+    _report_values_without_row(problems, subject, "UserAssist entries", without_row)
 
 
 # =============================================================================
@@ -1331,8 +1703,8 @@ def _process_bam_dam(
     ``problems``: it says how many of the key's values could be read when
     regipy stops early or hands over fewer values than the key has, and names
     the value when a value cannot be processed; the ingestion reports it as
-    an error. The walk to the SID keys (``_expand_wildcard_parts``) does not
-    report a subkey list it cannot read.
+    an error. A list of subkeys on the way to the SID keys that cannot be
+    read in full is reported by the walk (``_expand_wildcard_parts``, #216).
 
     An entry whose time cannot be read is stored without a time, with
     ``time_readable`` false and the reason in ``time_unreadable_reason``: the
@@ -1370,59 +1742,28 @@ def _process_bam_dam(
     indicator = key_def.get("indicator", "execution:bam")
     subject = f"BAM/DAM key {key_path_str}"
 
-    def report(detail: str) -> None:
-        LOGGER.warning("%s: %s", subject, detail)
-        if problems is not None:
-            problems.append(HiveProblem(subject=subject, detail=detail))
-
     key_filetime = getattr(getattr(key, "header", None), "last_modified", None)
     if not isinstance(key_filetime, int) or isinstance(key_filetime, bool):
         key_filetime = None
     key_modified_dt = _filetime_exact(key_filetime) if key_filetime is not None else None
     key_name_replaced = "\ufffd" in key_path_str
 
-    values_count = getattr(key, "values_count", None)
-    if not isinstance(values_count, int) or isinstance(values_count, bool):
-        values_count = None
-
-    handed_over = 0
-    try:
-        # trim_values=False: regipy hands binary data over as bytes, not as a
-        # hex string cut at a length
-        # Each value with its name as the hive stores it (#213)
-        for val, val_name in iter_named_values(key, trim_values=False):
-            handed_over += 1
-            try:
-                _bam_dam_entry(
-                    val, key_def, target, action, hive_path, findings, key_path_str,
-                    val_name=val_name,
-                    indicator=indicator,
-                    sid=sid,
-                    control_set=control_set,
-                    key_filetime=key_filetime,
-                    key_modified_dt=key_modified_dt,
-                    key_name_replaced=key_name_replaced,
-                )
-            except Exception as e:
-                report(
-                    f"value {val_name!r} could not be processed "
-                    f"({type(e).__name__}: {e}); no row was made for it"
-                )
-    except Exception as e:
-        of_count = f" of {values_count}" if values_count is not None else ""
-        report(
-            f"reading its values stopped after {handed_over}{of_count} "
-            f"({type(e).__name__}: {e}); the others were not read, and entries "
-            f"among them may be missing"
+    def entry(val, val_name) -> None:
+        _bam_dam_entry(
+            val, key_def, target, action, hive_path, findings, key_path_str,
+            val_name=val_name,
+            indicator=indicator,
+            sid=sid,
+            control_set=control_set,
+            key_filetime=key_filetime,
+            key_modified_dt=key_modified_dt,
+            key_name_replaced=key_name_replaced,
         )
-        return
 
-    if values_count is not None and handed_over < values_count:
-        report(
-            f"{handed_over} of its {values_count} values could be read; the other "
-            f"{values_count - handed_over} were not read, and entries among them "
-            f"may be missing"
-        )
+    # Each value read whole (trim_values=False: binary data as bytes, not as
+    # a hex string cut at a length), with its name as the hive stores it
+    # (#213); reported as every handler reports (#216)
+    _read_each_value(key, subject, problems, entry)
 
 
 def _bam_dam_entry(

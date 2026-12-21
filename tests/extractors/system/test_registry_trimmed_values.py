@@ -59,10 +59,14 @@ def extra_of(finding) -> dict:
     return json.loads(finding.extra_json)
 
 
-def rows_of(target, hive: Path = VALUES_HIVE) -> dict:
-    problems: list = []
+def rows_of(target, hive: Path = VALUES_HIVE, problems: list | None = None) -> dict:
+    """The rows of ``target`` by path. Without ``problems`` nothing may be
+    reported; with a list, what is reported is put into it."""
+    expect_none = problems is None
+    problems = [] if problems is None else problems
     findings = process_hive_file(hive, target_to_dict(target), problems=problems)
-    assert problems == []
+    if expect_none:
+        assert problems == []
     rows: dict = {}
     for finding in findings:
         assert finding.path not in rows, finding.path
@@ -110,6 +114,8 @@ class TestRegistryReaderUserActivity:
             "1": LONG_TERM,
             "2": "Su\ufffdche",
             "3": "AB",
+            # 4 bytes kept in the value record (#216)
+            "4": "a",
         }
         assert extra_of(terms["0"])["search_term"] == "Rechnung 2024"
         assert extra_of(terms["1"])["search_term"] == LONG_TERM
@@ -261,8 +267,14 @@ def test_user_assist_rows_are_those_of_trimmed_values(monkeypatch):
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(NKRecord, "iter_values", trimmed)
-    before = {p: (f.value, f.extra_json) for p, f in rows_of(USER_ACTIVITY, NAMES_HIVE).items()
+    problems: list = []
+    before = {p: (f.value, f.extra_json) for p, f in rows_of(USER_ACTIVITY, NAMES_HIVE, problems).items()
               if user_assist in p}
+    # With hex text RecentDocs reads no file name, and says so (#216);
+    # UserAssist reports nothing
+    assert [p.subject for p in problems] == [
+        "Key Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RecentDocs\\.jpg"
+    ]
 
     assert len(rows) == 2
     assert rows == before
