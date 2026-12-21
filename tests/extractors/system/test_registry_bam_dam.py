@@ -23,6 +23,7 @@ from extractors.system.registry import ingestion
 from extractors.system.registry.parser import CUSTOM_HANDLERS, process_hive_file
 from extractors.system.registry.rules import (
     ACTIVITY_MODERATOR,
+    APPLICATION_COMPATIBILITY_CACHE,
     REGISTRY_TARGETS,
     get_targets_for_hive,
     target_to_dict,
@@ -501,8 +502,10 @@ class TestRule:
         assert [k["custom_handler"] for k in keys] == ["bam_dam"] * 4
 
     def test_other_system_rules_stay_on_control_set_001(self):
+        # The AppCompatCache rule reads every control set as well (#18)
+        every_control_set = (ACTIVITY_MODERATOR, APPLICATION_COMPATIBILITY_CACHE)
         for target in get_targets_for_hive("SYSTEM"):
-            if target is ACTIVITY_MODERATOR:
+            if any(target is other for other in every_control_set):
                 continue
             for action in target.actions:
                 for key in action.keys:

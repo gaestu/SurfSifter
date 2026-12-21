@@ -286,6 +286,28 @@ def test_visible_tab_refreshes_every_subtab_on_repeated_ingestion(qtbot, env, lo
     assert loads["os_load"] == [ev1]
 
 
+def test_visible_tab_refreshes_shellbags_and_appcompatcache(qtbot, env, loads):
+    """The sub-tabs of issues #17 and #18 follow an ingestion like the others."""
+    ev1, _ev2 = env.ids
+    window = Window(qtbot, env, defer_load=True)
+    tab = window.show_os_artifacts(ev1)
+    wait_loaded(qtbot, tab)
+    assert tab.sb_model.rowCount() == 0
+    assert tab.acc_model.rowCount() == 0
+    assert tab.sb_summary_label.text() == "No shellbag entries found."
+    assert tab.acc_summary_label.text() == "No AppCompatCache entries found."
+
+    add_indicators(env, ev1, "shellbag:folder_access", "My Computer\\C:\\Users")
+    add_indicators(env, ev1, "presence:shimcache", "C:/a.exe", "C:/b.exe")
+    window.data_changed(ev1)  # visible: refreshed now
+    assert tab.sb_model.rowCount() == 1
+    assert tab.acc_model.rowCount() == 2
+    assert tab.sb_summary_label.text() == "Shellbag Entries: 1"
+    assert tab.acc_summary_label.text() == "AppCompatCache Entries: 2"
+    assert loads["os_load"] == [ev1]
+    assert loads["os_reload"] == [ev1]
+
+
 def test_visible_tab_refresh_before_scheduled_first_load_loads_once(qtbot, env, loads):
     ev1, _ev2 = env.ids
     window = Window(qtbot, env, defer_load=True)

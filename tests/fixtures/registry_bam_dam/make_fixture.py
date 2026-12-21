@@ -12,7 +12,12 @@
   ``fill_time_zone_hives.pl``;
 - ``registry_inline.hive``, the hive of the tests of data of at most 4 bytes
   that the hive keeps in the value record itself (#244), filled by
-  ``fill_inline_hive.pl``.
+  ``fill_inline_hive.pl``;
+- ``shimcache_SYSTEM.hive``, the SYSTEM hive of the AppCompatCache tests
+  (#18), and ``shellbags_USER.hive``, the hive of the Shellbags tests (#17).
+  Their value data is built in Python (``tests/fixtures/registry_artifacts.py``,
+  which also lists what each hive holds); this script writes it as a
+  specification that ``fill_from_spec.pl`` puts into the hive.
 
 The tests read the committed hives with regipy and need nothing of this. Only
 making the hives again needs Perl with ``Win::Hivex`` (the Perl binding of
@@ -51,6 +56,9 @@ TZ_SOFTWARE_HIVE = HERE / "time_zone_SOFTWARE.hive"
 TZ_FILL = HERE / "fill_time_zone_hives.pl"
 INLINE_HIVE = HERE / "registry_inline.hive"
 INLINE_FILL = HERE / "fill_inline_hive.pl"
+SHIMCACHE_HIVE = HERE / "shimcache_SYSTEM.hive"
+SHELLBAGS_HIVE = HERE / "shellbags_USER.hive"
+SPEC_FILL = HERE / "fill_from_spec.pl"
 
 # Written as UTF-16 by fill_names_hive.pl; the 2 bytes of the middle
 # character become a lone high surrogate
@@ -138,6 +146,31 @@ def break_names(hive: Path) -> None:
     hive.write_bytes(bytes(data))
 
 
+def _registry_artifacts():
+    """``tests/fixtures/registry_artifacts.py``, loaded by its path (this
+    script runs on its own, outside the test packages)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "registry_artifacts", HERE.parent / "registry_artifacts.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def fill_from_spec(hive: Path, file_name: str, spec, artifacts) -> None:
+    """An empty hive filled with the keys and values of ``spec``."""
+    import tempfile
+
+    hive.write_bytes(empty_hive(file_name))
+    with tempfile.TemporaryDirectory() as folder:
+        spec_file = Path(folder) / "spec.txt"
+        spec_file.write_text(artifacts.spec_lines(spec), encoding="utf-8")
+        subprocess.run(["perl", str(SPEC_FILL), str(hive), str(spec_file)], check=True)
+    print(f"{hive}: {hive.stat().st_size} bytes")
+
+
 def main() -> int:
     HIVE.write_bytes(empty_hive())
     subprocess.run(["perl", str(FILL), str(HIVE)], check=True)
@@ -164,6 +197,10 @@ def main() -> int:
     INLINE_HIVE.write_bytes(empty_hive("INLINE"))
     subprocess.run(["perl", str(INLINE_FILL), str(INLINE_HIVE)], check=True)
     print(f"{INLINE_HIVE}: {INLINE_HIVE.stat().st_size} bytes")
+
+    artifacts = _registry_artifacts()
+    fill_from_spec(SHIMCACHE_HIVE, "SYSTEM", artifacts.shimcache_hive_spec(), artifacts)
+    fill_from_spec(SHELLBAGS_HIVE, "USER", artifacts.shellbags_hive_spec(), artifacts)
     return 0
 
 

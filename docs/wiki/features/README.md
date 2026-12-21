@@ -10,7 +10,7 @@ Each evidence item in a case has its own set of tabs for extraction, analysis, a
 - **Browser Inventory** — organized subtabs for parsed browser artifacts
 - **URLs** — extracted URL browser with matching and tagging
 - **Images** — image grid, clusters, and table views
-- **OS Artifacts** — registry findings, Jump Lists, installed applications
+- **OS Artifacts** — registry findings, Jump Lists, installed applications, Shellbags, AppCompatCache
 - **Timeline** — fused cross-artifact event timeline
 - **Downloads** — download management (available, files, images)
 - **DPAPI Decrypt** — Windows credential decryption results

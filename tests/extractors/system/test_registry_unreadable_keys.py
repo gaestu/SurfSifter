@@ -46,6 +46,21 @@ BAM_HIVE = FIXTURES / "bam_dam_SYSTEM.hive"
 VALUES_HIVE = FIXTURES / "registry_values.hive"
 ALL_HIVES = sorted(FIXTURES.glob("*.hive"))
 
+# What two hives hold on purpose that cannot be read (#17, #18: the hives are
+# listed in tests/fixtures/registry_artifacts.py), by the subject of its
+# report. No other rule reports anything on them
+_SESSION_MANAGER = "Control\\Session Manager\\AppCompatCache"
+MADE_UNREADABLE = {
+    "shimcache_SYSTEM.hive": [
+        f"AppCompatCache key ControlSet004\\{_SESSION_MANAGER}",  # a text, no binary data
+        f"AppCompatCache key ControlSet006\\{_SESSION_MANAGER}",  # no known layout
+    ],
+    "shellbags_USER.hive": [
+        # Bytes that are no shell item
+        "Shellbags key Local Settings\\Software\\Microsoft\\Windows\\Shell\\BagMRU\\0\\0",
+    ],
+}
+
 USER_SETTINGS = "ControlSet001\\Services\\bam\\State\\UserSettings"
 SERVICES = "ControlSet001\\Services"
 WHEEL = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\WordWheelQuery"
@@ -222,11 +237,12 @@ def test_hive_without_damage_ends_success_with_its_rows(
 @pytest.mark.parametrize("hive", ALL_HIVES, ids=lambda p: p.name)
 def test_keys_that_are_not_in_the_hive_are_not_reported(hive):
     """Every rule on every fixture hive: most of the keys the rules name are
-    not in these hives, and nothing is reported."""
+    not in these hives, and nothing is reported but what a hive holds on
+    purpose that cannot be read."""
     problems: list = []
     for target in REGISTRY_TARGETS:
         process_hive_file(hive, target_to_dict(target), problems=problems)
-    assert problems == []
+    assert sorted(problem.subject for problem in problems) == MADE_UNREADABLE.get(hive.name, [])
 
 
 def test_hive_that_cannot_be_opened_ends_error_and_names_it(

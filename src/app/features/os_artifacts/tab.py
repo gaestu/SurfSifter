@@ -25,15 +25,37 @@ from app.common.gui_text import PlainLabel, plain_text, shown_text
 from app.common.dialogs.tagging import TagArtifactsDialog
 from app.data.case_data import CaseDataAccess
 from app.features.os_artifacts.models import (
+    AppCompatCacheModel,
     AppExecutionModel,
     IndicatorsTableModel,
     JumpListsTableModel,
     InstalledSoftwareModel,
+    ShellbagsModel,
     UserActivityModel,
 )
 from core.logging import get_logger
 
 LOGGER = get_logger(__name__)
+
+# What an entry proves, shown above the table (issues #17 and #18)
+SHELLBAGS_NOTE = (
+    "An entry shows that the folder (or other item of the shell) was shown through the "
+    "Windows shell in this user profile: in an Explorer window or, after the "
+    "literature, in the Open or Save dialog of a program; or that it lies on the path "
+    "to such a folder. The entry stays when the folder no longer exists. It does not "
+    "show which files in it were opened. Key Last Written is the time Windows last "
+    "wrote the entry's own key, Parent Key Last Written that of the key that holds "
+    "the entry: neither is by itself the time the folder was opened. The item times "
+    "are those of the folder when the entry was written."
+)
+APPCOMPATCACHE_NOTE = (
+    "An entry shows that the program file was present on the system. It does not "
+    "show that the program was run. File Last Modified is the modification time of "
+    "the file, not a time of use; a packaged app has none. Position is the place in "
+    "the stored list, 0 first; Windows writes the list when it shuts down. The "
+    "Executed Flag exists only on Windows Vista to 8.1, and Microsoft does not "
+    "describe it: a flag that is not set does not show that the program was not run."
+)
 
 
 @dataclass
@@ -265,6 +287,78 @@ class OSArtifactsTab(QWidget):
 
         self.tabs.addTab(self.ua_widget, "User Activity")
 
+        # ===== Shellbags Tab (issue #17) =====
+        self.sb_widget = QWidget()
+        sb_layout = QVBoxLayout(self.sb_widget)
+
+        self.sb_note_label = PlainLabel(SHELLBAGS_NOTE)
+        self.sb_note_label.setWordWrap(True)
+        sb_layout.addWidget(self.sb_note_label)
+
+        sb_filter_layout = QHBoxLayout()
+        sb_filter_layout.addWidget(PlainLabel("Search"))
+        self.sb_search_edit = QLineEdit()
+        self.sb_search_edit.setPlaceholderText("Filter by folder path...")
+        self.sb_search_edit.textChanged.connect(self._on_shellbags_filters_changed)
+        sb_filter_layout.addWidget(self.sb_search_edit)
+
+        export_sb_btn = QPushButton("📄 Export CSV")
+        export_sb_btn.clicked.connect(self._export_shellbags_csv)
+        sb_filter_layout.addWidget(export_sb_btn)
+
+        sb_filter_layout.addStretch()
+        sb_layout.addLayout(sb_filter_layout)
+
+        # Shellbags table (model initialized later when evidence is set);
+        # the rows keep the stored order, the model does not sort
+        self.sb_model: Optional[ShellbagsModel] = None
+        self.sb_table = QTableView()
+        self.sb_table.horizontalHeader().setStretchLastSection(True)
+        self.sb_table.setSelectionBehavior(QTableView.SelectRows)
+        self.sb_table.setSelectionMode(QTableView.ExtendedSelection)
+        sb_layout.addWidget(self.sb_table)
+
+        self.sb_summary_label = PlainLabel("No shellbag data loaded.")
+        sb_layout.addWidget(self.sb_summary_label)
+
+        self.tabs.addTab(self.sb_widget, "Shellbags")
+
+        # ===== AppCompatCache Tab (issue #18) =====
+        self.acc_widget = QWidget()
+        acc_layout = QVBoxLayout(self.acc_widget)
+
+        self.acc_note_label = PlainLabel(APPCOMPATCACHE_NOTE)
+        self.acc_note_label.setWordWrap(True)
+        acc_layout.addWidget(self.acc_note_label)
+
+        acc_filter_layout = QHBoxLayout()
+        acc_filter_layout.addWidget(PlainLabel("Search"))
+        self.acc_search_edit = QLineEdit()
+        self.acc_search_edit.setPlaceholderText("Filter by program path...")
+        self.acc_search_edit.textChanged.connect(self._on_appcompatcache_filters_changed)
+        acc_filter_layout.addWidget(self.acc_search_edit)
+
+        export_acc_btn = QPushButton("📄 Export CSV")
+        export_acc_btn.clicked.connect(self._export_appcompatcache_csv)
+        acc_filter_layout.addWidget(export_acc_btn)
+
+        acc_filter_layout.addStretch()
+        acc_layout.addLayout(acc_filter_layout)
+
+        # AppCompatCache table (model initialized later when evidence is set);
+        # the model keeps the order of the stored lists, it does not sort
+        self.acc_model: Optional[AppCompatCacheModel] = None
+        self.acc_table = QTableView()
+        self.acc_table.horizontalHeader().setStretchLastSection(True)
+        self.acc_table.setSelectionBehavior(QTableView.SelectRows)
+        self.acc_table.setSelectionMode(QTableView.ExtendedSelection)
+        acc_layout.addWidget(self.acc_table)
+
+        self.acc_summary_label = PlainLabel("No AppCompatCache data loaded.")
+        acc_layout.addWidget(self.acc_summary_label)
+
+        self.tabs.addTab(self.acc_widget, "AppCompatCache")
+
         layout.addWidget(self.tabs)
 
         # Analyze section
@@ -398,6 +492,8 @@ class OSArtifactsTab(QWidget):
             self._init_software_model()
             self._init_app_execution_model()
             self._init_user_activity_model()
+            self._init_shellbags_model()
+            self._init_appcompatcache_model()
         self._populate_filters()
         self._populate_jump_lists_filters()
         self._update_all_summaries()
@@ -407,7 +503,10 @@ class OSArtifactsTab(QWidget):
         """Turn a load error caught inside a model into a retryable failure."""
         failed = [
             type(model).__name__
-            for model in (self.jl_model, self.sw_model, self.ae_model, self.ua_model)
+            for model in (
+                self.jl_model, self.sw_model, self.ae_model, self.ua_model,
+                self.sb_model, self.acc_model,
+            )
             if model is not None and getattr(model, "load_failed", False)
         ]
         if failed:
@@ -441,6 +540,14 @@ class OSArtifactsTab(QWidget):
             self.ua_model.reload()
         else:
             self._init_user_activity_model()
+        if self.sb_model:
+            self.sb_model.reload()
+        else:
+            self._init_shellbags_model()
+        if self.acc_model:
+            self.acc_model.reload()
+        else:
+            self._init_appcompatcache_model()
         self._populate_jump_lists_filters()
         self._update_all_summaries()
         self._raise_if_model_load_failed()
@@ -451,6 +558,8 @@ class OSArtifactsTab(QWidget):
         self._update_software_summary()
         self._update_app_execution_summary()
         self._update_user_activity_summary()
+        self._update_shellbags_summary()
+        self._update_appcompatcache_summary()
 
     def _populate_filters(self) -> None:
         """Populate registry indicator type filters."""
@@ -1279,4 +1388,174 @@ class OSArtifactsTab(QWidget):
             LOGGER.info(f"Exported {self.ua_model.rowCount()} user activity entries to {file_path}")
         except Exception as e:
             LOGGER.error(f"Export failed: {e}")
+            QMessageBox.critical(self, "Export Error", plain_text(f"Failed to export: {e}"))
+
+    # ===== Shellbags Methods (issue #17) =====
+
+    def _init_shellbags_model(self) -> None:
+        """Initialize the Shellbags model when evidence is set."""
+        if not self.case_data or self.evidence_id is None:
+            return
+
+        db_manager = self.case_data._db_manager
+        evidence_label = self.case_data.get_evidence_label(self.evidence_id)
+
+        if not db_manager or not evidence_label:
+            LOGGER.warning("Cannot initialize Shellbags model: missing db_manager or evidence_label")
+            return
+
+        self.sb_model = ShellbagsModel(
+            db_manager=db_manager,
+            evidence_id=self.evidence_id,
+            evidence_label=evidence_label,
+            case_data=self.case_data,
+            parent=self,
+        )
+        # A filter typed before the model existed applies to it
+        if self.sb_search_edit.text():
+            self.sb_model.set_filters(search_text=self.sb_search_edit.text())
+        self.sb_table.setModel(self.sb_model)
+        self.sb_table.resizeColumnsToContents()
+
+    def _on_shellbags_filters_changed(self) -> None:
+        """Apply the Shellbags filter."""
+        if not self.sb_model:
+            return
+        self.sb_model.set_filters(search_text=self.sb_search_edit.text())
+        self._update_shellbags_summary()
+
+    def _update_shellbags_summary(self) -> None:
+        """Update the Shellbags summary label."""
+        if not self.sb_model:
+            self.sb_summary_label.setText("No shellbag data loaded.")
+            return
+
+        total = self.sb_model.total_count()
+        shown = self.sb_model.rowCount()
+        if total == 0:
+            self.sb_summary_label.setText("No shellbag entries found.")
+        elif shown == total:
+            self.sb_summary_label.setText(f"Shellbag Entries: {total:d}")
+        else:
+            self.sb_summary_label.setText(f"Shellbag Entries: {shown:d} of {total:d}")
+
+    def _export_shellbags_csv(self) -> None:
+        """Export the shown Shellbags rows with their stored values to CSV."""
+        if not self.sb_model or self.evidence_id is None:
+            QMessageBox.warning(self, "Export Error", "No shellbag data available.")
+            return
+
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Shellbags",
+            f"shellbags_{self.evidence_id}.csv",
+            "CSV Files (*.csv)",
+        )
+        if not file_path:
+            return
+
+        try:
+            with open(file_path, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow(ShellbagsModel.CSV_HEADERS)
+
+                for row_idx in range(self.sb_model.rowCount()):
+                    csv_row = self.sb_model.csv_row(row_idx)
+                    if csv_row is not None:
+                        writer.writerow(csv_row)
+
+            count = self.sb_model.rowCount()
+            QMessageBox.information(
+                self,
+                "Export Complete",
+                plain_text(f"Exported {count:d} shellbag entries to:\n{file_path}"),
+            )
+            LOGGER.info("Exported %d shellbag entries to %s", count, file_path)
+        except Exception as e:
+            LOGGER.error("Export failed: %s", e)
+            QMessageBox.critical(self, "Export Error", plain_text(f"Failed to export: {e}"))
+
+    # ===== AppCompatCache Methods (issue #18) =====
+
+    def _init_appcompatcache_model(self) -> None:
+        """Initialize the AppCompatCache model when evidence is set."""
+        if not self.case_data or self.evidence_id is None:
+            return
+
+        db_manager = self.case_data._db_manager
+        evidence_label = self.case_data.get_evidence_label(self.evidence_id)
+
+        if not db_manager or not evidence_label:
+            LOGGER.warning("Cannot initialize AppCompatCache model: missing db_manager or evidence_label")
+            return
+
+        self.acc_model = AppCompatCacheModel(
+            db_manager=db_manager,
+            evidence_id=self.evidence_id,
+            evidence_label=evidence_label,
+            case_data=self.case_data,
+            parent=self,
+        )
+        # A filter typed before the model existed applies to it
+        if self.acc_search_edit.text():
+            self.acc_model.set_filters(search_text=self.acc_search_edit.text())
+        self.acc_table.setModel(self.acc_model)
+        self.acc_table.resizeColumnsToContents()
+
+    def _on_appcompatcache_filters_changed(self) -> None:
+        """Apply the AppCompatCache filter."""
+        if not self.acc_model:
+            return
+        self.acc_model.set_filters(search_text=self.acc_search_edit.text())
+        self._update_appcompatcache_summary()
+
+    def _update_appcompatcache_summary(self) -> None:
+        """Update the AppCompatCache summary label."""
+        if not self.acc_model:
+            self.acc_summary_label.setText("No AppCompatCache data loaded.")
+            return
+
+        total = self.acc_model.total_count()
+        shown = self.acc_model.rowCount()
+        if total == 0:
+            self.acc_summary_label.setText("No AppCompatCache entries found.")
+        elif shown == total:
+            self.acc_summary_label.setText(f"AppCompatCache Entries: {total:d}")
+        else:
+            self.acc_summary_label.setText(f"AppCompatCache Entries: {shown:d} of {total:d}")
+
+    def _export_appcompatcache_csv(self) -> None:
+        """Export the shown AppCompatCache rows with their stored values to CSV."""
+        if not self.acc_model or self.evidence_id is None:
+            QMessageBox.warning(self, "Export Error", "No AppCompatCache data available.")
+            return
+
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export AppCompatCache",
+            f"appcompatcache_{self.evidence_id}.csv",
+            "CSV Files (*.csv)",
+        )
+        if not file_path:
+            return
+
+        try:
+            with open(file_path, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow(AppCompatCacheModel.CSV_HEADERS)
+
+                for row_idx in range(self.acc_model.rowCount()):
+                    csv_row = self.acc_model.csv_row(row_idx)
+                    if csv_row is not None:
+                        writer.writerow(csv_row)
+
+            count = self.acc_model.rowCount()
+            QMessageBox.information(
+                self,
+                "Export Complete",
+                plain_text(f"Exported {count:d} AppCompatCache entries to:\n{file_path}"),
+            )
+            LOGGER.info("Exported %d AppCompatCache entries to %s", count, file_path)
+        except Exception as e:
+            LOGGER.error("Export failed: %s", e)
             QMessageBox.critical(self, "Export Error", plain_text(f"Failed to export: {e}"))

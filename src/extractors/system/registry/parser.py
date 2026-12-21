@@ -17,8 +17,10 @@ from pathlib import Path
 from typing import Callable, Dict, List, Any, Optional, Tuple, Union
 
 from core.logging import get_logger
+from . import shellbags
 from .local_time import local_time_extra, local_value_text
 from .names import iter_named_values, key_name
+from .shimcache import ShimCacheEntry, parse_appcompatcache
 
 LOGGER = get_logger("extractors.system.registry.parser")
 
@@ -465,24 +467,20 @@ def _get_key_robust(hive, path: str, problems: Optional[List[HiveProblem]] = Non
             in a list read in full is not reported.
 
     Note:
-        Always uses manual traversal for WOW6432Node paths because regipy's
-        hive.get_key() silently redirects WOW6432Node to the non-WOW path
-        (mimicking Windows WOW64 redirection), which is incorrect for forensics.
+        The key is found by a walk from the root, part by part, without
+        regard to case. regipy's ``hive.get_key()`` is not used: it takes a
+        path to start with ``\\`` and drops the first part of one that does
+        not, so that ``Local Settings\\Software\\...`` gave the key
+        ``Software\\...`` of the root when the hive has one (#17; before,
+        it was asked first and the walk came after it failed, which it did
+        for every path of the rules unless the rest of the path was a key),
+        and it silently redirects ``WOW6432Node`` to the non-WOW path
+        (mimicking Windows WOW64 redirection), which is incorrect for
+        forensics.
     """
     # Normalize path separators
     path = path.replace("/", "\\")
 
-    # Check if this is a WOW6432Node path - skip fast path due to regipy redirect bug
-    is_wow64_path = path.lower().startswith("wow6432node")
-
-    # Try direct access first (but not for WOW6432Node paths)
-    if not is_wow64_path:
-        try:
-            return hive.get_key(path)
-        except Exception:
-            pass
-
-    # Use manual traversal (case-insensitive) - required for WOW6432Node
     parts = [p for p in path.split("\\") if p]
     current_key = hive.root
     walked: List[str] = []
@@ -1715,6 +1713,39 @@ def _filetime_exact(filetime: int) -> Optional[datetime]:
         return None
 
 
+def _filetime_fields(prefix: str, filetime: Optional[int]) -> Dict[str, Any]:
+    """``<prefix>_filetime`` (the stored number) and ``<prefix>_utc`` (the
+    time computed exactly, None when the number is 0 or after 9999-12-31) of
+    ``extra_json``."""
+    moment = _filetime_exact(filetime) if filetime else None
+    return {
+        f"{prefix}_filetime": filetime,
+        f"{prefix}_utc": moment.isoformat() if moment is not None else None,
+    }
+
+
+def _key_filetime(key) -> Optional[int]:
+    """The last-write time of a key as regipy gives it (a FILETIME); None
+    when the key object has none."""
+    filetime = getattr(getattr(key, "header", None), "last_modified", None)
+    if not isinstance(filetime, int) or isinstance(filetime, bool):
+        return None
+    return filetime
+
+
+def _value_bytes(val) -> Optional[bytes]:
+    """
+    The data of a binary value as bytes: what regipy hands over as bytes, or
+    the 4 bytes of the value record for data of at most 4 bytes, which regipy
+    hands over as a number (how many of the 4 are data is not handed over,
+    #244). None for any other data.
+    """
+    data = getattr(val, "value", None)
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    return _inline_data(val)
+
+
 def _bam_dam_raw_value(data: Any, value_type: Optional[str]) -> tuple:
     """
     ``(raw_value, raw_value_truncated, data_length, data_inline)`` of a
@@ -1970,6 +2001,650 @@ def _bam_dam_entry(
 
 
 # =============================================================================
+# AppCompatCache (ShimCache) - SYSTEM hive (#18)
+# =============================================================================
+
+# The name of the value that holds the cache, in both keys
+_SHIMCACHE_VALUE = "appcompatcache"
+
+# Of one value at most this many reports are listed; one more says how many
+# are left out (a crafted value can give a report per 12 bytes)
+_SHIMCACHE_MAX_REPORTS = 20
+
+
+def _process_shimcache(
+    key,
+    key_def: Dict[str, Any],
+    target: Dict[str, Any],
+    action: Dict[str, Any],
+    hive_path: str,
+    findings: List[RegistryFinding],
+    key_path_str: str,
+    problems: Optional[List[HiveProblem]] = None,
+) -> None:
+    """
+    Process one ``<control set>\\Control\\Session Manager\\AppCompatCache``
+    key (Windows XP: ``...\\AppCompatibility``) of a SYSTEM hive: one finding
+    per entry of its value ``AppCompatCache``. The layouts and their sources:
+    ``shimcache.py``.
+
+    What an entry shows: the program file was on the system when Windows put
+    it into the cache. It does not show that the program was run. The time
+    is the last modification time of the file, not a time of use.
+
+    The rule reaches the keys with ``*`` as its first part; only a key below
+    a key named like a control set is read, every control set on its own
+    (as BAM/DAM).
+
+    ``extra_json``: ``program_path`` (the path as stored), ``position`` (the
+    place of the entry in the stored order, from 0), ``control_set``,
+    ``layout``, ``entry_offset`` (where the entry starts in the value),
+    ``file_modified_filetime`` and ``file_modified_utc`` (None when the
+    stored number is 0, as for every packaged app on Windows 10 and 11, or
+    after 9999-12-31; ``time_readable`` and ``time_unreadable_reason`` say
+    which), ``executed_flag``, ``insert_flags`` and ``shim_flags`` (None
+    where the layout has no flags), ``file_size``, ``last_update_filetime``,
+    ``last_update_utc`` and ``slot`` (Windows XP; the file size also on
+    Server 2003), ``package`` (Windows 8.0 and 8.1), ``checksum_ok``
+    (Windows 8.0 and later), ``path_has_replacement_character`` (the bytes
+    of the path or of the package name are no valid UTF-16;
+    ``program_path_hex`` and ``package_hex`` then hold the bytes as stored)
+    and the last-write time of the key.
+
+    A value that is no binary data, a layout that is not known, an entry
+    that cannot be read, a value that ends early and a second value of the
+    name go to ``problems`` (at most ``_SHIMCACHE_MAX_REPORTS`` about the
+    entries of one value, then their number); the entries that could be
+    read are kept.
+    """
+    parts = [p for p in key_path_str.split("\\") if p]
+    if len(parts) < 2 or not _CONTROL_SET_NAME.fullmatch(parts[0]):
+        return
+    control_set = parts[0]
+    indicator = key_def.get("indicator", "presence:shimcache")
+    subject = f"AppCompatCache key {key_path_str}"
+    key_filetime = _key_filetime(key)
+
+    cache_values: List[Tuple[Any, str]] = []
+
+    def collect(val, val_name) -> None:
+        if val_name and val_name.lower() == _SHIMCACHE_VALUE:
+            cache_values.append((val, val_name))
+
+    _read_each_value(key, subject, problems, collect)
+    if not cache_values:
+        return
+    # Windows keeps one value of a name per key; of a crafted key with two
+    # the first is read, as get_value does
+    val, val_name = cache_values[0]
+    if len(cache_values) > 1:
+        _report(
+            problems, subject,
+            f"has {len(cache_values):d} values named {val_name!r}; the first was read",
+        )
+
+    data = _value_bytes(val)
+    if data is None:
+        _report(
+            problems, subject,
+            f"value {val_name!r} is no binary data "
+            f"(type {getattr(val, 'value_type', None)}); no entry was read",
+        )
+        return
+
+    result = parse_appcompatcache(data)
+    for problem in result.problems[:_SHIMCACHE_MAX_REPORTS]:
+        _report(problems, subject, f"value {val_name!r}: {problem}")
+    if len(result.problems) > _SHIMCACHE_MAX_REPORTS:
+        _report(
+            problems, subject,
+            f"value {val_name!r}: {len(result.problems) - _SHIMCACHE_MAX_REPORTS:d} more "
+            f"reports about its entries are not listed",
+        )
+
+    value_path = f"{key_path_str}\\{val_name}"
+    for entry in result.entries:
+        findings.append(RegistryFinding(
+            detector_id=target.get("name"),
+            name=indicator,
+            value=entry.path,
+            confidence=str(key_def.get("confidence", 0.90)),
+            provenance=action.get("provenance", "registry"),
+            hive=hive_path,
+            path=value_path,
+            extra_json=json.dumps(
+                _shimcache_extra(
+                    entry, indicator, control_set, result.layout_text, key_filetime
+                ),
+                default=str,
+            ),
+        ))
+
+
+def _shimcache_extra(
+    entry: ShimCacheEntry,
+    indicator: str,
+    control_set: str,
+    layout: Optional[str],
+    key_filetime: Optional[int],
+) -> Dict[str, Any]:
+    """``extra_json`` of one AppCompatCache entry (``_process_shimcache``)."""
+    modified = _filetime_exact(entry.filetime) if entry.filetime else None
+    extra: Dict[str, Any] = {
+        "type": indicator,
+        "program_path": entry.path,
+        "position": entry.position,
+        "control_set": control_set,
+        "layout": layout,
+        "entry_offset": entry.offset,
+        "file_modified_filetime": entry.filetime,
+        "file_modified_utc": modified.isoformat() if modified is not None else None,
+        "time_readable": modified is not None,
+        "executed_flag": entry.executed_flag,
+        "insert_flags": entry.insert_flags,
+        "shim_flags": entry.shim_flags,
+        "file_size": entry.file_size,
+        "slot": entry.slot,
+        "package": entry.package,
+        "checksum_ok": entry.checksum_ok,
+        "path_has_replacement_character": entry.path_replaced,
+    }
+    if entry.path_raw is not None:
+        extra["program_path_hex"] = entry.path_raw.hex()
+    if entry.package_raw is not None:
+        extra["package_hex"] = entry.package_raw.hex()
+    if modified is None:
+        extra["time_unreadable_reason"] = (
+            "filetime_zero" if not entry.filetime else "filetime_out_of_range"
+        )
+    if entry.update_filetime is not None:
+        extra.update(_filetime_fields("last_update", entry.update_filetime))
+    extra.update(_filetime_fields("key_last_modified", key_filetime))
+    return extra
+
+
+# =============================================================================
+# Shellbags - NTUSER.DAT and UsrClass.dat (#17)
+# =============================================================================
+
+# A key of a hive lies at most 512 keys deep; below this depth the walk of a
+# BagMRU tree stops and says so
+_SHELLBAGS_MAX_DEPTH = 512
+
+# extra_json keeps at most this much of the data of a value, as hex
+_SHELLBAGS_RAW_BYTES_LIMIT = 64
+
+# One BagMRU key gives at most this many rows; then the walk stops and says
+# so. A profile in long use has some thousand entries
+_SHELLBAGS_MAX_ROWS = 200_000
+
+# A numbered name with more digits is no number of an MRUListEx (4 bytes)
+_SHELLBAGS_MAX_NUMBER_DIGITS = 10
+
+
+class _ShellbagRowLimit(Exception):
+    """A BagMRU key gave ``_SHELLBAGS_MAX_ROWS`` rows."""
+
+
+def _key_lists(key) -> Tuple[Optional[int], Optional[int]]:
+    """
+    Where the list of subkeys and the list of values of a key lie in the
+    hive: (offset of the subkey list, offset of the value list), None for a
+    list the key does not have or a key object that does not say. Two keys
+    of a sound hive never share a list.
+    """
+    header = getattr(key, "header", None)
+
+    def offset_of(name: str, count_name: str) -> Optional[int]:
+        if not _count_of(key, count_name):
+            return None
+        offset = getattr(header, name, None)
+        if not isinstance(offset, int) or isinstance(offset, bool):
+            return None
+        return offset
+
+    return (
+        offset_of("subkeys_list_offset", "subkey_count"),
+        offset_of("values_list_offset", "values_count"),
+    )
+
+# The segment of the path of an entry whose value could not be decoded, of
+# a value without a shell item, and of a numbered key without a value
+_SHELLBAGS_UNREADABLE = "<UNREADABLE>"
+_SHELLBAGS_NO_ITEM = "<NO ITEM>"
+_SHELLBAGS_NO_VALUE = "<NO VALUE>"
+
+
+@dataclass(slots=True)
+class _BagEntry:
+    """
+    What the parent key holds of one child of a BagMRU key: the name of the
+    numbered value (and of the subkey), the data of the value (None when the
+    subkey has no value; ``data_inline`` when it is the 4 bytes of the value
+    record, of which regipy does not say how many are data), the place of
+    the name in the parent's ``MRUListEx``, the parent's path and last-write
+    time, and the path of the parent's folder.
+    """
+    name: str
+    data: Optional[bytes]
+    data_inline: bool
+    value_present: bool
+    mru_position: Optional[int]
+    parent_path: str
+    parent_filetime: Optional[int]
+    parent_folder: str
+    data_note: Optional[str] = None
+
+
+def _process_shellbags(
+    key,
+    key_def: Dict[str, Any],
+    target: Dict[str, Any],
+    action: Dict[str, Any],
+    hive_path: str,
+    findings: List[RegistryFinding],
+    key_path_str: str,
+    problems: Optional[List[HiveProblem]] = None,
+) -> None:
+    """
+    Process one ``BagMRU`` key of an ``NTUSER.DAT`` or ``UsrClass.dat`` with
+    every key below it: one finding per shell item.
+
+    What the keys hold: the Windows shell keeps a key per folder (or other
+    item of the shell) it showed, below the key of the folder that holds
+    it; the ``BagMRU`` key itself stands for the desktop. The numbered values
+    of a key (``0``, ``1``, ...) hold the shell item of each child, the
+    subkey of the same name is the child, ``MRUListEx`` lists the numbers
+    with the most recently used first, and ``NodeSlot`` names the key below
+    ``Bags`` with the view settings of the folder (not read here). The item
+    is decoded in ``shellbags.py``.
+
+    What an entry shows: the folder was shown through the Windows shell in
+    this user profile (in an Explorer window; after the literature also in
+    the Open or Save dialog of a program), or lies on the path to such a
+    folder; also when the folder is gone since. The times:
+
+    - ``key_last_modified_utc``: when Windows last wrote the entry's own key
+      (it is written when the key is made, when a child is added below it
+      and when its ``MRUListEx`` or ``NodeSlot`` changes).
+    - ``parent_key_last_modified_utc``: when Windows last wrote the key that
+      holds the entry's value; for the entry at ``mru_position`` 0 this is
+      about when that folder was last opened below its parent.
+    - ``item_modified_utc``, ``item_created_utc``, ``item_accessed_utc``: the
+      times of the folder as the shell item keeps them from the moment the
+      entry was written (FAT times, 2 seconds apart).
+
+    The walk uses no recursion and goes at most ``_SHELLBAGS_MAX_DEPTH`` keys
+    deep. Kept and marked in ``extra_json``, not reported: a numbered value
+    without a subkey (``key_present`` false) and a numbered subkey without a
+    value (``value_present`` false, the segment ``<NO VALUE>``; its children
+    are read), since nothing of them is unread. Reported to ``problems``,
+    with the entries that could be read kept: a value libfwsi cannot read as
+    shell items (a row with the segment ``<UNREADABLE>`` is made, so that the
+    entries below it keep their place), an item of which a part (its name,
+    a time) could not be read, an ``MRUListEx`` that is no binary data and a
+    ``NodeSlot`` that is no number, a second value or subkey of one name
+    (the first is read), a list of values or of subkeys that cannot be read
+    in full, a tree deeper than the limit, and libfwsi, libfwps or regipy's
+    plugin missing (no row is made then).
+
+    A crafted hive can make several keys point at the same list of subkeys
+    or of values, or a key at a key above it; each level of such a tree
+    would multiply the rows. A key whose list was already walked keeps its
+    row, is not walked again and is reported, and a BagMRU key gives at most
+    ``_SHELLBAGS_MAX_ROWS`` rows (reported when reached).
+
+    ``extra_json``: ``folder_path`` (the segments from the desktop down,
+    joined with ``\\``), ``segment``, ``shell_type``, ``item_class`` and
+    ``class_type`` (see ``shellbags.ShellItem``), ``item_named``,
+    ``bag_root`` (the BagMRU key the rule named), ``bag_key_path`` (the
+    entry's own key), ``value_name``, ``mru_position``, ``node_slot`` (of the
+    entry's own key), ``key_present``, ``value_present``, the two key times
+    (each also as FILETIME), the three item times, ``parsing_path`` and
+    ``location_description`` where the item has them, ``item_index`` and
+    ``items_in_value`` (Explorer writes one item per value), ``item_readable``
+    with ``item_unreadable_reason``, ``item_notes`` (what of the item could
+    not be read), ``item_modified_fat``, ``item_created_fat`` and
+    ``item_accessed_fat`` (the stored numbers of the three times as libfwsi
+    hands them over), ``data_length``, ``data_inline`` (data of at most 4 bytes
+    kept in the value record: the length is then not known), ``raw_value``
+    (at most the first 64 bytes of the value as hex) and
+    ``raw_value_truncated``.
+    """
+    indicator = key_def.get("indicator", "shellbag:folder_access")
+    try:
+        shellbags.check_available()
+    except shellbags.ShellItemsUnavailable as e:
+        _report(
+            problems, f"Shellbags key {key_path_str}",
+            f"was not read: the shell items cannot be decoded ({e}); no row was made",
+        )
+        return
+
+    rows_made = 0
+
+    def make(folder_path: str, extra: Dict[str, Any], entry_path: str) -> None:
+        nonlocal rows_made
+        if rows_made >= _SHELLBAGS_MAX_ROWS:
+            raise _ShellbagRowLimit()
+        rows_made += 1
+        extra["type"] = indicator
+        extra["bag_root"] = key_path_str
+        findings.append(RegistryFinding(
+            detector_id=target.get("name"),
+            name=indicator,
+            value=folder_path,
+            confidence=str(key_def.get("confidence", 0.85)),
+            provenance=action.get("provenance", "registry"),
+            hive=hive_path,
+            path=entry_path,
+            extra_json=json.dumps(extra, default=str),
+        ))
+
+    # (key, its path, what the parent holds of it, depth); the BagMRU key
+    # itself has no entry
+    stack: List[Tuple[Any, str, Optional[_BagEntry], int]] = [(key, key_path_str, None, 0)]
+    try:
+        _walk_shellbags(stack, make, problems)
+    except _ShellbagRowLimit:
+        _report(
+            problems, f"Shellbags key {key_path_str}",
+            f"gave {_SHELLBAGS_MAX_ROWS:d} entries; reading stopped there, and the "
+            f"entries after them are missing",
+        )
+
+
+def _walk_shellbags(
+    stack: List[Tuple[Any, str, Optional[_BagEntry], int]],
+    make: Callable[[str, Dict[str, Any], str], None],
+    problems: Optional[List[HiveProblem]],
+) -> None:
+    """The walk of ``_process_shellbags``: ``stack`` holds the BagMRU key."""
+    # Offset of a list of subkeys / of values -> the key it was first met at
+    subkey_lists: Dict[int, str] = {}
+    value_lists: Dict[int, str] = {}
+    while stack:
+        current, current_path, entry, depth = stack.pop()
+        subject = f"Shellbags key {current_path}"
+
+        subkey_list, value_list = _key_lists(current)
+        first_met = None
+        if subkey_list is not None:
+            first_met = subkey_lists.get(subkey_list)
+        if first_met is None and value_list is not None:
+            first_met = value_lists.get(value_list)
+        if first_met is not None:
+            # A crafted hive: the lists of this key are those of a key
+            # already walked. The entry keeps its row; nothing below it is
+            # listed a second time
+            if entry is not None:
+                _shellbag_rows(
+                    entry, current_path, make, problems,
+                    key_present=True, key_filetime=_key_filetime(current), node_slot=None,
+                )
+            _report(
+                problems, subject,
+                f"has the list of subkeys or of values of the key {first_met}, which was "
+                f"read; it was not read again, and no entry below it is listed here",
+            )
+            continue
+        if subkey_list is not None:
+            subkey_lists[subkey_list] = current_path
+        if value_list is not None:
+            value_lists[value_list] = current_path
+
+        numbered: List[Tuple[str, Any]] = []
+        special: Dict[str, Any] = {}
+
+        def collect(val, val_name) -> None:
+            if not val_name:
+                return
+            if val_name.isascii() and val_name.isdigit():
+                numbered.append((val_name, val))
+            elif val_name.lower() in ("mrulistex", "nodeslot"):
+                special.setdefault(val_name.lower(), val)
+
+        _read_each_value(current, subject, problems, collect)
+
+        node_slot = None
+        if "nodeslot" in special:
+            node_slot = getattr(special["nodeslot"], "value", None)
+            if not isinstance(node_slot, int) or isinstance(node_slot, bool):
+                node_slot = None
+                _report(
+                    problems, subject,
+                    f"value 'NodeSlot' is no number (type "
+                    f"{getattr(special['nodeslot'], 'value_type', None)}); its entry has "
+                    f"no NodeSlot",
+                )
+        current_filetime = _key_filetime(current)
+
+        folder_path = ""
+        if entry is not None:
+            folder_path = _shellbag_rows(
+                entry, current_path, make, problems,
+                key_present=True, key_filetime=current_filetime, node_slot=node_slot,
+            )
+
+        # Number of an entry (as text) -> its first place in MRUListEx
+        mru_index: Dict[str, int] = {}
+        if "mrulistex" in special:
+            mru = shellbags.mru_positions(_value_bytes(special["mrulistex"]))
+            if mru is None:
+                _report(
+                    problems, subject,
+                    f"value 'MRUListEx' is no binary data (type "
+                    f"{getattr(special['mrulistex'], 'value_type', None)}); its entries "
+                    f"have no MRU position",
+                )
+            else:
+                for place, number in enumerate(mru):
+                    mru_index.setdefault(str(number), place)
+
+        def child_entry(name: str, val) -> _BagEntry:
+            data = _value_bytes(val) if val is not None else None
+            note = None
+            if val is not None and data is None:
+                note = f"no binary data (type {getattr(val, 'value_type', None)})"
+            position = None
+            if len(name) <= _SHELLBAGS_MAX_NUMBER_DIGITS:
+                # The name without leading zeros, as the number is written
+                position = mru_index.get(str(int(name)))
+            return _BagEntry(
+                name=name, data=data,
+                data_inline=data is not None and _inline_data(val) is not None,
+                value_present=val is not None, mru_position=position,
+                parent_path=current_path, parent_filetime=current_filetime,
+                parent_folder=folder_path, data_note=note,
+            )
+
+        listing = _ListRead(_count_of(current, "subkey_count"))
+        subkeys: Dict[str, Any] = {}
+        # A crafted list can name one key thousands of times: one report
+        # per key, with the number
+        repeated_subkeys = 0
+        for subkey in _iter_subkeys_counted(current, listing):
+            try:
+                subkey_name = key_name(subkey)
+                if subkey_name in subkeys:
+                    repeated_subkeys += 1
+                else:
+                    subkeys[subkey_name] = subkey
+            except Exception as e:
+                _report(
+                    problems, subject,
+                    f"the name of a subkey could not be read ({type(e).__name__}: {e}); "
+                    f"the keys below it were not read",
+                )
+        detail = listing.subkeys_detail()
+        if detail:
+            _report(problems, subject, detail)
+        if repeated_subkeys:
+            _report(
+                problems, subject,
+                f"has {repeated_subkeys:d} more subkeys with a name already read; the "
+                f"first of each name was read",
+            )
+
+        children: List[Tuple[Any, str, _BagEntry, int]] = []
+        seen_names = set()
+        # A crafted key with two values of one name: the first is read
+        repeated_values = sum(1 for name, _val in numbered) - len({name for name, _val in numbered})
+        if repeated_values:
+            _report(
+                problems, subject,
+                f"has {repeated_values:d} more numbered values with a name already read; "
+                f"the first of each name was read",
+            )
+        for name, val in numbered:
+            if name in seen_names:
+                continue
+            seen_names.add(name)
+            child = child_entry(name, val)
+            subkey = subkeys.get(name)
+            child_path = f"{current_path}\\{name}"
+            if subkey is None:
+                # A value without a subkey: the entry has no key of its own
+                _shellbag_rows(
+                    child, child_path, make, problems,
+                    key_present=False, key_filetime=None, node_slot=None,
+                )
+            else:
+                children.append((subkey, child_path, child, depth + 1))
+        for name, subkey in subkeys.items():
+            if name in seen_names or not (name.isascii() and name.isdigit()):
+                continue
+            # A numbered subkey without a value: no shell item, its children
+            # are read
+            children.append((subkey, f"{current_path}\\{name}", child_entry(name, None), depth + 1))
+
+        if children and depth + 1 > _SHELLBAGS_MAX_DEPTH:
+            _report(
+                problems, subject,
+                f"lies {depth:d} keys below the BagMRU key; the keys below it were "
+                f"not read, and entries of them are missing",
+            )
+            continue
+        # The first child is read next: the rows keep the order of the values
+        stack.extend(reversed(children))
+
+
+def _shellbag_rows(
+    entry: _BagEntry,
+    entry_path: str,
+    make: Callable[[str, Dict[str, Any], str], None],
+    problems: Optional[List[HiveProblem]],
+    *,
+    key_present: bool,
+    key_filetime: Optional[int],
+    node_slot: Optional[int],
+) -> str:
+    """
+    The rows of one entry of a BagMRU key (one per shell item of its value;
+    Explorer writes one). Returns the path of the entry's folder, below which
+    its children lie.
+    """
+    base: Dict[str, Any] = {
+        "bag_key_path": entry_path,
+        "value_name": entry.name,
+        "mru_position": entry.mru_position,
+        "node_slot": node_slot,
+        "key_present": key_present,
+        "value_present": entry.value_present,
+    }
+    base.update(_filetime_fields("key_last_modified", key_filetime))
+    base.update(_filetime_fields("parent_key_last_modified", entry.parent_filetime))
+    data = entry.data
+    # Of data kept in the value record only the 4 bytes of the record are
+    # known, not how many of them are data (as BAM/DAM stores it)
+    base["data_length"] = len(data) if data is not None and not entry.data_inline else None
+    base["data_inline"] = entry.data_inline
+    base["raw_value"] = data[:_SHELLBAGS_RAW_BYTES_LIMIT].hex() if data is not None else None
+    base["raw_value_truncated"] = data is not None and len(data) > _SHELLBAGS_RAW_BYTES_LIMIT
+
+    def placeholder(segment: str, readable: bool, reason: Optional[str]) -> str:
+        folder_path = shellbags.join_path(entry.parent_folder, segment)
+        extra = dict(base)
+        extra.update({
+            "folder_path": folder_path,
+            "segment": segment,
+            "shell_type": None,
+            "item_class": None,
+            "class_type": None,
+            "item_named": False,
+            "item_modified_utc": None,
+            "item_created_utc": None,
+            "item_accessed_utc": None,
+            "item_modified_fat": None,
+            "item_created_fat": None,
+            "item_accessed_fat": None,
+            "parsing_path": None,
+            "location_description": None,
+            "item_index": None,
+            "items_in_value": 0,
+            "item_readable": readable,
+            "item_notes": [],
+        })
+        if reason is not None:
+            extra["item_unreadable_reason"] = reason
+        make(folder_path, extra, entry_path)
+        return folder_path
+
+    if not entry.value_present:
+        return placeholder(_SHELLBAGS_NO_VALUE, True, None)
+
+    items: List[shellbags.ShellItem] = []
+    reason: Optional[str] = entry.data_note
+    if data is not None:
+        try:
+            items = shellbags.decode_shell_items(data)
+        except (shellbags.ShellItemError, shellbags.ShellItemsUnavailable) as e:
+            reason = str(e)
+    if reason is not None:
+        _report(
+            problems, f"Shellbags key {entry.parent_path}",
+            f"value {entry.name!r} could not be read as shell items ({reason}); its "
+            f"row has no name",
+        )
+        return placeholder(_SHELLBAGS_UNREADABLE, False, reason)
+    if not items:
+        return placeholder(_SHELLBAGS_NO_ITEM, True, None)
+
+    folder_path = entry.parent_folder
+    for index, item in enumerate(items):
+        folder_path = shellbags.join_path(folder_path, item.segment)
+        extra = dict(base)
+        extra.update({
+            "folder_path": folder_path,
+            "segment": item.segment,
+            "shell_type": item.shell_type,
+            "item_class": item.item_class,
+            "class_type": item.class_type,
+            "item_named": item.named,
+            "item_modified_utc": item.modified.isoformat() if item.modified else None,
+            "item_created_utc": item.created.isoformat() if item.created else None,
+            "item_accessed_utc": item.accessed.isoformat() if item.accessed else None,
+            "item_modified_fat": item.modified_fat,
+            "item_created_fat": item.created_fat,
+            "item_accessed_fat": item.accessed_fat,
+            "parsing_path": item.parsing_path,
+            "location_description": item.location_description,
+            "item_index": index,
+            "items_in_value": len(items),
+            "item_readable": True,
+            "item_notes": list(item.notes),
+        })
+        make(folder_path, extra, entry_path)
+        if item.notes:
+            _report(
+                problems, f"Shellbags key {entry.parent_path}",
+                f"value {entry.name!r}, item {index:d}: {'; '.join(item.notes)}; its row "
+                f"holds what could be read",
+            )
+    return folder_path
+
+
+# =============================================================================
 # Custom Handler Registry
 # =============================================================================
 
@@ -1979,5 +2654,7 @@ CUSTOM_HANDLERS: Dict[str, Callable] = {
     "word_wheel_query": _process_word_wheel_query,
     "user_assist": _process_user_assist,
     "bam_dam": _process_bam_dam,
+    "shimcache": _process_shimcache,
+    "shellbags": _process_shellbags,
 }
 

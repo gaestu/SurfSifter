@@ -290,6 +290,31 @@ def test_tab_tables_show_partition_column(qtbot, env):
     }
 
 
+def test_shellbags_and_appcompatcache_show_partition_as_last_column(qtbot, env):
+    """The two sub-tabs without tags (issues #17, #18) end with the partition."""
+    add_indicator(env, "shellbag:folder_access", "Folder", 3)
+    add_indicator(env, "shellbag:folder_access", "Old folder", None)
+    add_indicator(env, "presence:shimcache", "Program", 4, position=0)
+    add_indicator(env, "presence:shimcache", "Old program", None, position=1)
+    tab = OSArtifactsTab()
+    qtbot.addWidget(tab)
+    tab.set_case_data(env.data)
+    tab.set_evidence(env.evidence_id)
+
+    for table, expected in (
+        (tab.sb_table, {"Folder": "3", "Old folder": ""}),
+        (tab.acc_table, {"Program": "4", "Old program": ""}),
+    ):
+        model = table.model()
+        header = table.horizontalHeader()
+        assert model.COL_PARTITION == model.columnCount() - 1
+        assert model.headerData(model.COL_PARTITION, Qt.Horizontal, Qt.DisplayRole) == "Partition"
+        names = [model.get_row_data(row)["value"] for row in range(model.rowCount())]
+        assert dict(zip(names, column_texts(model, model.COL_PARTITION))) == expected
+        assert not header.isSectionHidden(model.COL_PARTITION)
+        assert header.stretchLastSection()
+
+
 # ---------------------------------------------------------------------------
 # Details dialogs
 # ---------------------------------------------------------------------------

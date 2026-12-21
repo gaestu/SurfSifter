@@ -51,6 +51,8 @@
     - [[Installed Applications|features-os_artifacts-installed-applications]]
     - [[Jump Lists|features-os_artifacts-jump-lists]]
     - [[Registry Findings|features-os_artifacts-registry-findings]]
+    - [[Shellbags|features-os_artifacts-shellbags]]
+    - [[AppCompatCache|features-os_artifacts-appcompatcache]]
   - [[Reports|features-reports-Overview]]
     - [[Text Blocks|features-reports-text-blocks]]
   - [[Screenshots|features-screenshots-Overview]]

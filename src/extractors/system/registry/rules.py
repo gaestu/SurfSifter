@@ -48,7 +48,7 @@ class RegistryKey:
 class RegistryAction:
     """Action configuration for registry analysis."""
     type: str  # "registry_reader"
-    hive: str  # "SYSTEM", "SOFTWARE", "NTUSER"
+    hive: str  # "SYSTEM", "SOFTWARE", "NTUSER", "USRCLASS"
     keys: List[RegistryKey]
     provenance: str
     index_as: str = "os_indicators"
@@ -364,6 +364,50 @@ ACTIVITY_MODERATOR = RegistryTarget(
                     indicator="execution:dam",
                     confidence=0.90,
                     note="DAM entries per SID, layout without State",
+                ),
+            ],
+        ),
+    ],
+)
+
+
+# =============================================================================
+# Application Compatibility Cache (ShimCache) - SYSTEM Hive
+# =============================================================================
+
+# As ACTIVITY_MODERATOR: "*" reaches every key below the root, the handler
+# reads only those named like a control set, each on its own. Windows XP
+# keeps the value in the key AppCompatibility, Server 2003 and later in
+# AppCompatCache. Layouts and sources: shimcache.py.
+APPLICATION_COMPATIBILITY_CACHE = RegistryTarget(
+    name="application_compatibility_cache",
+    os="windows",
+    description="AppCompatCache (ShimCache) entries (System hive)",
+    paths=[
+        "**/Windows/System32/config/SYSTEM",
+        "**/WINDOWS/system32/config/SYSTEM",
+    ],
+    actions=[
+        RegistryAction(
+            type="registry_reader",
+            hive="SYSTEM",
+            provenance="registry_application_compatibility_cache",
+            index_as="os_indicators",
+            keys=[
+                RegistryKey(
+                    path="*\\Control\\Session Manager\\AppCompatCache",
+                    custom_handler="shimcache",
+                    indicator="presence:shimcache",
+                    confidence=0.90,
+                    note="Program files Windows saw, in every control set; "
+                         "no proof that a program was run",
+                ),
+                RegistryKey(
+                    path="*\\Control\\Session Manager\\AppCompatibility",
+                    custom_handler="shimcache",
+                    indicator="presence:shimcache",
+                    confidence=0.90,
+                    note="The same cache on Windows XP",
                 ),
             ],
         ),
@@ -705,6 +749,98 @@ SAM_USER_ACCOUNTS = RegistryTarget(
 
 
 # =============================================================================
+# Shellbags - NTUSER.DAT and UsrClass.dat
+# =============================================================================
+
+# Each key is a BagMRU key; the handler reads it with every key below it.
+# Windows XP keeps the folders of the local disks below ShellNoRoam and the
+# others below Shell, both in NTUSER.DAT; Vista and later keep them below
+# Local Settings in UsrClass.dat, 32-bit programs on 64-bit Windows below
+# Wow6432Node. What an entry shows: parser._process_shellbags.
+SHELLBAGS_NTUSER = RegistryTarget(
+    name="shellbags_ntuser",
+    os="windows",
+    description="Shellbags: folders shown through the Windows shell (NTUSER.DAT)",
+    paths=[
+        "**/Users/*/NTUSER.DAT",
+        "**/Documents and Settings/*/NTUSER.DAT",
+    ],
+    actions=[
+        RegistryAction(
+            type="registry_reader",
+            hive="NTUSER",
+            provenance="registry_shellbags",
+            index_as="os_indicators",
+            keys=[
+                RegistryKey(
+                    path="Software\\Microsoft\\Windows\\Shell\\BagMRU",
+                    custom_handler="shellbags",
+                    indicator="shellbag:folder_access",
+                    confidence=0.85,
+                    note="Folders shown through the Windows shell",
+                ),
+                RegistryKey(
+                    path="Software\\Microsoft\\Windows\\ShellNoRoam\\BagMRU",
+                    custom_handler="shellbags",
+                    indicator="shellbag:folder_access",
+                    confidence=0.85,
+                    note="Folders shown through the Windows shell (Windows XP, local disks)",
+                ),
+            ],
+        ),
+    ],
+)
+
+SHELLBAGS_USRCLASS = RegistryTarget(
+    name="shellbags_usrclass",
+    os="windows",
+    description="Shellbags: folders shown through the Windows shell (UsrClass.dat)",
+    paths=[
+        "**/Users/*/AppData/Local/Microsoft/Windows/UsrClass.dat",
+        "**/Documents and Settings/*/Local Settings/Application Data/Microsoft/Windows/UsrClass.dat",
+    ],
+    actions=[
+        RegistryAction(
+            type="registry_reader",
+            hive="USRCLASS",
+            provenance="registry_shellbags",
+            index_as="os_indicators",
+            keys=[
+                RegistryKey(
+                    path="Local Settings\\Software\\Microsoft\\Windows\\Shell\\BagMRU",
+                    custom_handler="shellbags",
+                    indicator="shellbag:folder_access",
+                    confidence=0.85,
+                    note="Folders shown through the Windows shell",
+                ),
+                RegistryKey(
+                    path="Local Settings\\Software\\Microsoft\\Windows\\ShellNoRoam\\BagMRU",
+                    custom_handler="shellbags",
+                    indicator="shellbag:folder_access",
+                    confidence=0.85,
+                    note="Folders shown through the Windows shell (ShellNoRoam)",
+                ),
+                RegistryKey(
+                    path="Wow6432Node\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\BagMRU",
+                    custom_handler="shellbags",
+                    indicator="shellbag:folder_access",
+                    confidence=0.85,
+                    note="Folders shown by 32-bit programs on 64-bit Windows",
+                ),
+                RegistryKey(
+                    path="Wow6432Node\\Local Settings\\Software\\Microsoft\\Windows\\ShellNoRoam\\BagMRU",
+                    custom_handler="shellbags",
+                    indicator="shellbag:folder_access",
+                    confidence=0.85,
+                    note="Folders shown by 32-bit programs on 64-bit Windows (ShellNoRoam)",
+                ),
+            ],
+        ),
+    ],
+)
+
+
+# =============================================================================
 # All Registry Targets (for iteration)
 # =============================================================================
 
@@ -712,8 +848,11 @@ REGISTRY_TARGETS: List[RegistryTarget] = [
     SYSTEM_INFO_SOFTWARE,
     SYSTEM_INFO_SYSTEM,
     ACTIVITY_MODERATOR,
+    APPLICATION_COMPATIBILITY_CACHE,
     SYSTEM_INFO_NTUSER,
     USER_ACTIVITY,
+    SHELLBAGS_NTUSER,
+    SHELLBAGS_USRCLASS,
     NETWORK_CONFIG,
     STARTUP_ITEMS,
     SAM_USER_ACCOUNTS,
@@ -735,7 +874,7 @@ def get_targets_for_hive(hive_type: str) -> List[RegistryTarget]:
     Get targets that apply to a specific hive type.
 
     Args:
-        hive_type: Hive type ("SYSTEM", "SOFTWARE", "NTUSER")
+        hive_type: Hive type ("SYSTEM", "SOFTWARE", "NTUSER", "USRCLASS")
 
     Returns:
         List of matching RegistryTarget objects
