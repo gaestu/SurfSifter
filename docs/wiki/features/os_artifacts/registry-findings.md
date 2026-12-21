@@ -79,6 +79,10 @@ Registry Findings subtab - extracted registry indicators.
 - A time or a date that cannot be converted (FILETIME, SYSTEMTIME, Unix time, the install date of a program, a TypedURLs time that is not 8 bytes) is not reported: the row is stored with the value as it is stored in the hive.
 - A WordWheelQuery search for one letter is 4 bytes (the letter and its terminator), which the hive keeps in the value record itself; regipy hands it over as a number. Since #216 the term is read from those 4 bytes and the row has `data_inline` true and the 4 bytes as hex (`data_inline_hex`) in `extra_json`: regipy does not hand over how many of them are data. This holds for a value of the type `REG_BINARY`, `REG_NONE`, `REG_SZ` or `REG_EXPAND_SZ`; a number of another type (`REG_DWORD`, `REG_QWORD`) is not read as a term and is counted as data neither binary nor text. Before, no row was made for such a search.
 
+## Hives in a dirty state
+
+The findings are read from the hive file alone. A hive in a dirty state has its last changes only in its transaction logs (`.LOG1`, `.LOG2`), which are not applied: a key or value that was changed shortly before the image was taken can be missing here or have its earlier content, and one that was deleted shortly before can still be shown. Such a hive is named in the run log, the evidence log and Audit → Warnings (type `transaction_log_not_applied`); the ingestion still ends `success` (see Registry hives and ESE databases in a dirty state in the [[features/extraction/Overview|Extraction overview]]).
+
 ## Notes
 - Indicator coverage depends on available registry artifacts.
 - The **Partition** column is the partition the hive or plist was read from. Registry Reader reads the hives of every partition, so an image with two Windows installations has two sets of findings. The column is empty for findings ingested before the partition was recorded. The CSV export has the partition as its last column.

@@ -40,6 +40,11 @@ from PySide6.QtWidgets import QWidget
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_unit import file_unit
+from ...._shared.transaction_state import (
+    ESE_DATABASE,
+    record_copy_state,
+    report_read_state,
+)
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -81,6 +86,10 @@ from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.ie_legacy.edge_container")
 
+# Container types whose database the ingestion reads; a cache container
+# and one of another type are copied and skipped
+_PARSED_CONTAINER_TYPES = ("history", "cookies", "dom_storage")
+
 
 class LegacyEdgeContainerExtractor(BaseExtractor):
     """
@@ -104,6 +113,7 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
         "local_storage",
         "urls",
         "browser_cache_inventory",
+        "extraction_warnings",
     )
 
     @property
@@ -317,7 +327,18 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                                 result.get('copy_status', 'unknown')
                             )
                             manifest_data["files"].append(result)
-                            if result.get("copy_status") != "ok":
+                            if result.get("copy_status") == "ok":
+                                # A database that was not shut down
+                                # cleanly is read without its log files (#176)
+                                record_copy_state(
+                                    result,
+                                    resolve_stored_path(result["extracted_path"], output_dir),
+                                    ESE_DATABASE,
+                                    source_path=file_info["logical_path"],
+                                    partition_index=partition_index,
+                                    manifest_data=manifest_data, callbacks=callbacks,
+                                )
+                            else:
                                 record_failed_copy(
                                     manifest_data, callbacks, file_info["logical_path"],
                                     partition_index, result.get("error"),
@@ -507,6 +528,20 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                 urls_parsed = 0
                 ingestion_status = "ok"
                 ingestion_notes = None
+
+                # A database that was not shut down cleanly: its records are
+                # read without the log files, and the log and the Audit tab
+                # say so (#176). Only for a container that is read: a cache
+                # container or one of an unknown type is skipped below
+                if container_type in _PARSED_CONTAINER_TYPES:
+                    report_read_state(
+                        db_path, ESE_DATABASE,
+                        source_path=file_entry.get("logical_path", ""),
+                        partition_index=file_entry.get("partition_index"),
+                        callbacks=callbacks, evidence_conn=evidence_conn,
+                        evidence_id=evidence_id, run_id=run_id,
+                        extractor_name=self.metadata.name, artifact_type="edge_container",
+                    )
 
                 # A file that fails leaves no row
                 with file_unit(evidence_conn) as conn:

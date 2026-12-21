@@ -57,6 +57,7 @@ from core.dpapi import (
 from ...callbacks import ExtractorCallbacks
 from ..._shared.extracted_paths import resolve_stored_path
 from ..._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
+from ..._shared.transaction_state import REGISTRY_HIVE, report_read_state
 from ._collector import manifest_partitions
 
 LOGGER = get_logger("extractors.system.dpapi_decrypt._pipeline")
@@ -135,6 +136,7 @@ def run_dpapi_pipeline(
     evidence_id: int,
     config: Dict[str, Any],
     callbacks: ExtractorCallbacks,
+    extractor_name: str = "system_dpapi_decrypt",
 ) -> Dict[str, int]:
     """Execute the full DPAPI decryption pipeline.
 
@@ -193,6 +195,7 @@ def run_dpapi_pipeline(
         chromium_keys.extend(
             _process_partition(
                 partition, output_dir, evidence_conn, evidence_id, config, callbacks, summary,
+                extractor_name=extractor_name,
             )
         )
 
@@ -294,6 +297,7 @@ def _process_partition(
     config: Dict[str, Any],
     callbacks: ExtractorCallbacks,
     summary: Dict[str, int],
+    extractor_name: str,
 ) -> List[ChromiumKey]:
     """
     Phases 1 to 4 for one partition: derive the secrets of its hives, unlock
@@ -310,6 +314,19 @@ def _process_partition(
     hives = partition.get("hives") or {}
     users = partition.get("users") or []
 
+    def report_state(hive_name: str, hive_info: Dict[str, Any], hive_path: Path) -> None:
+        """A hive in a dirty state: its keys are read from the primary file
+        only, and the log and the Audit tab say so (#176). Called where a
+        hive is read: SAM and SECURITY are not read without a boot key."""
+        report_read_state(
+            hive_path, REGISTRY_HIVE,
+            source_path=hive_info.get("source_path") or hive_name,
+            partition_index=partition_index,
+            callbacks=callbacks, evidence_conn=evidence_conn,
+            evidence_id=evidence_id, run_id=run_id,
+            extractor_name=extractor_name, artifact_type="registry_hive",
+        )
+
     # ------------------------------------------------------------------
     # Phase 1: Extract boot key
     # ------------------------------------------------------------------
@@ -320,6 +337,7 @@ def _process_partition(
     if system_info:
         system_path = resolve_stored_path(system_info["local_path"], output_dir)
         if system_path.exists():
+            report_state("SYSTEM", system_info, system_path)
             try:
                 system_bytes = system_path.read_bytes()
                 boot_key = extract_boot_key(system_bytes)
@@ -344,6 +362,7 @@ def _process_partition(
     if sam_info and boot_key:
         sam_path = resolve_stored_path(sam_info["local_path"], output_dir)
         if sam_path.exists():
+            report_state("SAM", sam_info, sam_path)
             try:
                 sam_bytes = sam_path.read_bytes()
                 ntlm_results = extract_ntlm_hashes(sam_bytes, boot_key)
@@ -372,6 +391,7 @@ def _process_partition(
     if security_info and boot_key:
         security_path = resolve_stored_path(security_info["local_path"], output_dir)
         if security_path.exists():
+            report_state("SECURITY", security_info, security_path)
             try:
                 security_bytes = security_path.read_bytes()
                 dpapi_system_keys = extract_dpapi_system_keys(security_bytes, boot_key)

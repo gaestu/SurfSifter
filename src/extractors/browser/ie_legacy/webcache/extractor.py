@@ -35,6 +35,7 @@ from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import (
     missing_files,
     report_missing_files,
+    resolve_stored_path,
     stored_path,
 )
 from ...._shared.file_list_discovery import (
@@ -52,6 +53,7 @@ from ...._shared.file_list_discovery import (
 from ...._shared.listed_file_copy import remove_partial_output
 from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
+from ...._shared.transaction_state import ESE_DATABASE, record_copy_state
 from .._patterns import (
     detect_browser_from_path,
     extract_user_from_path,
@@ -330,6 +332,17 @@ class IEWebCacheExtractor(BaseExtractor):
                                 result["browser"] = file_info.get("browser", "ie")
                                 manifest_data["files"].append(result)
                                 database_copied = True
+                                # A database that was not shut down
+                                # cleanly: the log files are copied but
+                                # cannot be applied (#176)
+                                record_copy_state(
+                                    result,
+                                    resolve_stored_path(result["extracted_path"], output_dir),
+                                    ESE_DATABASE,
+                                    source_path=file_info["logical_path"],
+                                    partition_index=partition_index,
+                                    manifest_data=manifest_data, callbacks=callbacks,
+                                )
 
                                 # Copy the log files the file list has for it
                                 log_files, logs_cancelled = self._extract_log_files(

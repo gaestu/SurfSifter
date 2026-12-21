@@ -32,6 +32,7 @@ from PySide6.QtWidgets import QWidget
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_unit import file_unit
+from ...._shared.transaction_state import ESE_DATABASE, report_read_state
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -68,7 +69,7 @@ class IECacheMetadataExtractor(BaseExtractor):
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
-    ingestion_tables = ("urls", "browser_cache_inventory")
+    ingestion_tables = ("urls", "browser_cache_inventory", "extraction_warnings")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -232,6 +233,18 @@ class IECacheMetadataExtractor(BaseExtractor):
                     file_size_bytes=file_entry.get("size_bytes"),
                     file_md5=file_entry.get("md5"),
                     file_sha256=file_entry.get("sha256"),
+                )
+
+                # A database that was not shut down cleanly: its records are
+                # read without the log files, and the log and the Audit tab
+                # say so (#176)
+                report_read_state(
+                    db_path, ESE_DATABASE,
+                    source_path=file_entry.get("logical_path", ""),
+                    partition_index=file_entry.get("partition_index"),
+                    callbacks=callbacks, evidence_conn=evidence_conn,
+                    evidence_id=evidence_id, run_id=run_id,
+                    extractor_name=self.metadata.name, artifact_type="webcache",
                 )
 
                 # Parse and insert records; a file that fails leaves no row

@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from core.logging import get_logger
 from ...callbacks import ExtractorCallbacks
 from ..._shared.extracted_paths import resolve_stored_path, stored_path
+from ..._shared.transaction_state import REGISTRY_HIVE, report_read_state
 from .local_time import ExportedHive, add_utc_to_local_times
 from .parser import HiveOpenError, process_hive_file
 from .rules_util import load_registry_rules
@@ -39,6 +40,7 @@ def run_registry_ingestion(
     callbacks: ExtractorCallbacks,
     output_dir: Path = None,
     config: Dict[str, Any] = None,
+    extractor_name: str = "system_registry",
 ) -> Dict[str, int]:
     """
     Analyze local registry hives and insert findings into database.
@@ -50,12 +52,14 @@ def run_registry_ingestion(
         callbacks: Progress callbacks
         output_dir: Directory containing the manifest and hives
         config: Ingestion configuration
+        extractor_name: Name of the extractor, for the rows of its warnings
 
     Returns:
         Dict with inserted count and errors count
     """
     extracted_hives = manifest_data.get("extracted_hives", [])
     config = config or {}
+    run_id = config.get("run_id") or manifest_data.get("run_id")
 
     summary = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -135,6 +139,15 @@ def run_registry_ingestion(
         )
         exported_hives.append(
             ExportedHive(source_hive_path, hive_partition, hive_full_path)
+        )
+
+        # A hive in a dirty state: what follows is read from the primary
+        # file only, and the log and the Audit tab say so (#176)
+        report_read_state(
+            hive_full_path, REGISTRY_HIVE,
+            source_path=source_hive_path, partition_index=hive_partition,
+            callbacks=callbacks, evidence_conn=evidence_conn, evidence_id=evidence_id,
+            run_id=run_id, extractor_name=extractor_name, artifact_type="registry_hive",
         )
 
         hive_summary = {
@@ -273,9 +286,6 @@ def run_registry_ingestion(
 
     # The earlier findings of Registry Reader are deleted by the ingestion
     # frame before this runs (extractors._shared.ingestion_frame)
-    run_id = config.get("run_id") if config else None
-    if not run_id:
-        run_id = manifest_data.get("run_id")
 
     # Prepare batch insert
     records = []

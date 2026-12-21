@@ -40,6 +40,7 @@ from ...._shared.extracted_paths import (
     stored_path,
 )
 from ...._shared.listed_file_read import listed_row, read_listed_file
+from ...._shared.transaction_state import REGISTRY_HIVE, record_copy_state, report_read_state
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
@@ -114,7 +115,7 @@ class IETypedURLsExtractor(BaseExtractor):
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
-    ingestion_tables = ("urls", "browser_cache_inventory")
+    ingestion_tables = ("urls", "browser_cache_inventory", "extraction_warnings")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -288,6 +289,16 @@ class IETypedURLsExtractor(BaseExtractor):
                                 )
                                 result["partition_index"] = partition_index
                                 manifest_data["files"].append(result)
+                                # A hive in a dirty state is read without
+                                # its transaction logs (#176)
+                                record_copy_state(
+                                    result,
+                                    resolve_stored_path(result["extracted_path"], output_dir),
+                                    REGISTRY_HIVE,
+                                    source_path=result["logical_path"],
+                                    partition_index=partition_index,
+                                    manifest_data=manifest_data, callbacks=callbacks,
+                                )
                             except Exception as e:
                                 error_msg = f"Failed to extract {file_info.get('logical_path')}: {e}"
                                 LOGGER.error(error_msg, exc_info=True)
@@ -431,6 +442,18 @@ class IETypedURLsExtractor(BaseExtractor):
                     callbacks.on_log(f"File not found: {hive_path}", "warning")
                     failed_files += 1
                     continue
+
+                # A hive in a dirty state: its typed URLs are read from
+                # the primary file only, and the log and the Audit tab
+                # say so (#176)
+                report_read_state(
+                    hive_path, REGISTRY_HIVE,
+                    source_path=file_entry.get("logical_path", ""),
+                    partition_index=file_entry.get("partition_index"),
+                    callbacks=callbacks, evidence_conn=evidence_conn,
+                    evidence_id=evidence_id, run_id=run_id,
+                    extractor_name=self.metadata.name, artifact_type="typed_urls",
+                )
 
                 # Register in browser inventory (provenance tracking)
                 inventory_id = insert_browser_inventory(

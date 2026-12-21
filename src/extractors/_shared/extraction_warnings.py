@@ -69,6 +69,9 @@ WARNING_TYPE_PLIST_UNKNOWN_KEY = "plist_unknown_key"
 WARNING_TYPE_REGISTRY_PARSE_ERROR = "registry_parse_error"
 WARNING_TYPE_REGISTRY_UNKNOWN_TYPE = "registry_unknown_type"
 WARNING_TYPE_REGISTRY_CORRUPT_KEY = "registry_corrupt_key"
+# A registry hive or an ESE database in a dirty state: its last changes
+# are only in the transaction logs, which are not applied (#176)
+WARNING_TYPE_TRANSACTION_LOG_NOT_APPLIED = "transaction_log_not_applied"
 
 # Category Constants
 CATEGORY_DATABASE = "database"

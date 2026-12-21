@@ -45,6 +45,8 @@ SYSTEM = "/Windows/System32/config/SYSTEM"
 SAM = "/Windows/System32/config/SAM"
 SECURITY = "/Windows/System32/config/SECURITY"
 HIVES = {"SYSTEM": SYSTEM, "SAM": SAM, "SECURITY": SECURITY}
+# State of a copied "hive" of these tests: a short text, no hive header (#176)
+NO_HIVE_STATE = {"state": "unknown", "reason": "shorter than a hive header"}
 PROTECT = f"/Users/alice/AppData/Roaming/Microsoft/Protect/{SID}"
 MASTER_KEY = f"{PROTECT}/{GUID}"
 PREFERRED = f"{PROTECT}/Preferred"
@@ -232,6 +234,8 @@ class TestTwoPartitions:
                 "local_path": f"p{partition}/hives/{name}",
                 "source_path": path,
                 "hash": f"sha256:{sha256_of(path, partition)}",
+                # The files here are no hives: no state to tell (#176)
+                "transaction_state": NO_HIVE_STATE,
             }
             for name, path in HIVES.items()
         }
@@ -728,6 +732,7 @@ class TestSinglePartition:
                 "local_path": f"p1/hives/{name}",
                 "source_path": path,
                 "hash": f"sha256:{sha256_of(path, 1)}",
+                "transaction_state": NO_HIVE_STATE,
             }
             for name, path in HIVES.items()
         }

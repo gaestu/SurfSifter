@@ -199,8 +199,9 @@ Key evidence table groups: `urls`, `browser_*`, `cookies`, `bookmarks`, `session
    - write the rows of one source file inside `extractors._shared.file_unit.file_unit`, so a file that fails is taken back as a whole;
    - inside the frame `evidence_conn.commit()` closes a unit and `rollback()` goes back to the last one; `executescript` is refused; do not open a second connection to the evidence database;
    - add a fixture in `tests/extractors/reingest_fixtures/` (`tests/extractors/test_reingest_all_extractors.py` fails without one).
-5. Optional: `ui.py` (config widget), `worker.py`
-6. Tests for migration + helper + extractor
+5. If it copies a registry hive or an ESE database: the transaction logs are not applied, so a dirty file is reported with `extractors._shared.transaction_state`: `record_copy_state` after the copy (the state in the manifest entry), `report_read_state` before the ingestion reads the copy (outside the `file_unit`, and only for a copy that is read), and `extraction_warnings` in `ingestion_tables`. Neither changes the status of the run.
+6. Optional: `ui.py` (config widget), `worker.py`
+7. Tests for migration + helper + extractor
 
 ---
 

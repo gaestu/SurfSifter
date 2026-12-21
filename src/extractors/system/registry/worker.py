@@ -24,6 +24,7 @@ from ..._shared.file_list_discovery import discover_root_globs, require_file_lis
 from ..._shared.listed_file_copy import copy_listed_files
 from ..._shared.listed_file_read import listed_row, read_record_of
 from ..._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
+from ..._shared.transaction_state import REGISTRY_HIVE, record_copy_state
 
 LOGGER = get_logger("extractors.system.registry.worker")
 
@@ -196,6 +197,16 @@ def run_registry_extraction(
             artifact="registry hive",
         )
         manifest["extracted_hives"] = [_manifest_entry(entry) for entry in entries]
+        # A hive in a dirty state is read without its transaction logs:
+        # the manifest has the state of every copy, and the run says so (#176)
+        for hive_entry in manifest["extracted_hives"]:
+            if hive_entry.get("copy_status") == "ok":
+                record_copy_state(
+                    hive_entry, output_dir / hive_entry["local_path"], REGISTRY_HIVE,
+                    source_path=hive_entry["original_path"],
+                    partition_index=hive_entry.get("partition_index"),
+                    manifest_data=manifest, callbacks=callbacks,
+                )
         if cancelled:
             manifest["status"] = "cancelled"
             manifest["notes"].append("Extraction cancelled by user")

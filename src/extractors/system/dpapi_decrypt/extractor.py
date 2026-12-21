@@ -47,6 +47,7 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
         "decrypt_audit",
         "dpapi_master_keys",
         "windows_users",
+        "extraction_warnings",
     )
 
     @property
@@ -240,6 +241,7 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
                 evidence_id=evidence_id,
                 config=ingestion_config,
                 callbacks=callbacks,
+                extractor_name=self.metadata.name,
             )
 
             decrypted = result.get("decrypted", 0)

@@ -39,7 +39,7 @@ class SystemRegistryExtractor(BaseExtractor):
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
-    ingestion_tables = ("os_indicators",)
+    ingestion_tables = ("os_indicators", "extraction_warnings")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -277,6 +277,7 @@ class SystemRegistryExtractor(BaseExtractor):
                 callbacks=callbacks,
                 output_dir=output_dir,
                 config=ingestion_config,
+                extractor_name=self.metadata.name,
             )
 
             inserted = result.get('inserted', 0)

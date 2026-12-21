@@ -28,6 +28,7 @@ from ...callbacks import ExtractorCallbacks
 from ..._shared.file_list_discovery import discover_root_globs, require_file_list
 from ..._shared.listed_file_copy import copy_listed_files, safe_name
 from ..._shared.listed_file_read import listed_row, read_record_of
+from ..._shared.transaction_state import MANIFEST_KEY, REGISTRY_HIVE, record_copy_state
 
 LOGGER = get_logger("extractors.system.dpapi_decrypt._collector")
 
@@ -309,6 +310,17 @@ def collect_dpapi_evidence(
             manifest["status"] = "cancelled"
             manifest["notes"].append("Extraction cancelled by user")
 
+    # A hive in a dirty state is read without its transaction logs: the
+    # manifest has the state of every copy, and the run says so (#176)
+    for entry in entries:
+        if entry.get("kind") == "hive" and entry.get("copy_status") == "ok":
+            record_copy_state(
+                entry, output_dir / entry["local_filename"], REGISTRY_HIVE,
+                source_path=entry["logical_path"],
+                partition_index=entry.get("partition_index"),
+                manifest_data=manifest, callbacks=callbacks,
+            )
+
     manifest["files"] = [_file_entry(entry) for entry in entries]
     manifest["partitions"] = _build_partitions(entries)
 
@@ -355,6 +367,9 @@ def _file_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
             "sha256": entry.get("sha256"),
         })
         result.update(read_record_of(entry))
+        if MANIFEST_KEY in entry:
+            # A hive: clean or dirty (#176)
+            result[MANIFEST_KEY] = entry[MANIFEST_KEY]
     else:
         result["error_message"] = entry.get("error_message")
         result["error"] = entry.get("error_message")
@@ -415,6 +430,8 @@ def _build_partitions(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "source_path": entry["logical_path"],
                 "hash": f"sha256:{entry['sha256']}",
             }
+            if MANIFEST_KEY in entry:
+                part["hives"][entry["hive"]][MANIFEST_KEY] = entry[MANIFEST_KEY]
             if part["windows_root"] is None:
                 part["windows_root"] = entry["windows_root"]
         elif entry["kind"] == "master_key":
