@@ -15,7 +15,8 @@ Here The Sleuth Kit is a stand-in (no image); the same on an image made by
 A file that Windows stores compressed through WOF (issue #228) reads as zeros
 from its default data stream. Both ways read it from its stream
 ``WofCompressedData`` and decompress it, and the chunks say so
-(``stored_as``). ``open_for_stream`` of the other extractors is unchanged.
+(``stored_as``). ``open_for_stream``, ``open_for_read`` and ``read_file`` read
+such a file in the same way (issue #237).
 The decompression itself is tested in ``tests/core/test_wof.py``.
 
 A row of an alternate data stream (``name:stream``, issue #227) is read as
@@ -573,6 +574,24 @@ def wof_image(entry: WofEntry, ftype: int = NTFS) -> tuple[PyEwfTskFS, Tsk]:
     return fs, tsk
 
 
+# WOF files whose content cannot be read: what is wrong, and the reason
+UNREADABLE = [
+    ({"stream_name": None}, "WOF reparse point but no WofCompressedData stream"),
+    ({"stream_name": b"wofcompresseddata"}, "no WofCompressedData stream"),
+    ({"reparse": reparse_point(provider=1)}, "stored in a WIM file"),
+    ({"reparse": reparse_point(algorithm=9)}, "algorithm 9 is not known"),
+    ({"stream": b"\x00" * 10}, "chunk table of 4 chunks"),
+]
+UNREADABLE_IDS = ["no-stream", "other-stream-name", "wim", "algorithm", "damaged-stream"]
+
+# The read methods that take a path only (issue #237)
+READ_METHODS = {
+    "open_for_stream": lambda fs, path: b"".join(fs.open_for_stream(path)),
+    "open_for_read": lambda fs, path: fs.open_for_read(path).read(),
+    "read_file": lambda fs, path: fs.read_file(path),
+}
+
+
 class TestWofCompressedFile:
     @pytest.mark.parametrize(
         "address, read_by",
@@ -617,17 +636,7 @@ class TestWofCompressedFile:
         assert b"".join(chunks) == bytes(len(WOF_CONTENT))
         assert entry.attribute_reads == []
 
-    @pytest.mark.parametrize(
-        "arguments, reason",
-        [
-            ({"stream_name": None}, "WOF reparse point but no WofCompressedData stream"),
-            ({"stream_name": b"wofcompresseddata"}, "no WofCompressedData stream"),
-            ({"reparse": reparse_point(provider=1)}, "stored in a WIM file"),
-            ({"reparse": reparse_point(algorithm=9)}, "algorithm 9 is not known"),
-            ({"stream": b"\x00" * 10}, "chunk table of 4 chunks"),
-        ],
-        ids=["no-stream", "other-stream-name", "wim", "algorithm", "damaged-stream"],
-    )
+    @pytest.mark.parametrize("arguments, reason", UNREADABLE, ids=UNREADABLE_IDS)
     @pytest.mark.parametrize("address", [70, None], ids=["by-address", "by-path"])
     def test_wof_file_that_cannot_be_read_raises_before_any_chunk(self, arguments, reason, address):
         fs, _ = wof_image(WofEntry(WOF_CONTENT, ["logo.png"], **arguments))
@@ -637,10 +646,81 @@ class TestWofCompressedFile:
         with pytest.raises(WofError, match=reason):
             next(iter(chunks))
 
-    def test_open_for_stream_of_the_other_extractors_is_unchanged(self):
+    @pytest.mark.parametrize("method", list(READ_METHODS))
+    def test_other_read_methods_give_the_decompressed_content(self, method):
         fs, _ = wof_image(WofEntry(WOF_CONTENT, ["logo.png"]))
 
-        assert b"".join(fs.open_for_stream(WOF_PATH)) == bytes(len(WOF_CONTENT))
+        assert READ_METHODS[method](fs, WOF_PATH) == WOF_CONTENT
+
+    @pytest.mark.parametrize("method", list(READ_METHODS))
+    @pytest.mark.parametrize("arguments, reason", UNREADABLE, ids=UNREADABLE_IDS)
+    def test_other_read_methods_raise_for_a_wof_file_that_cannot_be_read(self, method, arguments, reason):
+        """An error, never the zeros of the default data."""
+        fs, _ = wof_image(WofEntry(WOF_CONTENT, ["logo.png"], **arguments))
+
+        with pytest.raises(WofError, match=reason):
+            READ_METHODS[method](fs, WOF_PATH)
+
+    @pytest.mark.parametrize("method", list(READ_METHODS))
+    def test_other_read_methods_with_a_damaged_later_chunk(self, method):
+        """The first chunk is right, the last one is cut off: no part of the
+        content is returned as the file."""
+        stream = wof_stream(WOF_CONTENT)[:-10]
+        fs, _ = wof_image(WofEntry(WOF_CONTENT, ["logo.png"], stream=stream))
+
+        with pytest.raises(WofError):
+            READ_METHODS[method](fs, WOF_PATH)
+
+    @pytest.mark.parametrize("method", list(READ_METHODS))
+    @pytest.mark.parametrize(
+        "ftype, reparse",
+        [(NTFS, reparse_point(tag=0x9000001A)), (EXT, reparse_point())],
+        ids=["cloud-file", "not-ntfs"],
+    )
+    def test_other_read_methods_give_the_default_data_of_every_other_file(self, method, ftype, reparse):
+        fs, _ = wof_image(WofEntry(WOF_CONTENT, ["logo.png"], reparse=reparse), ftype=ftype)
+
+        assert READ_METHODS[method](fs, WOF_PATH) == bytes(len(WOF_CONTENT))
+
+    @pytest.mark.parametrize("method", list(READ_METHODS))
+    def test_other_read_methods_give_the_compressed_stream_by_its_path(self, method):
+        entry = WofEntry(WOF_CONTENT, ["logo.png"])
+        fs, tsk = wof_image(entry)
+        tsk.by_path[f"{WOF_PATH}:WofCompressedData"] = entry
+
+        assert READ_METHODS[method](fs, f"{WOF_PATH}:WofCompressedData") == entry.stream
+
+    @pytest.mark.parametrize("method", list(READ_METHODS))
+    def test_other_read_methods_with_an_empty_wof_file(self, method):
+        fs, _ = wof_image(WofEntry(b"", ["logo.png"], stream=b""))
+
+        assert READ_METHODS[method](fs, WOF_PATH) == b""
+
+    def test_open_for_stream_says_how_the_file_was_stored(self):
+        fs, _ = wof_image(WofEntry(WOF_CONTENT, ["logo.png"]))
+
+        chunks = fs.open_for_stream(WOF_PATH)
+
+        assert listed_stored_as(chunks) is None
+        assert b"".join(chunks) == WOF_CONTENT
+        assert listed_stored_as(chunks) == "wof_xpress4k"
+
+    def test_open_for_stream_raises_while_the_chunks_are_read(self):
+        """As before: a path that cannot be opened is no error of the call."""
+        fs, _ = wof_image(WofEntry(WOF_CONTENT, ["logo.png"]))
+
+        chunks = fs.open_for_stream("/gone.png")
+
+        with pytest.raises(FileNotFoundError):
+            next(chunks)
+
+    def test_stat_gives_the_size_of_the_decompressed_content(self):
+        entry = WofEntry(WOF_CONTENT, ["logo.png"])
+        fs, _ = wof_image(entry)
+        entry.info.meta.mtime = entry.info.meta.atime = entry.info.meta.ctime = entry.info.meta.crtime = 0
+        entry.info.meta.addr = 70
+
+        assert fs.stat(WOF_PATH).size_bytes == len(fs.read_file(WOF_PATH)) == len(WOF_CONTENT)
 
     def test_chunks_of_another_implementation_have_no_stored_as(self, tmp_path):
         (tmp_path / "a.jpg").write_bytes(PHOTO_DATA)

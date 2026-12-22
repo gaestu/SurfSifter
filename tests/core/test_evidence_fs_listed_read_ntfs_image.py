@@ -8,8 +8,8 @@ are those of the libraries.
 
 Files that Windows stores compressed through WOF (issue #228) are put in by
 ``ntfscp`` as Windows stores them: The Sleuth Kit reads their default stream as
-zeros, the listed read gives the content decompressed from the stream
-``WofCompressedData``.
+zeros, the listed read and every other read of ``PyEwfTskFS`` (issue #237) give
+the content decompressed from the stream ``WofCompressedData``.
 
 Marker ``e01``: no CI job runs it. The default command of AGENTS.md runs
 it; it is skipped where one of the three programs is missing.
@@ -201,10 +201,41 @@ def test_wof_file_is_read_decompressed(fs, name, by_address):
 
 
 def test_the_sleuth_kit_reads_a_wof_file_as_zeros(fs):
-    """What the check of #228 found: the default stream, which open_for_stream reads."""
+    """What the check of #228 found: the default stream of the entry."""
     _, expected = WOF_FILES["logo xpress4k.png"]
 
-    assert b"".join(fs.open_for_stream("/logo xpress4k.png")) == bytes(len(expected))
+    entry = fs._fs.open(path="/logo xpress4k.png")
+
+    assert entry.read_random(0, entry.info.meta.size) == bytes(len(expected))
+
+
+# The read methods that take a path only (issue #237)
+READ_METHODS = {
+    "open_for_stream": lambda fs, path: b"".join(fs.open_for_stream(path)),
+    "open_for_read": lambda fs, path: fs.open_for_read(path).read(),
+    "read_file": lambda fs, path: fs.read_file(path),
+}
+
+
+@pytest.mark.parametrize("name", list(WOF_FILES))
+@pytest.mark.parametrize("method", list(READ_METHODS))
+def test_every_read_method_decompresses_a_wof_file(fs, method, name):
+    _, expected = WOF_FILES[name]
+
+    assert READ_METHODS[method](fs, f"/{name}") == expected
+    assert fs.stat(f"/{name}").size_bytes == len(expected)
+
+
+@pytest.mark.parametrize("method", list(READ_METHODS))
+def test_every_read_method_reads_other_files_as_before(fs, method):
+    for name, content in FILES.items():
+        assert READ_METHODS[method](fs, f"/{name}") == content, name
+
+
+@pytest.mark.parametrize("method", list(READ_METHODS))
+def test_every_read_method_raises_for_a_file_of_wimboot(fs, method):
+    with pytest.raises(WofError, match="stored in a WIM file"):
+        READ_METHODS[method](fs, f"/{WIM_FILE}")
 
 
 def test_file_of_wimboot_is_an_error(fs):

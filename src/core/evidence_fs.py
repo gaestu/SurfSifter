@@ -24,8 +24,8 @@ READ_BY_PATH = "path"
 
 class ListedChunks:
     """
-    The chunks of a file of the file list, as ``open_listed_for_stream``
-    returns them, and how the file was stored.
+    The chunks of a file, as ``open_listed_for_stream`` and
+    ``PyEwfTskFS.open_for_stream`` return them, and how the file was stored.
 
     ``stored_as`` is None for a file read as it is stored, and the name of
     the compression its content was decompressed from (``wof_xpress4k``, see
@@ -101,8 +101,9 @@ def listed_metadata_address(
 
 
 def listed_stored_as(chunks: Any) -> Optional[str]:
-    """``stored_as`` of the chunks of ``open_listed_for_stream``; None for
-    chunks of an implementation that reads every file as it is stored."""
+    """``stored_as`` of the chunks of ``open_listed_for_stream`` or
+    ``open_for_stream``; None for chunks of an implementation that reads
+    every file as it is stored."""
     if isinstance(chunks, ListedChunks):
         return chunks.stored_as
     return None
@@ -1861,7 +1862,13 @@ class PyEwfTskFS(EvidenceFS):
         The content of a file, read into memory.
 
         A path whose last part is ``name:stream`` on NTFS gives the content
-        of that named stream, see ``_path_stream``.
+        of that named stream, see ``_path_stream``. A file that Windows
+        stores compressed (WOF) is decompressed, as by
+        ``open_listed_for_stream`` (#237).
+
+        Raises:
+            core.wof.WofError: a WOF file whose content cannot be read. The
+                zeros of its default data are never given in its place.
         """
         normalized = self._normalize(path)
         file_object = self._fs.open(path=normalized)
@@ -1874,6 +1881,9 @@ class PyEwfTskFS(EvidenceFS):
             if stream.size == 0:
                 return io.BytesIO(b"")
             return io.BytesIO(file_object.read_random(0, stream.size, stream.type, stream.id))
+        wof = self._wof_stream(file_object)
+        if wof is not None:
+            return io.BytesIO(b"".join(self._wof_entry_chunks(file_object, wof, size)))
         if size == 0:
             return io.BytesIO(b"")
         data = file_object.read_random(0, size)
@@ -2009,10 +2019,19 @@ class PyEwfTskFS(EvidenceFS):
         this reads and yields in chunks for streaming hash computation.
 
         A path whose last part is ``name:stream`` on NTFS gives the content
-        of that named stream, see ``_path_stream``.
+        of that named stream, see ``_path_stream``. A file that Windows
+        stores compressed (WOF) is decompressed (#237); its chunks have the
+        size of the chunks of the compression, not ``chunk_size``.
+
+        Returns:
+            ``ListedChunks``, which say how the file was stored
+            (``listed_stored_as``). Nothing is read before the first chunk,
+            so an error (also ``core.wof.WofError`` for a WOF file whose
+            content cannot be read) is raised while the chunks are read.
         """
-        file_obj, stream, size = self._open_path_entry(path)
-        yield from self._stream_entry(file_obj, size, chunk_size, stream)
+        return ListedChunks(
+            lambda listed: self._listed_path_chunks(listed, path, chunk_size)
+        )
 
     def _open_path_entry(self, path: str) -> Tuple[Any, Optional[_NamedStream], int]:
         """
@@ -2173,9 +2192,10 @@ class PyEwfTskFS(EvidenceFS):
 
         A file that Windows stores compressed through WOF (#228) has an
         empty default data stream, which reads as zeros; its content is in
-        the stream ``WofCompressedData``. On NTFS, both ways read such a file
-        from that stream and decompress it (``core.wof``), and the chunks say
-        so (``ListedChunks.stored_as``). A WOF file whose content cannot be
+        the stream ``WofCompressedData``. On NTFS, both ways (and since #237
+        every other read of this class) read such a file from that stream and
+        decompress it (``core.wof``), and the chunks say so
+        (``ListedChunks.stored_as``). A WOF file whose content cannot be
         read raises ``core.wof.WofError`` while the chunks are read: before
         the first chunk for a fault of the reparse point or a missing stream,
         after the chunks before it for a fault of a chunk.
@@ -2186,9 +2206,7 @@ class PyEwfTskFS(EvidenceFS):
         """
         opened = self._open_listed_entry(path, metadata_address, size)
         if opened is None:
-            return READ_BY_PATH, ListedChunks(
-                lambda listed: self._listed_path_chunks(listed, path, chunk_size)
-            )
+            return READ_BY_PATH, self.open_for_stream(path, chunk_size)
         file_obj, stream = opened
         return READ_BY_METADATA_ADDRESS, ListedChunks(
             lambda listed: self._listed_entry_chunks(listed, file_obj, size, chunk_size, stream)
@@ -2197,7 +2215,7 @@ class PyEwfTskFS(EvidenceFS):
     def _listed_path_chunks(
         self, listed: ListedChunks, path: str, chunk_size: int,
     ) -> Iterator[bytes]:
-        """The chunks of a file of the file list read by its path."""
+        """The chunks of a file read by its path."""
         file_obj, stream, size = self._open_path_entry(path)
         yield from self._listed_entry_chunks(listed, file_obj, size, chunk_size, stream)
 
@@ -2219,8 +2237,15 @@ class PyEwfTskFS(EvidenceFS):
         if wof is None:
             yield from self._stream_entry(file_obj, size, chunk_size)
             return
+        listed.stored_as = wof[0].stored_as
+        yield from self._wof_entry_chunks(file_obj, wof, size)
+
+    @staticmethod
+    def _wof_entry_chunks(file_obj: Any, wof: Tuple[Any, Any], size: int) -> Iterator[bytes]:
+        """The decompressed content of an opened entry that WOF stores
+        compressed; ``wof`` is the result of ``_wof_stream``, ``size`` the
+        size of the file."""
         algorithm, stream = wof
-        listed.stored_as = algorithm.stored_as
 
         def read(offset: int, length: int) -> bytes:
             return file_obj.read_random(offset, length, stream.type, stream.id)
