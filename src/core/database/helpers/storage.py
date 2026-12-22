@@ -12,7 +12,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows, insert_row, insert_rows
+from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
     # Local storage
@@ -20,34 +20,28 @@ __all__ = [
     "insert_local_storages",
     "get_local_storage",
     "get_local_storage_origins",
-    "delete_local_storage_by_run",
     # Session storage
     "insert_session_storage",
     "insert_session_storages",
     "get_session_storage",
-    "delete_session_storage_by_run",
     # IndexedDB databases
     "insert_indexeddb_database",
     "insert_indexeddb_databases",
     "get_indexeddb_databases",
-    "delete_indexeddb_databases_by_run",
     # IndexedDB entries
     "insert_indexeddb_entry",
     "insert_indexeddb_entries",
     "get_indexeddb_entries",
-    "delete_indexeddb_entries_by_run",
     # Storage tokens
     "insert_storage_token",
     "insert_storage_tokens",
     "get_storage_tokens",
     "get_storage_token_stats",
-    "delete_storage_tokens_by_run",
     # Storage identifiers
     "insert_storage_identifier",
     "insert_storage_identifiers",
     "get_storage_identifiers",
     "get_storage_identifier_stats",
-    "delete_storage_identifiers_by_run",
     # Aggregate
     "get_stored_sites_summary",
 ]
@@ -119,11 +113,6 @@ def get_local_storage(
     return get_rows(conn, TABLE_SCHEMAS["local_storage"], evidence_id, filters=filters or None, limit=limit)
 
 
-def delete_local_storage_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete local storage entries from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["local_storage"], evidence_id, run_id)
-
-
 # ============================================================================
 # Session Storage
 # ============================================================================
@@ -187,11 +176,6 @@ def get_session_storage(
     if origin:
         filters["origin"] = (FilterOp.LIKE, f"%{origin}%")
     return get_rows(conn, TABLE_SCHEMAS["session_storage"], evidence_id, filters=filters or None, limit=limit)
-
-
-def delete_session_storage_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete session storage entries from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["session_storage"], evidence_id, run_id)
 
 
 # ============================================================================
@@ -265,11 +249,6 @@ def get_indexeddb_databases(
     return get_rows(conn, TABLE_SCHEMAS["indexeddb_databases"], evidence_id, filters=filters or None, limit=limit)
 
 
-def delete_indexeddb_databases_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete IndexedDB databases from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["indexeddb_databases"], evidence_id, run_id)
-
-
 # ============================================================================
 # IndexedDB Entries
 # ============================================================================
@@ -337,11 +316,6 @@ def get_indexeddb_entries(
     if object_store:
         filters["object_store"] = (FilterOp.EQ, object_store)
     return get_rows(conn, TABLE_SCHEMAS["indexeddb_entries"], evidence_id, filters=filters or None, limit=limit)
-
-
-def delete_indexeddb_entries_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete IndexedDB entries from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["indexeddb_entries"], evidence_id, run_id)
 
 
 # ============================================================================
@@ -422,11 +396,6 @@ def get_storage_tokens(
     return get_rows(conn, TABLE_SCHEMAS["storage_tokens"], evidence_id, filters=filters or None, limit=limit)
 
 
-def delete_storage_tokens_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete storage tokens from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["storage_tokens"], evidence_id, run_id)
-
-
 # ============================================================================
 # Storage Identifiers
 # ============================================================================
@@ -499,11 +468,6 @@ def get_storage_identifiers(
     if identifier_type:
         filters["identifier_type"] = (FilterOp.EQ, identifier_type)
     return get_rows(conn, TABLE_SCHEMAS["storage_identifiers"], evidence_id, filters=filters or None, limit=limit)
-
-
-def delete_storage_identifiers_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete storage identifiers from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["storage_identifiers"], evidence_id, run_id)
 
 
 # ============================================================================

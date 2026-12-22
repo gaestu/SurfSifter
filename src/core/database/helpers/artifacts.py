@@ -17,7 +17,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows, insert_rows
+from .generic import get_rows, insert_rows
 
 __all__ = [
     # Bitcoin
@@ -25,33 +25,27 @@ __all__ = [
     "insert_bitcoin_addresses",  # legacy alias
     "get_bitcoins",
     "get_bitcoin_addresses",  # legacy alias
-    "delete_bitcoins_by_run",
     # Ethereum
     "insert_ethereums",
     "insert_ethereum_addresses",  # legacy alias
     "get_ethereums",
     "get_ethereum_addresses",  # legacy alias
-    "delete_ethereums_by_run",
     # Emails
     "insert_emails",
     "get_emails",
-    "delete_emails_by_run",
     # Domains
     "insert_domains",
     "get_domains",
-    "delete_domains_by_run",
     # IPs
     "insert_ips",
     "insert_ip_addresses",  # legacy alias
     "get_ips",
     "get_ip_addresses",  # legacy alias
-    "delete_ips_by_run",
     # Phones
     "insert_phones",
     "insert_telephone_numbers",  # legacy alias
     "get_phones",
     "get_telephone_numbers",  # legacy alias
-    "delete_phones_by_run",
 ]
 
 
@@ -87,11 +81,6 @@ def get_bitcoins(conn: sqlite3.Connection, evidence_id: int, *, limit: int = 100
     return get_rows(conn, TABLE_SCHEMAS["bitcoin_addresses"], evidence_id, limit=limit)
 
 
-def delete_bitcoins_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete bitcoin records from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["bitcoin_addresses"], evidence_id, run_id)
-
-
 # ============================================================================
 # Ethereum Addresses
 # ============================================================================
@@ -122,11 +111,6 @@ def get_ethereums(conn: sqlite3.Connection, evidence_id: int, *, limit: int = 10
         List of ethereum records as dicts
     """
     return get_rows(conn, TABLE_SCHEMAS["ethereum_addresses"], evidence_id, limit=limit)
-
-
-def delete_ethereums_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete ethereum records from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["ethereum_addresses"], evidence_id, run_id)
 
 
 # ============================================================================
@@ -171,19 +155,6 @@ def get_emails(conn: sqlite3.Connection, evidence_id: int, *, domain: Optional[s
     return get_rows(conn, TABLE_SCHEMAS["emails"], evidence_id, filters=filters or None, limit=limit)
 
 
-def delete_emails_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    discovered_by: Optional[Iterable[str]] = None,
-) -> int:
-    """Delete email records from a specific run."""
-    return delete_by_run(
-        conn, TABLE_SCHEMAS["emails"], evidence_id, run_id, discovered_by=discovered_by
-    )
-
-
 # ============================================================================
 # Domains
 # ============================================================================
@@ -214,11 +185,6 @@ def get_domains(conn: sqlite3.Connection, evidence_id: int, *, limit: int = 1000
         List of domain records as dicts
     """
     return get_rows(conn, TABLE_SCHEMAS["domains"], evidence_id, limit=limit)
-
-
-def delete_domains_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete domain records from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["domains"], evidence_id, run_id)
 
 
 # ============================================================================
@@ -253,11 +219,6 @@ def get_ips(conn: sqlite3.Connection, evidence_id: int, *, limit: int = 1000) ->
     return get_rows(conn, TABLE_SCHEMAS["ip_addresses"], evidence_id, limit=limit)
 
 
-def delete_ips_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete IP records from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["ip_addresses"], evidence_id, run_id)
-
-
 # ============================================================================
 # Phone Numbers
 # ============================================================================
@@ -288,11 +249,6 @@ def get_phones(conn: sqlite3.Connection, evidence_id: int, *, limit: int = 1000)
         List of phone records as dicts
     """
     return get_rows(conn, TABLE_SCHEMAS["telephone_numbers"], evidence_id, limit=limit)
-
-
-def delete_phones_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete phone records from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["telephone_numbers"], evidence_id, run_id)
 
 
 # ============================================================================

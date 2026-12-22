@@ -236,7 +236,7 @@ class TestSessionsAllBrowsers:
         assert can_ingest is False
         assert "database is locked" in reason
         ingest_callbacks = mock_callbacks()
-        counts = extractor.run_ingestion(output_dir, evidence_db, case_context.evidence_id, {}, ingest_callbacks)
+        counts = extractor.run_ingestion(output_dir, evidence_db, case_context.evidence_id, {}, ingest_callbacks).counts
         assert counts == {"windows": 0, "tabs": 0}
         ingest_callbacks.on_error.assert_called_once()
         assert "database is locked" in ingest_callbacks.on_error.call_args.args[1]
@@ -447,7 +447,7 @@ class TestCacheAllBrowsers:
         ingest_callbacks = mock_callbacks()
         counts = CacheSimpleExtractor().run_ingestion(
             output_dir, evidence_db, case_context.evidence_id, {}, ingest_callbacks
-        )
+        ).counts
         assert counts == {"urls": 0, "images": 0, "records": 0}
         ingest_callbacks.on_error.assert_called_once()
         assert "database is locked" in ingest_callbacks.on_error.call_args.args[1]

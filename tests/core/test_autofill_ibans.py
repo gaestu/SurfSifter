@@ -10,7 +10,6 @@ from core.database import (
     insert_autofill_ibans,
     get_autofill_ibans,
     get_distinct_autofill_iban_browsers,
-    delete_autofill_ibans_by_run,
 )
 
 
@@ -119,23 +118,3 @@ def test_get_distinct_autofill_iban_browsers(evidence_db: sqlite3.Connection) ->
 
     browsers = get_distinct_autofill_iban_browsers(evidence_db, 1)
     assert set(browsers) == {"chrome", "edge"}
-
-
-def test_delete_autofill_ibans_by_run(evidence_db: sqlite3.Connection) -> None:
-    """Delete by run_id removes only matching rows."""
-    insert_autofill_ibans(
-        evidence_db,
-        1,
-        [
-            {"browser": "chrome", "source_table": "local_ibans", "nickname": "A", "run_id": "run_a", "source_path": "/test"},
-            {"browser": "chrome", "source_table": "masked_ibans", "nickname": "B", "run_id": "run_a", "source_path": "/test"},
-            {"browser": "edge", "source_table": "masked_ibans", "nickname": "C", "run_id": "run_b", "source_path": "/test"},
-        ],
-    )
-
-    deleted = delete_autofill_ibans_by_run(evidence_db, 1, "run_a")
-    assert deleted == 2
-
-    remaining = get_autofill_ibans(evidence_db, 1)
-    assert len(remaining) == 1
-    assert remaining[0]["nickname"] == "C"

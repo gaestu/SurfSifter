@@ -474,6 +474,7 @@ class SafariSessionsExtractor(BaseExtractor):
                             f"Parsed session file for {profile}: windows={stats['total_windows']}, tabs={stats['total_tabs']}",
                             "info",
                         )
+                        file_records = len(window_records) + len(tab_records) + len(history_records)
 
                     elif artifact_type == "recently_closed_tabs":
                         closed_tabs = parse_recently_closed_tabs(local_path)
@@ -513,12 +514,11 @@ class SafariSessionsExtractor(BaseExtractor):
                             totals["closed_tabs"] += insert_closed_tabs(conn, evidence_id, closed_records)
 
                         callbacks.on_log(f"Parsed {len(closed_tabs)} recently closed tabs from {profile}", "info")
+                        file_records = len(closed_records)
 
-                    file_records = (
-                        len(window_records) + len(tab_records) + len(history_records)
-                        if artifact_type == "last_session"
-                        else len(closed_records)
-                    )
+                    else:
+                        raise ValueError(f"Unknown type of Safari session file in the manifest: {artifact_type!r}")
+
                     update_inventory_ingestion_status(
                         conn,
                         inventory_id=inventory_id,

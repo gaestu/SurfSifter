@@ -7,8 +7,6 @@ from pathlib import Path
 
 from core.database import (
     EVIDENCE_MIGRATIONS_DIR,
-    delete_favicon_mappings_by_run,
-    delete_favicons_by_run,
     migrate,
 )
 from core.database.schema.validator import _baseline_connection
@@ -196,8 +194,8 @@ def test_after_upgrade_ingesting_a_run_again_leaves_the_other_runs_alone(tmp_pat
 
     deleted = set()
     for run_id in ("run2", "run1"):
-        delete_favicon_mappings_by_run(conn, 1, run_id)
-        delete_favicons_by_run(conn, 1, run_id)
+        for table in ("favicon_mappings", "favicons"):
+            conn.execute(f"DELETE FROM {table} WHERE evidence_id = 1 AND run_id = ?", (run_id,))
         conn.commit()
         deleted.add(run_id)
 

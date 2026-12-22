@@ -117,8 +117,8 @@ class TestCollector:
     def test_ingesting_again_after_a_failed_ingestion(self, collector, case_context):
         """The previous ingestion's outcome is not mistaken for the extraction's."""
         _extract(collector, case_context, "success")
-        _ingest(collector, case_context, "failed")
-        assert _row(case_context)["status"] == "failed"
+        _ingest(collector, case_context, "error")
+        assert _row(case_context)["status"] == "error"
 
         _ingest(collector, case_context, "success")
 

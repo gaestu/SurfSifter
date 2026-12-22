@@ -763,28 +763,6 @@ class TestFirefoxCacheIndexHelpers:
         )
         assert len(removed) == 2
 
-    def test_delete_by_run(self, evidence_db):
-        from core.database.helpers import (
-            insert_firefox_cache_index_entries,
-            get_firefox_cache_index_entries,
-            delete_firefox_cache_index_by_run,
-        )
-
-        entries = [
-            {
-                "run_id": "run-del",
-                "source_path": "/cache2/index",
-                "entry_hash": "B" * 40,
-                "browser": "firefox",
-            }
-        ]
-        insert_firefox_cache_index_entries(evidence_db, 1, entries)
-        assert len(get_firefox_cache_index_entries(evidence_db, 1, run_id="run-del")) == 1
-
-        deleted = delete_firefox_cache_index_by_run(evidence_db, 1, "run-del")
-        assert deleted == 1
-        assert len(get_firefox_cache_index_entries(evidence_db, 1, run_id="run-del")) == 0
-
     def test_stats(self, evidence_db):
         from core.database.helpers import (
             insert_firefox_cache_index_entries,

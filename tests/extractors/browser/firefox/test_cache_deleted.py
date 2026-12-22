@@ -1351,9 +1351,9 @@ class TestIngestion:
 
         stats, callbacks = ingest(tmp_path, evidence_db, case_context)
 
-        assert stats["errors"] == []
-        assert stats["entries_parsed"] == 2
-        assert stats["deleted_withheld"] == 1
+        assert stats.counts["errors"] == []
+        assert stats.counts["entries_parsed"] == 2
+        assert stats.counts["deleted_withheld"] == 1
         assert url_notes(evidence_db) == {
             "http://example.com/live.js": None,
             "http://example.com/recovered.js": RECOVERED_NOTE,
@@ -1380,8 +1380,8 @@ class TestIngestion:
 
         stats, _ = ingest(tmp_path, evidence_db, case_context)
 
-        assert stats["deleted_withheld"] == 1
-        assert stats["entries_parsed"] == 0
+        assert stats.counts["deleted_withheld"] == 1
+        assert stats.counts["entries_parsed"] == 0
         assert url_notes(evidence_db) == {}
         assert inventory_notes(evidence_db) == {}
 
@@ -1393,7 +1393,7 @@ class TestIngestion:
 
         stats, _ = ingest(tmp_path, evidence_db, case_context)
 
-        assert stats["deleted_withheld"] == 0
+        assert stats.counts["deleted_withheld"] == 0
         assert url_notes(evidence_db) == {}
         assert inventory_notes(evidence_db) == {RECOVERED.lstrip("/"): RECOVERED_NOTE}
 
@@ -1404,7 +1404,7 @@ class TestIngestion:
 
         stats, callbacks = ingest(tmp_path, evidence_db, case_context)
 
-        assert stats["deleted_withheld"] == 0
+        assert stats.counts["deleted_withheld"] == 0
         assert url_notes(evidence_db) == {"http://example.com/live.js": None}
         assert not any("Not ingested" in text for text in info_notes(callbacks))
 
@@ -1428,10 +1428,10 @@ class TestIngestion:
 
         stats, callbacks = ingest(tmp_path, evidence_db, case_context)
 
-        assert stats["errors"] == []
-        assert stats["images_inserted"] == 1
-        assert stats["deleted_images_not_carved"] == 1
-        assert stats["entries_parsed"] == 2
+        assert stats.counts["errors"] == []
+        assert stats.counts["images_inserted"] == 1
+        assert stats.counts["deleted_images_not_carved"] == 1
+        assert stats.counts["entries_parsed"] == 2
         rows = evidence_db.execute(
             "SELECT i.notes, d.source_metadata_json, d.cache_filename "
             "FROM images i JOIN image_discoveries d ON d.image_id = i.id "
@@ -1461,7 +1461,7 @@ class TestIngestion:
 
         stats, callbacks = ingest(tmp_path, evidence_db, case_context)
 
-        assert stats["deleted_images_not_carved"] == 0
+        assert stats.counts["deleted_images_not_carved"] == 0
         assert not any("No image carved" in text for text in info_notes(callbacks))
 
     def test_withheld_entry_is_left_out_of_the_index(
@@ -1480,7 +1480,7 @@ class TestIngestion:
 
         stats, _ = ingest(tmp_path, evidence_db, case_context)
 
-        assert stats["index_entries"] == 2
+        assert stats.counts["index_entries"] == 2
         rows = {
             row[0]: (row[1], row[2]) for row in evidence_db.execute(
                 "SELECT entry_hash, has_entry_file, url FROM firefox_cache_index WHERE run_id = ?",
@@ -1537,9 +1537,9 @@ class TestRecoveredIndexFiles:
 
         stats, callbacks = ingest(tmp_path, evidence_db, case_context)
 
-        assert stats["errors"] == []
-        assert stats["deleted_index_withheld"] == 2
-        assert stats["index_entries"] == 1
+        assert stats.counts["errors"] == []
+        assert stats.counts["deleted_index_withheld"] == 2
+        assert stats.counts["index_entries"] == 1
         assert index_rows(evidence_db) == {
             entry_name(KEY_LIVE): (1, "entries", "http://example.com/live.js"),
         }
@@ -1556,8 +1556,8 @@ class TestRecoveredIndexFiles:
 
         stats, _ = ingest(tmp_path, evidence_db, case_context)
 
-        assert stats["deleted_index_withheld"] == 1
-        assert stats["index_entries"] == 0
+        assert stats.counts["deleted_index_withheld"] == 1
+        assert stats.counts["index_entries"] == 0
         assert index_rows(evidence_db) == {}
 
     def test_live_index_only(self, tmp_path, case_context, evidence_db, collector):
@@ -1568,8 +1568,8 @@ class TestRecoveredIndexFiles:
 
         stats, callbacks = ingest(tmp_path, evidence_db, case_context)
 
-        assert stats["deleted_index_withheld"] == 0
-        assert stats["index_entries"] == 1
+        assert stats.counts["deleted_index_withheld"] == 0
+        assert stats.counts["index_entries"] == 1
         assert not any("Not parsed into the cache index" in t for t in info_notes(callbacks))
 
 
@@ -1632,7 +1632,7 @@ class TestExtractionThenIngestion:
 
         stats, _ = ingest(output_dir, evidence_db, case_context)
 
-        assert stats["deleted_withheld"] == 1
+        assert stats.counts["deleted_withheld"] == 1
         assert url_notes(evidence_db) == {
             "http://example.com/live.js": None,
             "http://example.com/recovered.js": RECOVERED_NOTE,

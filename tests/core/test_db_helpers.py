@@ -7,7 +7,6 @@ import pytest
 
 from core.database import (
     FilterSpec,
-    delete_by_run,
     get_count,
     get_distinct_values,
     get_rows,
@@ -73,17 +72,6 @@ def test_schema() -> TableSchema:
             FilterColumn("score", [FilterOp.EQ, FilterOp.GTE, FilterOp.LTE]),
             FilterColumn("run_id", [FilterOp.EQ]),
         ],
-        supports_run_delete=True,
-    )
-
-
-@pytest.fixture
-def schema_no_run_delete(test_schema: TableSchema) -> TableSchema:
-    """Schema that doesn't support run-based deletion."""
-    return TableSchema(
-        name=test_schema.name,
-        columns=test_schema.columns,
-        supports_run_delete=False,
     )
 
 
@@ -277,48 +265,6 @@ def test_get_rows_order_by_invalid_column(mem_db: sqlite3.Connection, test_schem
     """ORDER BY non-sortable column raises ValueError."""
     with pytest.raises(ValueError, match="not allowed for ORDER BY"):
         get_rows(mem_db, test_schema, evidence_id=1, order_by="value")  # not in sortable_columns
-
-
-# ---------------------------------------------------------------------------
-# delete_by_run tests
-# ---------------------------------------------------------------------------
-
-
-def test_delete_by_run_basic(mem_db: sqlite3.Connection, test_schema: TableSchema) -> None:
-    """Delete rows by run_id."""
-    insert_rows(mem_db, test_schema, 1, [
-        {"name": "keep", "run_id": "run_old"},
-        {"name": "delete1", "run_id": "run_new"},
-        {"name": "delete2", "run_id": "run_new"},
-    ])
-
-    deleted = delete_by_run(mem_db, test_schema, evidence_id=1, run_id="run_new")
-    assert deleted == 2
-
-    remaining = mem_db.execute("SELECT name FROM test_items").fetchall()
-    assert len(remaining) == 1
-    assert remaining[0]["name"] == "keep"
-
-
-def test_delete_by_run_respects_evidence_id(mem_db: sqlite3.Connection, test_schema: TableSchema) -> None:
-    """Delete only affects specified evidence_id."""
-    insert_rows(mem_db, test_schema, 1, [{"name": "ev1", "run_id": "shared_run"}])
-    insert_rows(mem_db, test_schema, 2, [{"name": "ev2", "run_id": "shared_run"}])
-
-    deleted = delete_by_run(mem_db, test_schema, evidence_id=1, run_id="shared_run")
-    assert deleted == 1
-
-    # Evidence 2's row still exists
-    row = mem_db.execute("SELECT name FROM test_items WHERE evidence_id = 2").fetchone()
-    assert row["name"] == "ev2"
-
-
-def test_delete_by_run_not_supported(
-    mem_db: sqlite3.Connection, schema_no_run_delete: TableSchema
-) -> None:
-    """Tables without run delete support raise ValueError."""
-    with pytest.raises(ValueError, match="does not support run-based deletion"):
-        delete_by_run(mem_db, schema_no_run_delete, evidence_id=1, run_id="any")
 
 
 # ---------------------------------------------------------------------------

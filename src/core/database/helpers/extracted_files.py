@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from core.enums import ExtractionStatus
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_count, get_rows, insert_row, insert_rows
+from .generic import get_count, get_rows, insert_row, insert_rows
 
 __all__ = [
     # Insert functions
@@ -479,27 +479,23 @@ def delete_extracted_files_by_run(
     evidence_id: int,
     run_id: str,
     *,
-    extractor_name: Optional[str] = None,
+    extractor_name: str,
 ) -> int:
     """
-    Delete records for a specific run (for re-extraction).
+    Delete an extractor's records of a specific run (for re-extraction).
 
-    A run ID can be shared by several extractors (the Run All batch run ID
-    that Firefox Cache and Bulk Extractor both use); pass ``extractor_name``
-    to delete only that extractor's records of the run (#132).
+    Rows of older versions can share a run ID between extractors (the Run
+    All batch run ID), so only the records of the extractor go (#132).
 
     Args:
         conn: SQLite connection to evidence database
         evidence_id: Evidence ID
         run_id: Run ID to delete
-        extractor_name: Only delete records of this extractor. ``None``
-            deletes the records of every extractor of the run.
+        extractor_name: The extractor whose records are deleted
 
     Returns:
         Number of records deleted
     """
-    if extractor_name is None:
-        return delete_by_run(conn, TABLE_SCHEMAS["extracted_files"], evidence_id, run_id)
     with conn:
         cursor = conn.execute(
             "DELETE FROM extracted_files WHERE evidence_id = ? AND run_id = ? AND extractor_name = ?",

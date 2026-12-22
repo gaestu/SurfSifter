@@ -4,7 +4,7 @@ Database helper functions package.
 This package provides domain-specific CRUD operations for all artifact tables.
 
 Exports:
-- Generic CRUD: insert_rows, insert_row, get_rows, delete_by_run, get_distinct_values, get_count
+- Generic CRUD: insert_rows, insert_row, get_rows, get_distinct_values, get_count
 - SQL utilities: escape_like, LIKE_ESCAPE_CHAR, bindable_value, bindable_record
 - Transactions: write_transaction, unit (several committing helpers as one unit),
   ingestion_transaction (one ingestion, one transaction)
@@ -12,16 +12,16 @@ Exports:
 - Disk space of an ingestion: check_space (free space against an estimate), cut_back_wal
   (truncating checkpoint of the -wal file), SpaceCheck, WalCutBack and their outcomes
 - Statistics: upsert_extractor_statistics, get_extractor_statistics_*
-- Browser History: insert_browser_history*, get_browser_history*, delete_browser_history_by_run
-- Cookies: insert_cookie*, get_cookies, get_cookie_*, delete_cookies_by_run
-- Bookmarks: insert_bookmark*, get_bookmarks, delete_bookmarks_by_run
-- Browser Downloads: insert_browser_download*, get_browser_downloads, delete_browser_downloads_by_run
-- Images: insert_image*, get_image*, delete_images_by_run
+- Browser History: insert_browser_history*, get_browser_history*
+- Cookies: insert_cookie*, get_cookies, get_cookie_*
+- Bookmarks: insert_bookmark*, get_bookmarks
+- Browser Downloads: insert_browser_download*, get_browser_downloads
+- Images: insert_image*, get_image*
 - Image names: image_name_sql*, get_image_display_name, fetch_image_sources
 - Image times: image_time_sql*, get_image_time
-- URLs: insert_url*, get_urls, delete_urls_by_run
+- URLs: insert_url*, get_urls
 - URL search index: ensure_url_search_index, build_url_search_index_step, plan_url_search_candidates
-- Timeline: insert_timeline_*, get_timeline_*, delete_timeline_by_run
+- Timeline: insert_timeline_*, get_timeline_*
 - Process Log: insert_process_log, get_process_logs, get_tool_call_rows
 - Artifacts (bulk_extractor): insert_bitcoins, insert_emails, insert_ips, etc.
 - Autofill: insert_autofill_*, get_autofill_*, credentials, credit cards
@@ -35,9 +35,9 @@ Exports:
 - Storage: local_storage, session_storage, indexeddb, tokens, identifiers
 - Sync Data: insert_sync_data*, get_sync_data*
 - Favicons: insert_favicon*, get_favicons*, favicon_mappings, top_sites
-- Browser Inventory: insert_browser_inventory, get_browser_inventory, delete_browser_inventory_by_run
+- Browser Inventory: insert_browser_inventory, get_browser_inventory
 - Firefox Profiles: insert_firefox_*, get_firefox_*, get_container_labels
-- Browser Config: insert_browser_config*, get_browser_config*, delete_browser_config_by_run
+- Browser Config: insert_browser_config*, get_browser_config*
 - Batch Operations: get_evidence_table_counts, purge_evidence_data
 - OS Indicators: insert_os_indicator*, get_os_indicators*, platform_detections
 - Hash Matches: insert_hash_match*, get_hash_matches*, url_matches
@@ -47,7 +47,6 @@ Reorganized from monolithic db.py into domain-specific modules.
 Added report_sections module for v2 report sections CRUD.
 """
 from .generic import (
-    delete_by_run,
     get_count,
     get_distinct_values,
     get_rows,
@@ -91,7 +90,6 @@ from .ingestion_space import (
 )
 from .statistics import (
     delete_extractor_statistics_by_evidence,
-    delete_extractor_statistics_by_run,
     get_extractor_statistics_by_evidence,
     get_extractor_statistics_by_name,
     upsert_extractor_statistics,
@@ -107,7 +105,6 @@ from .browser_history import (
     get_distinct_history_browsers,
     get_distinct_history_profiles,
     get_browser_history_stats,
-    delete_browser_history_by_run,
 )
 
 # Browser Search Terms
@@ -117,7 +114,6 @@ from .browser_search_terms import (
     get_search_terms,
     get_search_term_by_id,
     get_search_terms_stats,
-    delete_search_terms_by_run,
 )
 
 # Cookies
@@ -128,7 +124,6 @@ from .cookies import (
     get_cookie_domains,
     get_cookie_by_id,
     get_distinct_cookie_browsers,
-    delete_cookies_by_run,
 )
 
 # Bookmarks
@@ -137,7 +132,6 @@ from .bookmarks import (
     insert_bookmarks,
     get_bookmarks,
     get_bookmark_folders,
-    delete_bookmarks_by_run,
     get_distinct_bookmark_browsers,
 )
 
@@ -147,7 +141,6 @@ from .browser_downloads import (
     insert_browser_downloads,
     get_browser_downloads,
     get_browser_download_stats,
-    delete_browser_downloads_by_run,
     get_distinct_download_browsers,
 )
 
@@ -188,7 +181,6 @@ from .images import (
     count_images_without_phash,
     list_images_without_phash,
     set_missing_image_phash,
-    delete_images_by_run,
     update_image_tags,
     update_image_notes,
     insert_image_discovery,
@@ -196,7 +188,6 @@ from .images import (
     insert_image_with_discovery,
     get_image_sources,
     get_image_fs_path,
-    delete_discoveries_by_run,
 )
 
 # Name shown and sources of an image (issue #158)
@@ -240,7 +231,6 @@ from .urls import (
     get_urls,
     get_url_by_id,
     get_url_stats,
-    delete_urls_by_run,
     insert_url_groups,
     get_url_groups,
     # Deduplication
@@ -301,7 +291,6 @@ from .timeline import (
     insert_timeline_events,
     get_timeline_events,
     get_timeline_stats,
-    delete_timeline_by_run,
     clear_timeline,
     iter_timeline,
     get_timeline_kinds,
@@ -323,28 +312,22 @@ from .artifacts import (
     insert_bitcoin_addresses,
     get_bitcoins,
     get_bitcoin_addresses,
-    delete_bitcoins_by_run,
     insert_ethereums,
     insert_ethereum_addresses,
     get_ethereums,
     get_ethereum_addresses,
-    delete_ethereums_by_run,
     insert_emails,
     get_emails,
-    delete_emails_by_run,
     insert_domains,
     get_domains,
-    delete_domains_by_run,
     insert_ips,
     insert_ip_addresses,
     get_ips,
     get_ip_addresses,
-    delete_ips_by_run,
     insert_phones,
     insert_telephone_numbers,
     get_phones,
     get_telephone_numbers,
-    delete_phones_by_run,
 )
 
 # Autofill
@@ -354,19 +337,15 @@ from .autofill import (
     insert_autofill,
     get_autofill_entries,
     get_autofill,
-    delete_autofill_by_run,
     insert_autofill_profile,
     insert_autofill_profiles,
     get_autofill_profiles,
-    delete_autofill_profiles_by_run,
     insert_credential,
     insert_credentials,
     get_credentials,
-    delete_credentials_by_run,
     insert_credit_card,
     insert_credit_cards,
     get_credit_cards,
-    delete_credit_cards_by_run,
 )
 
 # Autofill IBANs (Chromium/Edge)
@@ -375,7 +354,6 @@ from .autofill_ibans import (
     insert_autofill_ibans,
     get_autofill_ibans,
     get_distinct_autofill_iban_browsers,
-    delete_autofill_ibans_by_run,
 )
 
 # Autofill Profile Tokens (Chromium 100+)
@@ -385,7 +363,6 @@ from .autofill_profile_tokens import (
     insert_autofill_profile_token,
     insert_autofill_profile_tokens,
     get_autofill_profile_tokens,
-    delete_autofill_profile_tokens_by_run,
 )
 
 # Autofill Block List (Edge)
@@ -399,7 +376,6 @@ from .autofill_block_list import (
     insert_autofill_block_list_entry,
     insert_autofill_block_list_entries,
     get_autofill_block_list,
-    delete_autofill_block_list_by_run,
 )
 
 # Deleted Form History (Firefox)
@@ -408,7 +384,6 @@ from .deleted_form_history import (
     insert_deleted_form_history_entries,
     get_deleted_form_history,
     get_distinct_deleted_form_history_browsers,
-    delete_deleted_form_history_by_run,
 )
 
 # Search Engines
@@ -416,7 +391,6 @@ from .search_engines import (
     insert_search_engine,
     insert_search_engines,
     get_search_engines,
-    delete_search_engines_by_run,
 )
 
 # Sessions
@@ -425,24 +399,18 @@ from .sessions import (
     insert_session_windows,
     get_session_windows,
     get_session_window_by_id,
-    delete_session_windows_by_run,
     insert_session_tab,
     insert_session_tabs,
     get_session_tabs,
-    delete_session_tabs_by_run,
     insert_session_tab_history,
     insert_session_tab_histories,
     get_session_tab_history,
-    delete_session_tab_history_by_run,
     insert_closed_tab,
     insert_closed_tabs,
     get_closed_tabs,
-    delete_closed_tabs_by_run,
     insert_session_form_data,
     insert_session_form_datas,
     get_session_form_data,
-    delete_session_form_data_by_run,
-    delete_sessions_by_run,
 )
 
 # Permissions
@@ -453,7 +421,6 @@ from .permissions import (
     get_permissions,
     get_site_permissions,
     get_distinct_permission_types,
-    delete_permissions_by_run,
 )
 
 # Media
@@ -461,19 +428,15 @@ from .media import (
     insert_media_playback,
     insert_media_playbacks,
     get_media_playback,
-    delete_media_playback_by_run,
     insert_media_session,
     insert_media_sessions,
     get_media_sessions,
-    delete_media_sessions_by_run,
     # Media origins
     insert_media_origin,
     insert_media_origins,
     get_media_origins,
-    delete_media_origins_by_run,
     # Stats
     get_media_stats,
-    delete_media_by_run,
 )
 
 # HSTS
@@ -482,7 +445,6 @@ from .hsts import (
     insert_hsts_entries,
     get_hsts_entries,
     get_hsts_stats,
-    delete_hsts_by_run,
 )
 
 # Jump Lists
@@ -491,8 +453,6 @@ from .jump_lists import (
     insert_jump_list_entries,
     get_jump_list_entries,
     get_jump_list_stats,
-    delete_jump_list_by_run,
-    delete_jump_lists_by_run,
 )
 
 # Folder evidence
@@ -511,8 +471,6 @@ from .extensions import (
     get_browser_extensions,
     get_extension_stats,
     get_browser_extension_stats,
-    delete_extensions_by_run,
-    delete_browser_extensions_by_run,
 )
 
 # Storage
@@ -521,29 +479,23 @@ from .storage import (
     insert_local_storages,
     get_local_storage,
     get_local_storage_origins,
-    delete_local_storage_by_run,
     insert_session_storage,
     insert_session_storages,
     get_session_storage,
-    delete_session_storage_by_run,
     insert_indexeddb_database,
     insert_indexeddb_databases,
     get_indexeddb_databases,
-    delete_indexeddb_databases_by_run,
     insert_indexeddb_entry,
     insert_indexeddb_entries,
     get_indexeddb_entries,
-    delete_indexeddb_entries_by_run,
     insert_storage_token,
     insert_storage_tokens,
     get_storage_tokens,
     get_storage_token_stats,
-    delete_storage_tokens_by_run,
     insert_storage_identifier,
     insert_storage_identifiers,
     get_storage_identifiers,
     get_storage_identifier_stats,
-    delete_storage_identifiers_by_run,
     get_stored_sites_summary,
 )
 
@@ -553,7 +505,6 @@ from .site_engagement import (
     insert_site_engagements,
     get_site_engagements,
     get_site_engagement_stats,
-    delete_site_engagement_by_run,
     delete_site_engagement_by_evidence,
     get_top_engaged_sites,
 )
@@ -576,12 +527,10 @@ from .sync_data import (
     insert_sync_datas,
     insert_sync_data_row,
     get_sync_data,
-    delete_sync_data_by_run,
     insert_synced_device,
     insert_synced_devices,
     insert_synced_device_row,
     get_synced_devices,
-    delete_synced_devices_by_run,
     get_sync_stats,
 )
 
@@ -592,11 +541,9 @@ from .browser_config import (
     get_browser_configs,
     get_browser_config_keys,
     get_browser_config_filter_values,
-    delete_browser_config_by_run,
     insert_tor_state,
     insert_tor_states,
     get_tor_states,
-    delete_tor_state_by_run,
 )
 
 # Firefox profiles, installations and containers
@@ -621,7 +568,6 @@ from .firefox_cache_index import (
     get_firefox_cache_index_entries,
     get_firefox_cache_index_count,
     get_firefox_cache_index_stats,
-    delete_firefox_cache_index_by_run,
 )
 
 # Favicons
@@ -633,16 +579,13 @@ from .favicons import (
     get_favicons,
     get_favicon_by_hash,
     get_favicon_by_id,
-    delete_favicons_by_run,
     insert_favicon_mapping,
     insert_favicon_mappings,
     get_favicon_mappings,
-    delete_favicon_mappings_by_run,
     insert_top_site,
     insert_top_sites,
     get_top_sites,
     get_top_sites_stats,
-    delete_top_sites_by_run,
     get_favicon_stats,
 )
 
@@ -650,7 +593,6 @@ from .favicons import (
 from .browser_inventory import (
     insert_browser_inventory,
     update_inventory_ingestion_status,
-    delete_browser_inventory_by_run,
     get_browser_inventory,
     get_latest_browser_inventory,
 )
@@ -667,11 +609,9 @@ from .os_indicators import (
     insert_os_indicator,
     insert_os_indicators,
     get_os_indicators,
-    delete_os_indicators_by_run,
     insert_platform_detection,
     insert_platform_detections,
     get_platform_detections,
-    delete_platform_detections_by_run,
 )
 
 # Hash Matches
@@ -679,11 +619,9 @@ from .hash_matches import (
     insert_hash_match,
     insert_hash_matches,
     get_hash_matches,
-    delete_hash_matches_by_run,
     insert_url_match,
     insert_url_matches,
     get_url_matches,
-    delete_url_matches_by_run,
 )
 
 # Extracted Files
@@ -743,7 +681,6 @@ from .extraction_warnings import (
     insert_extraction_warnings,
     get_extraction_warnings,
     get_extraction_warnings_summary,
-    delete_extraction_warnings_by_run,
     delete_extraction_warnings_by_extractor,
     get_warning_count_for_extractor,
 )
@@ -753,23 +690,19 @@ from .dpapi import (
     insert_windows_user,
     insert_windows_users,
     get_windows_users,
-    delete_windows_users_by_run,
     update_windows_user_key_counts,
     insert_dpapi_master_key,
     insert_dpapi_master_keys,
     get_dpapi_master_keys,
     update_dpapi_master_key_status,
-    delete_dpapi_master_keys_by_run,
     insert_chromium_app_key,
     insert_chromium_app_keys,
     get_chromium_app_keys,
     update_chromium_app_key_status,
-    delete_chromium_app_keys_by_run,
     insert_decrypt_audit,
     insert_decrypt_audits,
     get_decrypt_audit,
     get_decrypt_summary,
-    delete_decrypt_audit_by_run,
     update_credential_decrypted,
     update_cookie_decrypted,
     update_credit_card_decrypted,
@@ -784,7 +717,6 @@ from .dpapi import (
 
 __all__ = [
     # Generic CRUD
-    "delete_by_run",
     "get_count",
     "get_distinct_values",
     "get_rows",
@@ -827,7 +759,6 @@ __all__ = [
     "format_size",
     # Statistics
     "delete_extractor_statistics_by_evidence",
-    "delete_extractor_statistics_by_run",
     "get_extractor_statistics_by_evidence",
     "get_extractor_statistics_by_name",
     "upsert_extractor_statistics",
@@ -840,14 +771,12 @@ __all__ = [
     "get_distinct_history_browsers",
     "get_distinct_history_profiles",
     "get_browser_history_stats",
-    "delete_browser_history_by_run",
     # Browser Search Terms
     "insert_search_term",
     "insert_search_terms",
     "get_search_terms",
     "get_search_term_by_id",
     "get_search_terms_stats",
-    "delete_search_terms_by_run",
     # Cookies
     "insert_cookie_row",
     "insert_cookies",
@@ -855,20 +784,17 @@ __all__ = [
     "get_cookie_domains",
     "get_cookie_by_id",
     "get_distinct_cookie_browsers",
-    "delete_cookies_by_run",
     # Bookmarks
     "insert_bookmark_row",
     "insert_bookmarks",
     "get_bookmarks",
     "get_bookmark_folders",
-    "delete_bookmarks_by_run",
     "get_distinct_bookmark_browsers",
     # Browser Downloads
     "insert_browser_download_row",
     "insert_browser_downloads",
     "get_browser_downloads",
     "get_browser_download_stats",
-    "delete_browser_downloads_by_run",
     "get_distinct_download_browsers",
     # Investigator Downloads
     "insert_download",
@@ -900,7 +826,6 @@ __all__ = [
     "count_images_without_phash",
     "list_images_without_phash",
     "set_missing_image_phash",
-    "delete_images_by_run",
     "update_image_tags",
     "update_image_notes",
     "insert_image_discovery",
@@ -908,7 +833,6 @@ __all__ = [
     "insert_image_with_discovery",
     "get_image_sources",
     "get_image_fs_path",
-    "delete_discoveries_by_run",
     # Image names
     "FILE_SYSTEM_SOURCE",
     "CACHE_URL_SOURCES",
@@ -943,7 +867,6 @@ __all__ = [
     "get_urls",
     "get_url_by_id",
     "get_url_stats",
-    "delete_urls_by_run",
     "insert_url_groups",
     "get_url_groups",
     # Deduplication
@@ -987,7 +910,6 @@ __all__ = [
     "insert_timeline_events",
     "get_timeline_events",
     "get_timeline_stats",
-    "delete_timeline_by_run",
     "clear_timeline",
     "iter_timeline",
     "get_timeline_kinds",
@@ -1003,60 +925,48 @@ __all__ = [
     "insert_bitcoin_addresses",
     "get_bitcoins",
     "get_bitcoin_addresses",
-    "delete_bitcoins_by_run",
     "insert_ethereums",
     "insert_ethereum_addresses",
     "get_ethereums",
     "get_ethereum_addresses",
-    "delete_ethereums_by_run",
     "insert_emails",
     "get_emails",
-    "delete_emails_by_run",
     "insert_domains",
     "get_domains",
-    "delete_domains_by_run",
     "insert_ips",
     "insert_ip_addresses",
     "get_ips",
     "get_ip_addresses",
-    "delete_ips_by_run",
     "insert_phones",
     "insert_telephone_numbers",
     "get_phones",
     "get_telephone_numbers",
-    "delete_phones_by_run",
     # Autofill
     "insert_autofill_entry",
     "insert_autofill_entries",
     "insert_autofill",
     "get_autofill_entries",
     "get_autofill",
-    "delete_autofill_by_run",
     "insert_autofill_profile",
     "insert_autofill_profiles",
     "get_autofill_profiles",
-    "delete_autofill_profiles_by_run",
     "insert_credential",
     "insert_credentials",
     "get_credentials",
-    "delete_credentials_by_run",
     "insert_credit_card",
     "insert_credit_cards",
     "get_credit_cards",
-    "delete_credit_cards_by_run",
     # Autofill IBANs (Chromium/Edge)
     "insert_autofill_iban",
     "insert_autofill_ibans",
     "get_autofill_ibans",
     "get_distinct_autofill_iban_browsers",
-    "delete_autofill_ibans_by_run",
     # Autofill Profile Tokens (Chromium 100+)
     "CHROMIUM_TOKEN_TYPES",
     "get_token_type_name",
     "insert_autofill_profile_token",
     "insert_autofill_profile_tokens",
     "get_autofill_profile_tokens",
-    "delete_autofill_profile_tokens_by_run",
     # Autofill Block List (Edge)
     "BLOCK_TYPE_URL",
     "BLOCK_TYPE_DOMAIN",
@@ -1067,40 +977,31 @@ __all__ = [
     "insert_autofill_block_list_entry",
     "insert_autofill_block_list_entries",
     "get_autofill_block_list",
-    "delete_autofill_block_list_by_run",
     # Deleted Form History (Firefox)
     "insert_deleted_form_history",
     "insert_deleted_form_history_entries",
     "get_deleted_form_history",
     "get_distinct_deleted_form_history_browsers",
-    "delete_deleted_form_history_by_run",
     # Search Engines
     "insert_search_engine",
     "insert_search_engines",
     "get_search_engines",
-    "delete_search_engines_by_run",
     # Sessions
     "insert_session_window",
     "insert_session_windows",
     "get_session_windows",
-    "delete_session_windows_by_run",
     "insert_session_tab",
     "insert_session_tabs",
     "get_session_tabs",
-    "delete_session_tabs_by_run",
     "insert_session_tab_history",
     "insert_session_tab_histories",
     "get_session_tab_history",
-    "delete_session_tab_history_by_run",
     "insert_closed_tab",
     "insert_closed_tabs",
     "get_closed_tabs",
-    "delete_closed_tabs_by_run",
     "insert_session_form_data",
     "insert_session_form_datas",
     "get_session_form_data",
-    "delete_session_form_data_by_run",
-    "delete_sessions_by_run",
     # Permissions
     "insert_permission",
     "insert_permissions",
@@ -1108,37 +1009,29 @@ __all__ = [
     "get_permissions",
     "get_site_permissions",
     "get_distinct_permission_types",
-    "delete_permissions_by_run",
     # Media
     "insert_media_playback",
     "insert_media_playbacks",
     "get_media_playback",
-    "delete_media_playback_by_run",
     "insert_media_session",
     "insert_media_sessions",
     "get_media_sessions",
-    "delete_media_sessions_by_run",
     # Media origins
     "insert_media_origin",
     "insert_media_origins",
     "get_media_origins",
-    "delete_media_origins_by_run",
     # Media stats
     "get_media_stats",
-    "delete_media_by_run",
     # HSTS
     "insert_hsts_entry",
     "insert_hsts_entries",
     "get_hsts_entries",
     "get_hsts_stats",
-    "delete_hsts_by_run",
     # Jump Lists
     "insert_jump_list_entry",
     "insert_jump_list_entries",
     "get_jump_list_entries",
     "get_jump_list_stats",
-    "delete_jump_list_by_run",
-    "delete_jump_lists_by_run",
     # Folder evidence
     "set_folder_evidence_options",
     "get_folder_evidence_options",
@@ -1151,43 +1044,34 @@ __all__ = [
     "get_browser_extensions",
     "get_extension_stats",
     "get_browser_extension_stats",
-    "delete_extensions_by_run",
-    "delete_browser_extensions_by_run",
     # Storage
     "insert_local_storage",
     "insert_local_storages",
     "get_local_storage",
     "get_local_storage_origins",
-    "delete_local_storage_by_run",
     "insert_session_storage",
     "insert_session_storages",
     "get_session_storage",
-    "delete_session_storage_by_run",
     "insert_indexeddb_database",
     "insert_indexeddb_databases",
     "get_indexeddb_databases",
-    "delete_indexeddb_databases_by_run",
     "insert_indexeddb_entry",
     "insert_indexeddb_entries",
     "get_indexeddb_entries",
-    "delete_indexeddb_entries_by_run",
     "insert_storage_token",
     "insert_storage_tokens",
     "get_storage_tokens",
     "get_storage_token_stats",
-    "delete_storage_tokens_by_run",
     "insert_storage_identifier",
     "insert_storage_identifiers",
     "get_storage_identifiers",
     "get_storage_identifier_stats",
-    "delete_storage_identifiers_by_run",
     "get_stored_sites_summary",
     # Site Engagement
     "insert_site_engagement",
     "insert_site_engagements",
     "get_site_engagements",
     "get_site_engagement_stats",
-    "delete_site_engagement_by_run",
     "delete_site_engagement_by_evidence",
     "get_top_engaged_sites",
     # Stored Sites (materialized view for tagging)
@@ -1204,12 +1088,10 @@ __all__ = [
     "insert_sync_datas",
     "insert_sync_data_row",
     "get_sync_data",
-    "delete_sync_data_by_run",
     "insert_synced_device",
     "insert_synced_devices",
     "insert_synced_device_row",
     "get_synced_devices",
-    "delete_synced_devices_by_run",
     "get_sync_stats",
     # Favicons
     "FaviconInsert",
@@ -1219,21 +1101,17 @@ __all__ = [
     "get_favicons",
     "get_favicon_by_hash",
     "get_favicon_by_id",
-    "delete_favicons_by_run",
     "insert_favicon_mapping",
     "insert_favicon_mappings",
     "get_favicon_mappings",
-    "delete_favicon_mappings_by_run",
     "insert_top_site",
     "insert_top_sites",
     "get_top_sites",
     "get_top_sites_stats",
-    "delete_top_sites_by_run",
     "get_favicon_stats",
     # Browser Inventory
     "insert_browser_inventory",
     "update_inventory_ingestion_status",
-    "delete_browser_inventory_by_run",
     "get_browser_inventory",
     "get_latest_browser_inventory",
     # Batch Operations
@@ -1244,20 +1122,16 @@ __all__ = [
     "insert_os_indicator",
     "insert_os_indicators",
     "get_os_indicators",
-    "delete_os_indicators_by_run",
     "insert_platform_detection",
     "insert_platform_detections",
     "get_platform_detections",
-    "delete_platform_detections_by_run",
     # Hash Matches
     "insert_hash_match",
     "insert_hash_matches",
     "get_hash_matches",
-    "delete_hash_matches_by_run",
     "insert_url_match",
     "insert_url_matches",
     "get_url_matches",
-    "delete_url_matches_by_run",
     # Extracted Files
     "insert_extracted_file",
     "insert_extracted_files",
@@ -1306,7 +1180,6 @@ __all__ = [
     "insert_extraction_warnings",
     "get_extraction_warnings",
     "get_extraction_warnings_summary",
-    "delete_extraction_warnings_by_run",
     "delete_extraction_warnings_by_extractor",
     "get_warning_count_for_extractor",
     # Browser Config
@@ -1315,11 +1188,9 @@ __all__ = [
     "get_browser_configs",
     "get_browser_config_keys",
     "get_browser_config_filter_values",
-    "delete_browser_config_by_run",
     "insert_tor_state",
     "insert_tor_states",
     "get_tor_states",
-    "delete_tor_state_by_run",
     # Firefox profiles, installations and containers
     "insert_firefox_profiles",
     "insert_firefox_installs",
@@ -1338,28 +1209,23 @@ __all__ = [
     "get_firefox_cache_index_entries",
     "get_firefox_cache_index_count",
     "get_firefox_cache_index_stats",
-    "delete_firefox_cache_index_by_run",
     # DPAPI decryption
     "insert_windows_user",
     "insert_windows_users",
     "get_windows_users",
-    "delete_windows_users_by_run",
     "update_windows_user_key_counts",
     "insert_dpapi_master_key",
     "insert_dpapi_master_keys",
     "get_dpapi_master_keys",
     "update_dpapi_master_key_status",
-    "delete_dpapi_master_keys_by_run",
     "insert_chromium_app_key",
     "insert_chromium_app_keys",
     "get_chromium_app_keys",
     "update_chromium_app_key_status",
-    "delete_chromium_app_keys_by_run",
     "insert_decrypt_audit",
     "insert_decrypt_audits",
     "get_decrypt_audit",
     "get_decrypt_summary",
-    "delete_decrypt_audit_by_run",
     "update_credential_decrypted",
     "update_cookie_decrypted",
     "update_credit_card_decrypted",

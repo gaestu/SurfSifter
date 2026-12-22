@@ -9,17 +9,13 @@ from __future__ import annotations
 import pytest
 
 from core.database import (
-    delete_browser_inventory_by_run,
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
 from core.database.helpers.extraction_warnings import (
-    delete_extraction_warnings_by_run,
     insert_extraction_warnings,
 )
 from core.database.helpers.sync_data import (
-    delete_sync_data_by_run,
-    delete_synced_devices_by_run,
     insert_sync_datas,
     insert_synced_devices,
 )
@@ -109,50 +105,6 @@ def test_insert_without_commit_is_undone_by_a_rollback(name, evidence_db, eviden
     assert count(evidence_db, table) == 1
     evidence_db.rollback()
     assert count(evidence_db, table) == 0
-
-
-DELETES = {
-    "delete_sync_data_by_run": ("sync_data", delete_sync_data_by_run),
-    "delete_synced_devices_by_run": ("synced_devices", delete_synced_devices_by_run),
-    "delete_browser_inventory_by_run": ("browser_cache_inventory", delete_browser_inventory_by_run),
-    "delete_extraction_warnings_by_run": (
-        "extraction_warnings",
-        lambda conn, eid, run_id, **kw: delete_extraction_warnings_by_run(
-            conn, eid, "chromium_sync_data", run_id, **kw
-        ),
-    ),
-}
-
-
-@pytest.fixture
-def rows_of_the_run(evidence_db, evidence_id):
-    insert_sync_datas(evidence_db, evidence_id, [account("a@example.com")])
-    insert_synced_devices(evidence_db, evidence_id, [device("d1")])
-    add_inventory(evidence_db, evidence_id)
-    insert_extraction_warnings(evidence_db, evidence_id, [warning("k")])
-    assert not evidence_db.in_transaction
-
-
-@pytest.mark.parametrize("name", sorted(DELETES))
-def test_delete_commits_by_default(name, evidence_db, evidence_id, rows_of_the_run):
-    table, delete = DELETES[name]
-
-    assert delete(evidence_db, evidence_id, RUN_ID) == 1
-    evidence_db.rollback()
-
-    assert count(evidence_db, table) == 0
-
-
-@pytest.mark.parametrize("name", sorted(DELETES))
-def test_delete_without_commit_is_undone_by_a_rollback(name, evidence_db, evidence_id, rows_of_the_run):
-    table, delete = DELETES[name]
-
-    assert delete(evidence_db, evidence_id, RUN_ID, commit=False) == 1
-
-    assert evidence_db.in_transaction
-    assert count(evidence_db, table) == 0
-    evidence_db.rollback()
-    assert count(evidence_db, table) == 1
 
 
 def test_inventory_status_update_commits_by_default(evidence_db, evidence_id):

@@ -12,7 +12,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, OrderColumn, TABLE_SCHEMAS
-from .generic import delete_by_run, discovered_by_condition, get_rows, insert_row, insert_rows
+from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_search_term",
@@ -20,7 +20,6 @@ __all__ = [
     "get_search_terms",
     "get_search_term_by_id",
     "get_search_terms_stats",
-    "delete_search_terms_by_run",
 ]
 
 
@@ -286,39 +285,3 @@ def get_search_terms_stats(
         "by_browser": by_browser,
         "by_search_engine": by_search_engine,
     }
-
-
-def delete_search_terms_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    discovered_by: Optional[Iterable[str]] = None,
-) -> int:
-    """
-    Delete search terms for a specific extraction run.
-
-    Used for idempotent re-ingestion.
-
-    Args:
-        conn: SQLite connection to evidence database
-        evidence_id: Evidence ID
-        run_id: Extraction run ID to delete
-        discovered_by: Only delete rows written by these extractors when the
-            run ID can be shared (#132); see ``discovered_by_condition``. An
-            empty iterable deletes nothing.
-
-    Returns:
-        Number of rows deleted
-    """
-    sql = "DELETE FROM browser_search_terms WHERE evidence_id = ? AND run_id = ?"
-    params: List[Any] = [evidence_id, run_id]
-    if discovered_by is not None:
-        names = list(discovered_by)
-        if not names:
-            return 0
-        condition, condition_params = discovered_by_condition(names)
-        sql += condition
-        params.extend(condition_params)
-    cursor = conn.execute(sql, params)
-    return cursor.rowcount

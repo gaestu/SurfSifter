@@ -225,7 +225,6 @@ COOKIES_SCHEMA = TableSchema(
         FilterColumn("user_context_id", [FilterOp.EQ]),  # Filter by container
         FilterColumn("private_browsing_id", [FilterOp.EQ]),  # Filter by private mode
     ],
-    supports_run_delete=True,
 )
 
 
@@ -262,7 +261,6 @@ BOOKMARKS_SCHEMA = TableSchema(
         FilterColumn("folder_path", [FilterOp.EQ, FilterOp.LIKE]),
         FilterColumn("run_id", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -304,7 +302,6 @@ BROWSER_DOWNLOADS_SCHEMA = TableSchema(
         FilterColumn("filename", [FilterOp.LIKE]),
         FilterColumn("run_id", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -387,7 +384,6 @@ BROWSER_HISTORY_SCHEMA = TableSchema(
         FilterColumn("transition_type_name", [FilterOp.LIKE]),  #
         FilterColumn("hidden", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
     pre_insert_hook=_browser_history_pre_insert,
 )
 
@@ -413,7 +409,6 @@ IMAGES_SCHEMA = TableSchema(
         Column("first_discovered_at", "TEXT"),
     ],
     conflict_action=ConflictAction.IGNORE,
-    supports_run_delete=False,  # Images cleaned via image_discoveries
     pre_insert_hook=_images_pre_insert,
 )
 
@@ -453,7 +448,6 @@ IMAGE_DISCOVERIES_SCHEMA = TableSchema(
         Column("source_metadata_json", "TEXT"),
     ],
     conflict_action=ConflictAction.IGNORE,  # D2: UNIQUE allows multiple paths/offsets
-    supports_run_delete=True,
     sortable_columns=["discovered_at", "discovered_by"],
     default_order=[OrderColumn("discovered_at", "DESC")],
     filterable_columns=[
@@ -480,7 +474,6 @@ URL_MATCHES_SCHEMA = TableSchema(
     filterable_columns=[
         FilterColumn("list_name", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -496,7 +489,6 @@ TAGS_SCHEMA = TableSchema(
         Column("usage_count", "INTEGER", nullable=False, default=0),
     ],
     conflict_action=ConflictAction.IGNORE,
-    supports_run_delete=False,
     pre_insert_hook=_tags_pre_insert,
 )
 
@@ -513,7 +505,6 @@ TAG_ASSOCIATIONS_SCHEMA = TableSchema(
         Column("tagged_by", "TEXT", nullable=False, default="manual"),
     ],
     conflict_action=ConflictAction.IGNORE,
-    supports_run_delete=False,
 )
 
 
@@ -551,7 +542,6 @@ FAVICONS_SCHEMA = TableSchema(
     filterable_columns=[
         FilterColumn("browser", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -571,7 +561,6 @@ FAVICON_MAPPINGS_SCHEMA = TableSchema(
         Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
-    supports_run_delete=True,
 )
 
 
@@ -606,7 +595,6 @@ TOP_SITES_SCHEMA = TableSchema(
     filterable_columns=[
         FilterColumn("browser", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -628,7 +616,6 @@ BITCOIN_ADDRESSES_SCHEMA = TableSchema(
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["first_seen_utc"],
     default_order=[OrderColumn("first_seen_utc", "DESC")],
-    supports_run_delete=True,
 )
 
 
@@ -650,7 +637,6 @@ ETHEREUM_ADDRESSES_SCHEMA = TableSchema(
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["first_seen_utc"],
     default_order=[OrderColumn("first_seen_utc", "DESC")],
-    supports_run_delete=True,
 )
 
 
@@ -673,7 +659,6 @@ EMAILS_SCHEMA = TableSchema(
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["first_seen_utc"],
     default_order=[OrderColumn("first_seen_utc", "DESC")],
-    supports_run_delete=True,
 )
 
 
@@ -695,7 +680,6 @@ DOMAINS_SCHEMA = TableSchema(
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["first_seen_utc"],
     default_order=[OrderColumn("first_seen_utc", "DESC")],
-    supports_run_delete=True,
 )
 
 
@@ -718,7 +702,6 @@ IP_ADDRESSES_SCHEMA = TableSchema(
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["first_seen_utc"],
     default_order=[OrderColumn("first_seen_utc", "DESC")],
-    supports_run_delete=True,
 )
 
 
@@ -741,7 +724,6 @@ TELEPHONE_NUMBERS_SCHEMA = TableSchema(
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["first_seen_utc"],
     default_order=[OrderColumn("first_seen_utc", "DESC")],
-    supports_run_delete=True,
 )
 
 
@@ -780,7 +762,6 @@ AUTOFILL_SCHEMA = TableSchema(
         FilterColumn("name", [FilterOp.LIKE]),
         FilterColumn("is_deleted", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -821,7 +802,6 @@ AUTOFILL_PROFILES_SCHEMA = TableSchema(
     filterable_columns=[
         FilterColumn("browser", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -870,7 +850,6 @@ CREDENTIALS_SCHEMA = TableSchema(
         FilterColumn("is_insecure", [FilterOp.EQ]),
         FilterColumn("is_breached", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -911,7 +890,6 @@ CREDIT_CARDS_SCHEMA = TableSchema(
     filterable_columns=[
         FilterColumn("browser", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -954,7 +932,6 @@ AUTOFILL_IBANS_SCHEMA = TableSchema(
         FilterColumn("source_table", [FilterOp.EQ]),
         FilterColumn("nickname", [FilterOp.LIKE]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1002,7 +979,6 @@ SEARCH_ENGINES_SCHEMA = TableSchema(
         FilterColumn("keyword", [FilterOp.LIKE]),
         FilterColumn("is_default", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1036,7 +1012,6 @@ DELETED_FORM_HISTORY_SCHEMA = TableSchema(
         FilterColumn("browser", [FilterOp.EQ]),
         FilterColumn("guid", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1076,7 +1051,6 @@ AUTOFILL_BLOCK_LIST_SCHEMA = TableSchema(
         FilterColumn("block_value_type", [FilterOp.EQ]),
         FilterColumn("device_model", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1110,7 +1084,6 @@ AUTOFILL_PROFILE_TOKENS_SCHEMA = TableSchema(
         FilterColumn("guid", [FilterOp.EQ]),
         FilterColumn("token_type", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1146,7 +1119,6 @@ SESSION_WINDOWS_SCHEMA = TableSchema(
         FilterColumn("browser", [FilterOp.EQ]),
         FilterColumn("window_id", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1183,7 +1155,6 @@ SESSION_TABS_SCHEMA = TableSchema(
     filterable_columns=[
         FilterColumn("browser", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1222,7 +1193,6 @@ SESSION_TAB_HISTORY_SCHEMA = TableSchema(
         FilterColumn("tab_id", [FilterOp.EQ]),
         FilterColumn("browser", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1257,7 +1227,6 @@ CLOSED_TABS_SCHEMA = TableSchema(
     filterable_columns=[
         FilterColumn("browser", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1295,7 +1264,6 @@ SESSION_FORM_DATA_SCHEMA = TableSchema(
         FilterColumn("url", [FilterOp.EQ, FilterOp.LIKE]),
         FilterColumn("field_name", [FilterOp.EQ, FilterOp.LIKE]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1333,7 +1301,6 @@ SITE_PERMISSIONS_SCHEMA = TableSchema(
         FilterColumn("permission_type", [FilterOp.EQ]),
         FilterColumn("permission_value", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1368,7 +1335,6 @@ MEDIA_PLAYBACK_SCHEMA = TableSchema(
         FilterColumn("browser", [FilterOp.EQ]),
         FilterColumn("has_video", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1406,7 +1372,6 @@ MEDIA_SESSIONS_SCHEMA = TableSchema(
     filterable_columns=[
         FilterColumn("browser", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1445,7 +1410,6 @@ HSTS_ENTRIES_SCHEMA = TableSchema(
         FilterColumn("browser", [FilterOp.EQ]),
         FilterColumn("decoded_host", [FilterOp.LIKE]),
     ],
-    supports_run_delete=True,
     pre_insert_hook=_hsts_pre_insert,
 )
 
@@ -1489,7 +1453,6 @@ JUMP_LIST_ENTRIES_SCHEMA = TableSchema(
         FilterColumn("target_path", [FilterOp.LIKE]),
         FilterColumn("pin_status", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1546,7 +1509,6 @@ BROWSER_EXTENSIONS_SCHEMA = TableSchema(
         FilterColumn("known_category", [FilterOp.EQ]),
         FilterColumn("risk_score", [FilterOp.GTE]),
     ],
-    supports_run_delete=True,
     pre_insert_hook=_extensions_pre_insert,
 )
 
@@ -1585,7 +1547,6 @@ LOCAL_STORAGE_SCHEMA = TableSchema(
         FilterColumn("origin", [FilterOp.LIKE]),
         FilterColumn("key", [FilterOp.LIKE]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1618,7 +1579,6 @@ SESSION_STORAGE_SCHEMA = TableSchema(
         FilterColumn("origin", [FilterOp.LIKE]),
         FilterColumn("key", [FilterOp.LIKE]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1655,7 +1615,6 @@ INDEXEDDB_DATABASES_SCHEMA = TableSchema(
         FilterColumn("browser", [FilterOp.EQ]),
         FilterColumn("origin", [FilterOp.LIKE]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1688,7 +1647,6 @@ INDEXEDDB_ENTRIES_SCHEMA = TableSchema(
         FilterColumn("database_id", [FilterOp.EQ]),
         FilterColumn("object_store", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1726,7 +1684,6 @@ SYNC_DATA_SCHEMA = TableSchema(
     filterable_columns=[
         FilterColumn("browser", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
     pre_insert_hook=_sync_pre_insert,
 )
 
@@ -1765,7 +1722,6 @@ SYNCED_DEVICES_SCHEMA = TableSchema(
         FilterColumn("browser", [FilterOp.EQ]),
         FilterColumn("sync_account_id", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1791,7 +1747,6 @@ OS_INDICATORS_SCHEMA = TableSchema(
         Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
-    supports_run_delete=True,
 )
 
 
@@ -1812,7 +1767,6 @@ PLATFORM_DETECTIONS_SCHEMA = TableSchema(
         Column("run_id", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
-    supports_run_delete=True,
     pre_insert_hook=_platform_detections_pre_insert,
 )
 
@@ -1833,7 +1787,6 @@ TIMELINE_SCHEMA = TableSchema(
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["ts_utc", "kind"],
     default_order=[OrderColumn("ts_utc", "DESC")],
-    supports_run_delete=True,
 )
 
 
@@ -1887,7 +1840,6 @@ STORAGE_TOKENS_SCHEMA = TableSchema(
         FilterColumn("is_expired", [FilterOp.EQ]),
         FilterColumn("run_id", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 STORAGE_IDENTIFIERS_SCHEMA = TableSchema(
@@ -1922,7 +1874,6 @@ STORAGE_IDENTIFIERS_SCHEMA = TableSchema(
         FilterColumn("origin", [FilterOp.LIKE]),
         FilterColumn("identifier_type", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -1964,7 +1915,6 @@ EXTRACTED_FILES_SCHEMA = TableSchema(
         FilterColumn("source_path", [FilterOp.LIKE]),
         FilterColumn("dest_filename", [FilterOp.LIKE]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -2012,7 +1962,6 @@ SCREENSHOTS_SCHEMA = TableSchema(
         FilterColumn("source", [FilterOp.EQ]),
         FilterColumn("captured_url", [FilterOp.LIKE]),
     ],
-    supports_run_delete=False,  # Screenshots are manually managed, not run-based
 )
 
 
@@ -2043,7 +1992,6 @@ WINDOWS_USERS_SCHEMA = TableSchema(
         FilterColumn("sid", [FilterOp.EQ]),
         FilterColumn("run_id", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -2074,7 +2022,6 @@ DPAPI_MASTER_KEYS_SCHEMA = TableSchema(
         FilterColumn("status", [FilterOp.EQ]),
         FilterColumn("run_id", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -2104,7 +2051,6 @@ CHROMIUM_APP_KEYS_SCHEMA = TableSchema(
         FilterColumn("browser", [FilterOp.EQ]),
         FilterColumn("run_id", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -2130,7 +2076,6 @@ DECRYPT_AUDIT_SCHEMA = TableSchema(
         FilterColumn("status", [FilterOp.EQ]),
         FilterColumn("run_id", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -2179,7 +2124,6 @@ FIREFOX_PROFILES_SCHEMA = TableSchema(
     filterable_columns=[
         FilterColumn("browser", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -2209,7 +2153,6 @@ FIREFOX_INSTALLS_SCHEMA = TableSchema(
     filterable_columns=[
         FilterColumn("browser", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -2248,7 +2191,6 @@ FIREFOX_CONTAINERS_SCHEMA = TableSchema(
     filterable_columns=[
         FilterColumn("browser", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 
@@ -2282,7 +2224,6 @@ BROWSER_INDICATORS_SCHEMA = TableSchema(
         FilterColumn("confidence", [FilterOp.EQ]),
         FilterColumn("run_id", [FilterOp.EQ]),
     ],
-    supports_run_delete=True,
 )
 
 

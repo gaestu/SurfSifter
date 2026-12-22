@@ -11,14 +11,13 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_distinct_values, get_rows, insert_row, insert_rows
+from .generic import get_distinct_values, get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_browser_download_row",
     "insert_browser_downloads",
     "get_browser_downloads",
     "get_browser_download_stats",
-    "delete_browser_downloads_by_run",
     "get_distinct_download_browsers",
 ]
 
@@ -174,27 +173,6 @@ def get_browser_download_stats(conn: sqlite3.Connection, evidence_id: int) -> Di
         "by_state": by_state,
         "total_bytes": total_bytes,
     }
-
-
-def delete_browser_downloads_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    discovered_by: Optional[Iterable[str]] = None,
-) -> int:
-    """
-    Delete browser downloads from a specific extraction run.
-
-    Used for idempotent re-ingestion. ``discovered_by`` limits the delete to
-    the rows of these extractors when the run ID can be shared (#132).
-
-    Returns:
-        Number of rows deleted
-    """
-    return delete_by_run(
-        conn, TABLE_SCHEMAS["browser_downloads"], evidence_id, run_id, discovered_by=discovered_by
-    )
 
 
 def get_distinct_download_browsers(conn: sqlite3.Connection, evidence_id: int) -> List[str]:

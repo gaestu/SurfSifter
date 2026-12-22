@@ -824,17 +824,16 @@ class TestFirefoxFaviconsImageIntegration:
             with patch("core.database.insert_favicon_mappings", return_value=0):
                 with patch("core.database.insert_urls"):
                     with patch("core.database.insert_image_with_discovery", side_effect=capture_image):
-                        with patch("extractors._shared.carving.exif.generate_thumbnail"):
-                            callbacks = MagicMock()
-                            file_info = {
-                                "source_path": "/path/to/favicons.sqlite",
-                                "local_path": str(favicons_db_with_large_icons),
-                            }
+                        callbacks = MagicMock()
+                        file_info = {
+                            "source_path": "/path/to/favicons.sqlite",
+                            "local_path": str(favicons_db_with_large_icons),
+                        }
 
-                            favicon_count, mapping_count, url_count, image_count = extractor._ingest_favicons(
-                                favicons_db_with_large_icons, evidence_conn, 1, "test_run",
-                                "firefox", "test.default", file_info, callbacks, output_dir
-                            )
+                        favicon_count, mapping_count, url_count, image_count = extractor._ingest_favicons(
+                            favicons_db_with_large_icons, evidence_conn, 1, "test_run",
+                            "firefox", "test.default", file_info, callbacks, output_dir
+                        )
 
         evidence_conn.close()
 
@@ -861,17 +860,16 @@ class TestFirefoxFaviconsImageIntegration:
             with patch("core.database.insert_favicon_mappings", return_value=0):
                 with patch("core.database.insert_urls"):
                     with patch("core.database.insert_image_with_discovery", side_effect=capture_image):
-                        with patch("extractors._shared.carving.exif.generate_thumbnail"):
-                            callbacks = MagicMock()
-                            file_info = {
-                                "source_path": "/path/to/favicons.sqlite",
-                                "local_path": str(favicons_db_with_large_icons),
-                            }
+                        callbacks = MagicMock()
+                        file_info = {
+                            "source_path": "/path/to/favicons.sqlite",
+                            "local_path": str(favicons_db_with_large_icons),
+                        }
 
-                            extractor._ingest_favicons(
-                                favicons_db_with_large_icons, evidence_conn, 1, "test_run",
-                                "firefox", "test.default", file_info, callbacks, output_dir
-                            )
+                        extractor._ingest_favicons(
+                            favicons_db_with_large_icons, evidence_conn, 1, "test_run",
+                            "firefox", "test.default", file_info, callbacks, output_dir
+                        )
 
         evidence_conn.close()
 
@@ -898,17 +896,16 @@ class TestFirefoxFaviconsImageIntegration:
             with patch("core.database.insert_favicon_mappings", return_value=0):
                 with patch("core.database.insert_urls"):
                     with patch("core.database.insert_image_with_discovery", side_effect=capture_image):
-                        with patch("extractors._shared.carving.exif.generate_thumbnail"):
-                            callbacks = MagicMock()
-                            file_info = {
-                                "source_path": "/path/to/favicons.sqlite",
-                                "local_path": str(favicons_db_with_large_icons),
-                            }
+                        callbacks = MagicMock()
+                        file_info = {
+                            "source_path": "/path/to/favicons.sqlite",
+                            "local_path": str(favicons_db_with_large_icons),
+                        }
 
-                            extractor._ingest_favicons(
-                                favicons_db_with_large_icons, evidence_conn, 1, "test_run",
-                                "firefox", "test.default", file_info, callbacks, output_dir
-                            )
+                        extractor._ingest_favicons(
+                            favicons_db_with_large_icons, evidence_conn, 1, "test_run",
+                            "firefox", "test.default", file_info, callbacks, output_dir
+                        )
 
         evidence_conn.close()
 
@@ -944,17 +941,16 @@ class TestFirefoxFaviconsImageIntegration:
             with patch("core.database.insert_favicon_mappings", return_value=0):
                 with patch("core.database.insert_urls"):
                     with patch("core.database.insert_image_with_discovery", side_effect=capture_image):
-                        with patch("extractors._shared.carving.exif.generate_thumbnail"):
-                            callbacks = MagicMock()
-                            file_info = {
-                                "source_path": "/path/to/favicons.sqlite",
-                                "local_path": str(favicons_db_with_large_icons),
-                            }
+                        callbacks = MagicMock()
+                        file_info = {
+                            "source_path": "/path/to/favicons.sqlite",
+                            "local_path": str(favicons_db_with_large_icons),
+                        }
 
-                            extractor._ingest_favicons(
-                                favicons_db_with_large_icons, evidence_conn, 1, "test_run",
-                                "firefox", "test.default", file_info, callbacks, output_dir
-                            )
+                        extractor._ingest_favicons(
+                            favicons_db_with_large_icons, evidence_conn, 1, "test_run",
+                            "firefox", "test.default", file_info, callbacks, output_dir
+                        )
 
         evidence_conn.close()
 
@@ -971,7 +967,7 @@ class TestFirefoxFaviconsImageIntegration:
 
 
 class TestFirefoxFaviconsDiskStorage:
-    """Tests for disk storage and thumbnail generation."""
+    """Tests for disk storage."""
 
     def test_large_icons_written_to_disk(self, favicons_db_with_large_icons, tmp_path):
         """Test that large icons (>=64px) are written to disk files."""
@@ -988,17 +984,16 @@ class TestFirefoxFaviconsDiskStorage:
             with patch("core.database.insert_favicon_mappings", return_value=0):
                 with patch("core.database.insert_urls"):
                     with patch("core.database.insert_image_with_discovery", return_value=(1, True)):
-                        with patch("extractors._shared.carving.exif.generate_thumbnail"):
-                            callbacks = MagicMock()
-                            file_info = {
-                                "source_path": "/path/to/favicons.sqlite",
-                                "local_path": str(favicons_db_with_large_icons),
-                            }
+                        callbacks = MagicMock()
+                        file_info = {
+                            "source_path": "/path/to/favicons.sqlite",
+                            "local_path": str(favicons_db_with_large_icons),
+                        }
 
-                            extractor._ingest_favicons(
-                                favicons_db_with_large_icons, evidence_conn, 1, "test_run",
-                                "firefox", "test.default", file_info, callbacks, output_dir
-                            )
+                        extractor._ingest_favicons(
+                            favicons_db_with_large_icons, evidence_conn, 1, "test_run",
+                            "firefox", "test.default", file_info, callbacks, output_dir
+                        )
 
         evidence_conn.close()
 
@@ -1010,48 +1005,8 @@ class TestFirefoxFaviconsDiskStorage:
         # have identical content (same sha256 hash) - deduplication works correctly
         image_files = list(favicons_dir.rglob("*.png"))
         assert len(image_files) == 1, f"Expected 1 unique icon file, found {len(image_files)}"
-
-    def test_thumbnails_generated_for_large_icons(self, favicons_db_with_large_icons, tmp_path):
-        """Test that thumbnails are generated for large icons."""
-        from extractors.browser.firefox.favicons.extractor import FirefoxFaviconsExtractor
-
-        extractor = FirefoxFaviconsExtractor()
-
-        evidence_conn = sqlite3.connect(str(tmp_path / "evidence.sqlite"))
-
-        output_dir = tmp_path / "output"
-        output_dir.mkdir()
-
-        thumbnail_calls = []
-
-        def capture_thumbnail(image_path, output_path, size=256):
-            thumbnail_calls.append({"image": image_path, "output": output_path, "size": size})
-
-        with patch("core.database.insert_favicon_with_status", return_value=FaviconInsert(1, True)):
-            with patch("core.database.insert_favicon_mappings", return_value=0):
-                with patch("core.database.insert_urls"):
-                    with patch("core.database.insert_image_with_discovery", return_value=(1, True)):
-                        with patch("extractors._shared.carving.exif.generate_thumbnail", side_effect=capture_thumbnail):
-                            callbacks = MagicMock()
-                            file_info = {
-                                "source_path": "/path/to/favicons.sqlite",
-                                "local_path": str(favicons_db_with_large_icons),
-                            }
-
-                            extractor._ingest_favicons(
-                                favicons_db_with_large_icons, evidence_conn, 1, "test_run",
-                                "firefox", "test.default", file_info, callbacks, output_dir
-                            )
-
-        evidence_conn.close()
-
-        # Thumbnail is generated only once per unique image hash (deduplication)
-        # Both 64px and 128px icons have the same content, so only 1 thumbnail call
-        assert len(thumbnail_calls) == 1, f"Expected 1 thumbnail call (deduplication), got {len(thumbnail_calls)}"
-
-        # Thumbnails should be in thumbnails/ subdirectory
-        for call in thumbnail_calls:
-            assert "/thumbnails/" in str(call["output"]), "Thumbnail should be in thumbnails directory"
+        # Nothing read the small copies it wrote beside them (#189)
+        assert sorted(path.name for path in output_dir.iterdir()) == ["favicons"]
 
     def test_icon_extension_detection(self, tmp_path):
         """Test that icon file extensions are detected from magic bytes."""
@@ -1112,17 +1067,16 @@ class TestFirefoxFaviconsDiskStorage:
             with patch("core.database.insert_favicon_mappings", return_value=0):
                 with patch("core.database.insert_urls"):
                     with patch("core.database.insert_image_with_discovery", side_effect=capture_image):
-                        with patch("extractors._shared.carving.exif.generate_thumbnail"):
-                            callbacks = MagicMock()
-                            file_info = {
-                                "source_path": "/path/to/favicons.sqlite",
-                                "local_path": str(favicons_db_with_large_icons),
-                            }
+                        callbacks = MagicMock()
+                        file_info = {
+                            "source_path": "/path/to/favicons.sqlite",
+                            "local_path": str(favicons_db_with_large_icons),
+                        }
 
-                            extractor._ingest_favicons(
-                                favicons_db_with_large_icons, evidence_conn, 1, "test_run",
-                                "firefox", "test.default", file_info, callbacks, output_dir
-                            )
+                        extractor._ingest_favicons(
+                            favicons_db_with_large_icons, evidence_conn, 1, "test_run",
+                            "firefox", "test.default", file_info, callbacks, output_dir
+                        )
 
         evidence_conn.close()
 

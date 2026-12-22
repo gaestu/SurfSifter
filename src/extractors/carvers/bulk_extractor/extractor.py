@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional, List
 from urllib.parse import urlparse
-import os
 
 from PySide6.QtWidgets import QWidget
 
@@ -27,13 +26,12 @@ from extractors._shared.carving.common import (
     read_extraction_info,
     write_extraction_info,
 )
+from extractors._shared.carving import defaults as carver_defaults
 from extractors._shared.tool_calls import ToolCallLog, run_streamed
 
-LOGGER = get_logger("extractors.bulk_extractor")
+from . import defaults
 
-# Default scanners - all enabled by default to match config widget UI
-DEFAULT_SCANNERS = ["email", "accts"]  # email produces url.txt, accts produces telephone.txt etc.
-DEFAULT_CARVE_IMAGES = True  # Enable jpeg_carve by default
+LOGGER = get_logger("extractors.bulk_extractor")
 
 # Mapping of bulk_extractor output files to artifact types
 BULK_EXTRACTOR_OUTPUT_FILES = {
@@ -62,7 +60,7 @@ class BulkExtractorExtractor(BaseExtractor):
        - Can be re-run with different filters without re-extracting
 
     Configuration:
-        - scanners: List of scanner names (default: ["email"] for URLs-only)
+        - scanners: List of scanner names (default: email and accts)
         - num_threads: Thread count (default: auto-detect)
         - output_reuse_policy: "overwrite" | "reuse" | "skip"
     """
@@ -103,10 +101,10 @@ class BulkExtractorExtractor(BaseExtractor):
         """
         tables = [
             self._TABLE_OF_ARTIFACT_TYPE[artifact_type]
-            for artifact_type in config.get("artifact_types", ["url"])
+            for artifact_type in config.get("artifact_types", defaults.ARTIFACT_TYPES)
             if artifact_type in self._TABLE_OF_ARTIFACT_TYPE
         ]
-        if config.get("carve_images", DEFAULT_CARVE_IMAGES):
+        if config.get("carve_images", defaults.CARVE_IMAGES):
             tables += ["image_discoveries", "extracted_files"]
         return tuple(dict.fromkeys(tables))
 
@@ -216,7 +214,7 @@ class BulkExtractorExtractor(BaseExtractor):
             evidence_source_path: Path to E01/EWF file or evidence source
             output_dir: Output directory for bulk_extractor files
             config: Configuration dict with:
-                - scanners: List[str] (default: ["email"])
+                - scanners: List[str] (default: email and accts)
                 - num_threads: int (default: auto-detect)
                 - output_reuse_policy: str (default: "reuse")
             callbacks: Progress/log callbacks
@@ -236,15 +234,14 @@ class BulkExtractorExtractor(BaseExtractor):
             stats.start_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
         # Get config
-        scanners = config.get("scanners", DEFAULT_SCANNERS)
-        carve_images = config.get("carve_images", DEFAULT_CARVE_IMAGES)
+        scanners = list(config.get("scanners", defaults.SCANNERS))
+        carve_images = config.get("carve_images", defaults.CARVE_IMAGES)
         num_threads = config.get("num_threads")
-        reuse_policy = config.get("output_reuse_policy", "reuse")
+        reuse_policy = config.get("output_reuse_policy", carver_defaults.OUTPUT_REUSE_POLICY)
 
         # Auto-detect threading
         if num_threads is None:
-            cpu_count = os.cpu_count() or 4
-            num_threads = max(1, min(cpu_count - 2, 16))
+            num_threads = carver_defaults.thread_count()
 
         callbacks.on_log(f"Configuration: {num_threads} threads, scanners: {', '.join(scanners)}", "info")
 
@@ -488,10 +485,10 @@ class BulkExtractorExtractor(BaseExtractor):
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
         # Get artifact types to import from config
-        artifact_types = config.get("artifact_types", ["url"])  # Default: URLs only
+        artifact_types = config.get("artifact_types", defaults.ARTIFACT_TYPES)
 
         # Determine total phases for progress
-        carve_images = config.get("carve_images", DEFAULT_CARVE_IMAGES)
+        carve_images = config.get("carve_images", defaults.CARVE_IMAGES)
         has_carved_images = bool(self._detect_carved_images(output_dir))
         total_phases = 2 + (1 if carve_images and has_carved_images else 0)
 

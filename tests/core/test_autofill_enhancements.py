@@ -16,19 +16,16 @@ from core.database import (
     insert_search_engine,
     insert_search_engines,
     get_search_engines,
-    delete_search_engines_by_run,
     # Deleted form history
     insert_deleted_form_history,
     insert_deleted_form_history_entries,
     get_deleted_form_history,
-    delete_deleted_form_history_by_run,
     # Profile tokens
     CHROMIUM_TOKEN_TYPES,
     get_token_type_name,
     insert_autofill_profile_token,
     insert_autofill_profile_tokens,
     get_autofill_profile_tokens,
-    delete_autofill_profile_tokens_by_run,
 )
 
 
@@ -222,25 +219,6 @@ def test_get_search_engines_with_filter(evidence_db: sqlite3.Connection) -> None
     assert len(edge_results) == 1
 
 
-def test_delete_search_engines_by_run(evidence_db: sqlite3.Connection) -> None:
-    """Test deleting search engines by run_id."""
-    records = [
-        {"short_name": "SE1", "browser": "chrome", "run_id": "run_a", "source_path": "/test"},
-        {"short_name": "SE2", "browser": "chrome", "run_id": "run_a", "source_path": "/test"},
-        {"short_name": "SE3", "browser": "chrome", "run_id": "run_b", "source_path": "/test"},
-    ]
-    insert_search_engines(evidence_db, 1, records)
-
-    # Delete run_a
-    deleted = delete_search_engines_by_run(evidence_db, 1, "run_a")
-    assert deleted == 2
-
-    # Verify only run_b remains
-    remaining = get_search_engines(evidence_db, 1)
-    assert len(remaining) == 1
-    assert remaining[0]["short_name"] == "SE3"
-
-
 # ---------------------------------------------------------------------------
 # Deleted Form History Tests
 # ---------------------------------------------------------------------------
@@ -293,21 +271,6 @@ def test_get_deleted_form_history(evidence_db: sqlite3.Connection) -> None:
     firefox_results = get_deleted_form_history(evidence_db, 1, browser="firefox")
     assert len(firefox_results) == 1
     assert firefox_results[0]["guid"] == "g1"
-
-
-def test_delete_deleted_form_history_by_run(evidence_db: sqlite3.Connection) -> None:
-    """Test deleting form history by run_id."""
-    records = [
-        {"guid": "g1", "browser": "firefox", "run_id": "run_a", "source_path": "/test"},
-        {"guid": "g2", "browser": "firefox", "run_id": "run_b", "source_path": "/test"},
-    ]
-    insert_deleted_form_history_entries(evidence_db, 1, records)
-
-    deleted = delete_deleted_form_history_by_run(evidence_db, 1, "run_a")
-    assert deleted == 1
-
-    remaining = get_deleted_form_history(evidence_db, 1)
-    assert len(remaining) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -379,19 +342,3 @@ def test_get_autofill_profile_tokens_with_filter(evidence_db: sqlite3.Connection
     chrome_results = get_autofill_profile_tokens(evidence_db, 1, browser="chrome")
     assert len(chrome_results) == 1
     assert chrome_results[0]["token_value"] == "Val1"
-
-
-def test_delete_autofill_profile_tokens_by_run(evidence_db: sqlite3.Connection) -> None:
-    """Test deleting profile tokens by run_id."""
-    records = [
-        {"guid": "g1", "token_type": 1, "token_value": "V1", "browser": "chrome", "run_id": "run_a", "source_path": "/test"},
-        {"guid": "g2", "token_type": 1, "token_value": "V2", "browser": "chrome", "run_id": "run_b", "source_path": "/test"},
-    ]
-    insert_autofill_profile_tokens(evidence_db, 1, records)
-
-    deleted = delete_autofill_profile_tokens_by_run(evidence_db, 1, "run_a")
-    assert deleted == 1
-
-    remaining = get_autofill_profile_tokens(evidence_db, 1)
-    assert len(remaining) == 1
-    assert remaining[0]["token_value"] == "V2"

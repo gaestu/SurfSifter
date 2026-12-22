@@ -239,30 +239,6 @@ def get_site_engagement_stats(
     }
 
 
-def delete_site_engagement_by_run(
-    conn,
-    evidence_id: int,
-    run_id: str,
-) -> int:
-    """
-    Delete site engagement records for a specific run.
-
-    Args:
-        conn: Database connection
-        evidence_id: Evidence ID
-        run_id: Run ID to delete
-
-    Returns:
-        Number of records deleted
-    """
-    cursor = conn.cursor()
-    cursor.execute(
-        "DELETE FROM site_engagement WHERE evidence_id = ? AND run_id = ?",
-        (evidence_id, run_id)
-    )
-    return cursor.rowcount
-
-
 def delete_site_engagement_by_evidence(
     conn,
     evidence_id: int,

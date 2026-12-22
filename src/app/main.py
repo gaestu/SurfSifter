@@ -94,8 +94,6 @@ from .services.relink_image_worker import RelinkCheckConfig, RelinkImageCheckTas
 from .common.dialogs.add_folder_evidence import MAX_LABEL_LENGTH
 from .common.dialogs.evidence_name import is_same_image
 from .services.workers import (
-    ExecutorTask,
-    ExecutorTaskConfig,
     start_task,
     DownloadTask,
     DownloadTaskConfig,
@@ -210,7 +208,6 @@ class MainWindow(QMainWindow):
         self._evidence_tabs = {}  # Map evidence_id -> tab_index
 
         self.thread_pool = QThreadPool.globalInstance()
-        self.progress_dialog: Optional[QProgressDialog] = None
         self._download_task: Optional[DownloadTask] = None
         self._download_dialog: Optional[DownloadManagerDialog] = None
         # TODO: Refactor report task
@@ -1868,59 +1865,6 @@ class MainWindow(QMainWindow):
             )
         self.case_db_id = int(cur.lastrowid)
 
-    def _load_existing_evidences(self) -> None:
-        """Load evidences with immediate data loading (legacy behavior)."""
-        # Remove all evidence tabs (keep Case tab at index 0). Their sub-tabs
-        # may run background work on the previous case's databases.
-        self._remove_evidence_tabs()
-
-        if not self.case_data:
-            return
-
-        # Create a tab for each evidence
-        for evidence in self.case_data.list_evidences():
-            evidence_id = int(evidence["id"])
-            evidence_label = evidence["label"]
-
-            # Create evidence tab with sub-tabs (immediate loading)
-            evidence_tab_widget = self._build_evidence_tab(evidence_id, evidence_label, defer_load=False)
-            tab_index = self.main_tabs.addTab(evidence_tab_widget, shown_text(evidence_label))
-            self._evidence_tabs[evidence_id] = tab_index
-
-            # Initialize extraction tab context (modular extractors)
-            extraction_tab = evidence_tab_widget.property("extraction_tab")
-            if extraction_tab and hasattr(extraction_tab, 'set_current_case'):
-                # Get case object
-                case_meta = self.case_data.get_case_metadata() if self.case_data else {}
-
-                # Create a simple case object (since we don't have the full Case class here)
-                from types import SimpleNamespace
-                case = SimpleNamespace(
-                    workspace_dir=str(self.case_path),
-                    database_path=str(self.case_db_path) if self.case_db_path else None
-                )
-
-                # Set context (evidence_fs will be None until evidence is mounted)
-                # Pass db_manager so worker can create thread-local connections
-                extraction_tab.set_current_case(
-                    case=case,
-                    evidence=evidence,
-                    evidence_fs=None,  # Will be set when evidence is mounted
-                    db_manager=self.db_manager,  # Pass DatabaseManager, not connection
-                    audit_logger=self.audit_logger  # For persistent logging
-                )
-
-            # Load partition data if available
-            if evidence.get('partition_info'):
-                self._load_partition_data_into_tab(evidence_tab_widget, evidence)
-
-        # Select first evidence tab if exists
-        if self.main_tabs.count() > 1:
-            self.main_tabs.setCurrentIndex(1)
-            # The index may not have changed (no currentChanged): load the
-            # shown Overview explicitly; duplicate requests are coalesced.
-            self._refresh_counts()
-
     def _load_existing_evidences_lazy(self, evidences: List[Dict[str, Any]]) -> None:
         """
         Load evidences with deferred data loading (Phase 3).
@@ -3576,143 +3520,6 @@ class MainWindow(QMainWindow):
 
     # Task handlers -------------------------------------------------------
 
-    def _run_all_extractors(self) -> None:
-        # Get current evidence tab
-        current_index = self.main_tabs.currentIndex()
-        if current_index == 0:  # Case tab
-            QMessageBox.information(
-                self,
-                "Select Evidence",
-                "Select an evidence tab before running extractors.",
-            )
-            return
-
-        if not self.case_path or not self.case_db_path or not self.case_data:
-            QMessageBox.warning(
-                self,
-                "No Case",
-                "Please open a case first.",
-            )
-            return
-
-        evidence_tab_widget = self.main_tabs.widget(current_index)
-        if not evidence_tab_widget:
-            return
-
-        evidence_id = evidence_tab_widget.property("evidence_id")
-        if not evidence_id:
-            QMessageBox.warning(
-                self,
-                "Missing Evidence",
-                "Unable to determine evidence identifier.",
-            )
-            return
-
-        # Get evidence data from database
-        evidence_data = self.case_data.get_evidence(evidence_id)
-        if not evidence_data:
-            return
-
-        evidence_path_str = evidence_data.get("source_path")
-        evidence_path = Path(evidence_path_str) if evidence_path_str else None
-        is_ewf = evidence_path is not None and is_first_segment(evidence_path)
-
-        config_kwargs = {
-            "case_root": self.case_path,
-            "db_path": self.case_db_path,
-            "evidence_id": int(evidence_id),
-            "db_manager": self.db_manager,
-        }
-
-        if is_ewf and evidence_path:
-            # Direct E01 reading - discover all segments
-            try:
-                ewf_segments = find_ewf_segments(evidence_path)
-
-                # Always analyze the full E01 image (auto partition detection)
-                partition_index = -1
-                self.logger.info(
-                    "Using direct E01 reading with %d segment(s) across the full image (auto partition detection).",
-                    len(ewf_segments),
-                )
-                config_kwargs["ewf_paths"] = ewf_segments
-                config_kwargs["partition_index"] = partition_index
-            except Exception as exc:
-                # Fall back to asking for mount directory
-                self.logger.warning("Cannot use direct E01 reading: %s", exc)
-                QMessageBox.warning(
-                    self,
-                    "Direct E01 Reading Unavailable",
-                    plain_text(f"Could not read E01 directly: {str(exc)}\n\nPlease mount the image and select the mount point."),
-                )
-                mount_dir = QFileDialog.getExistingDirectory(
-                    self,
-                    "Select Mounted Evidence Root",
-                    str(self.case_path),
-                )
-                if not mount_dir:
-                    return
-                config_kwargs["mount_root"] = Path(mount_dir)
-        else:
-            # Not an E01 or no path - ask for mount directory
-            mount_dir = QFileDialog.getExistingDirectory(
-                self,
-                "Select Mounted Evidence Root",
-                str(self.case_path),
-            )
-            if not mount_dir:
-                return
-            config_kwargs["mount_root"] = Path(mount_dir)
-
-        config = ExecutorTaskConfig(**config_kwargs)
-        task = ExecutorTask(config)
-        # The run writes to the evidence DB: no statistics are cached until
-        # it ends, in any outcome (issue #63).
-        stats_scope = self.case_data.stats_write_scope(int(evidence_id))
-
-        def on_result(summary: object, tabs: QWidget = evidence_tab_widget) -> None:
-            stats_scope.close()
-            self._on_executor_result(summary, tabs)
-
-        # Weak: the connected closure is kept alive by PySide, so a strong
-        # reference to the task would make an uncollectable cycle.
-        task_ref = weakref.ref(task)
-
-        def on_finished() -> None:
-            stats_scope.close()
-            finished_task = task_ref()
-            if finished_task is not None and finished_task in self._active_tasks:
-                self._active_tasks.remove(finished_task)
-
-        task.signals.progress.connect(self._on_task_progress)
-        task.signals.result.connect(on_result)
-        task.signals.error.connect(self._on_task_error)
-        # A closure, not a bound method: PySide does not keep the instance of
-        # a connected bound method of a plain Python object alive.
-        task.signals.finished.connect(on_finished)
-        task.signals.finished.connect(self._on_task_finished)
-        # Keep the task (and its signals) referenced until it finishes, or its
-        # result/finished handlers may never run and the scope stays open.
-        self._active_tasks.append(task)
-
-        self.progress_dialog = QProgressDialog(
-            "Running extractors…",
-            "Cancel",
-            0,
-            0,
-            self,
-        )
-        self.progress_dialog.setWindowTitle("Extraction in progress")
-        self.progress_dialog.setModal(True)
-        self.progress_dialog.show()
-        self.progress_dialog.canceled.connect(task.cancel)
-
-        start_task(task, self.thread_pool)
-
-    def _on_task_progress(self, percent: int, message: str) -> None:  # noqa: ARG002
-        if self.progress_dialog:
-            self.progress_dialog.setLabelText(plain_text(message))
-
     def _on_url_page_size_changed(self, page_size: int) -> None:
         """Persist the URLs tab rows-per-page choice (issue #61)."""
         self.settings.general.url_page_size = int(page_size)
@@ -3720,24 +3527,6 @@ class MainWindow(QMainWindow):
             self.settings.save(self.settings_file)
         except OSError as exc:
             self.logger.warning("Failed to save URL page size: %s", exc)
-
-    def _on_executor_result(self, summary: object, evidence_tabs: QWidget) -> None:  # noqa: ARG002
-        self.logger.info("Extraction completed successfully")
-
-        # The evidence the run was started for
-        evidence_tab_widget = evidence_tabs
-        self._invalidate_evidence_stats(evidence_tab_widget)
-        if self.main_tabs.currentWidget() is evidence_tab_widget:
-            # Refresh each sub-tab
-            for tab_name in ('urls_tab', 'images_tab', 'os_tab', 'timeline_tab'):
-                tab = evidence_tab_widget.property(tab_name)
-                if tab and hasattr(tab, 'refresh'):
-                    tab.refresh()
-        elif isinstance(evidence_tab_widget, QTabWidget):
-            # Hidden evidence: refresh its sub-tabs when they are shown
-            self._refresh_evidence_subtabs(evidence_tab_widget)
-        if isinstance(evidence_tab_widget, QTabWidget):
-            self._refresh_overview_for_evidence(evidence_tab_widget)
 
     def _on_task_error(self, message: str, details: str) -> None:
         LOGGER.error("Worker error: %s", message)
@@ -3748,11 +3537,6 @@ class MainWindow(QMainWindow):
             details,
             log_provider=lambda: self._collect_recent_logs(),
         )
-
-    def _on_task_finished(self) -> None:
-        if self.progress_dialog:
-            self.progress_dialog.close()
-            self.progress_dialog = None
 
     def _get_evidence_label(self, evidence_id: int) -> Optional[str]:
         """
@@ -3766,18 +3550,10 @@ class MainWindow(QMainWindow):
         Returns:
             Evidence label or None if not found
         """
-        if not self.case_data:
-            return None
-        if self.case_db_path is None:
+        if not self.case_data or self.db_manager is None:
             return None
         try:
-            with sqlite3.connect(self.case_db_path) as conn:
-                conn.row_factory = sqlite3.Row
-                row = conn.execute(
-                    "SELECT label FROM evidences WHERE id = ?",
-                    (evidence_id,)
-                ).fetchone()
-                return row["label"] if row else None
+            return self.db_manager.get_evidence_label(evidence_id)
         except Exception as e:
             self.logger.warning(f"Failed to get evidence label for {evidence_id}: {e}")
             return None

@@ -94,7 +94,7 @@ def test_chromium_ingesting_another_run_replaces_the_earlier_one(evidence_db, ca
             {"evidence_label": case_context.evidence_label}, MagicMock(**{"is_cancelled.return_value": False}),
         )
         assert result.status == "success", result
-        return result["favicons"], result["favicon_mappings"]
+        return result.counts["favicons"], result.counts["favicon_mappings"]
 
     counts = []
     for run_id in ("run1", "run2", "run2", "run1"):
@@ -155,7 +155,7 @@ def test_firefox_ingesting_another_run_replaces_the_earlier_one(evidence_db, cas
             {"evidence_label": case_context.evidence_label}, MagicMock(**{"is_cancelled.return_value": False}),
         )
         assert result.status == "success", result
-        return result["favicons"], result["favicon_mappings"]
+        return result.counts["favicons"], result.counts["favicon_mappings"]
 
     counts = []
     for run_id in ("run1", "run2", "run2", "run1"):
@@ -201,7 +201,7 @@ def test_safari_ingesting_another_run_replaces_the_earlier_one(evidence_db, case
             {"evidence_label": case_context.evidence_label}, _Callbacks(),
         )
         assert result.status == "success", result
-        return result["favicons_inserted"], result["mappings_inserted"]
+        return result.counts["favicons_inserted"], result.counts["mappings_inserted"]
 
     counts = []
     for run_id in (*run_ids, run_ids[1], run_ids[0]):

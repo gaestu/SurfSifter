@@ -442,7 +442,7 @@ class TestIngestion:
 
     def test_ingestion_inserts_urls(self, setup_ingestion):
         ext, output_dir, conn, callbacks = setup_ingestion
-        result = ext.run_ingestion(output_dir, conn, 1, {}, callbacks)
+        result = ext.run_ingestion(output_dir, conn, 1, {}, callbacks).counts
 
         assert result["urls"] > 0
         rows = conn.execute("SELECT * FROM urls WHERE evidence_id = 1").fetchall()
@@ -488,8 +488,8 @@ class TestIngestion:
     def test_idempotent_reingestion(self, setup_ingestion):
         ext, output_dir, conn, callbacks = setup_ingestion
 
-        result1 = ext.run_ingestion(output_dir, conn, 1, {}, callbacks)
-        result2 = ext.run_ingestion(output_dir, conn, 1, {}, callbacks)
+        result1 = ext.run_ingestion(output_dir, conn, 1, {}, callbacks).counts
+        result2 = ext.run_ingestion(output_dir, conn, 1, {}, callbacks).counts
 
         # Should get same count both times (old records deleted first)
         assert result1["urls"] == result2["urls"]

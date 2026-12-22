@@ -194,7 +194,7 @@ def test_success_replaces_the_earlier_rows_of_the_extractor_only(conn):
     assert result.written == {"urls": 2}
     assert result.replaced == {"urls": 1}
     assert result.missing == [] and result.error == "" and result.reason == ""
-    assert result["urls"] == 2  # still the dict of the extractor's own counts
+    assert result.counts == {"urls": 2}  # what the extractor's own code returned
     assert urls(conn) == [
         OTHER, ("https://new-1.example/", NAME, "run-2"), ("https://new-2.example/", NAME, "run-2"),
     ]
@@ -241,7 +241,7 @@ def test_an_ingestion_that_writes_nothing_and_reports_nothing_is_a_success(conn)
 def test_true_is_a_success(conn):
     result, _ = ingest(conn, lambda c, cb: bool(add_url(c, "https://new.example/")))
 
-    assert result.status == "success" and dict(result) == {} and result.records == 1
+    assert result.status == "success" and result.counts == {} and result.records == 1
 
 
 # ------------------------------------------------------------------- cancelled
@@ -883,7 +883,7 @@ class _Collector:
      [OTHER, ("https://new.example/", NAME, "run-1")]),
     (lambda c, cb: {"urls": add_url(c, "https://new.example/") and 1, "failed_files": 1}, "partial", False,
      [OTHER, ("https://new.example/", NAME, "run-1")]),
-    (lambda c, cb: False, "failed", True, EARLIER),
+    (lambda c, cb: False, "error", True, EARLIER),
     ("cancel", "cancelled", True, EARLIER),
 ])
 def test_the_statistics_get_the_status_after_the_commit_or_the_rollback(

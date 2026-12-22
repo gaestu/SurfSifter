@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- **Skip if exists leaves out exactly the extractors that have rows of their own** (#189).
+  - The mode of **Run All** and of the case-wide run looked into a list of old extractor names. Only Chromium Cache and bulk_extractor were in it: every other extractor was ingested again although its rows were there, and these two were left out when another extractor had written into the same table. Now each extractor is asked for its own rows. DPAPI Decrypt is always ingested, because it also decrypts the cookies and passwords of other extractors. In Run All the mode is called **Skip if data exists**.
+  - The log of the run says `not ingested: the rows of an earlier ingestion stay`; before, it said that the data was written during the extraction.
+  - The statistics of an extractor that was left out stay as they were; before, its ingested and failed counts were lost. If its earlier ingestion was partial, it is listed under **Partial**.
+  - An extractor whose rows may be those of an earlier output (it was extracted again, or the last ingestion did not run, failed or was cancelled) is listed under **Skipped**, with the reason; before, it was listed under **Succeeded**.
+  - If the check for earlier rows fails, the extractor is listed as failed and nothing is ingested; before, its rows were replaced.
+
+- **Audit → Statistics shows a failed run in one way: a red FAILED** (#189). An ingestion that failed was stored as `failed` in the statistics and as `error` in the process log. New rows say `error` in both; the rows of existing cases stay as they are and look the same on the card.
+
+- **Firefox Favicons writes no `thumbnails` folder any more** (#189). Nothing read the small copies. The icons themselves are in `favicons`, as before; a folder in an existing case stays.
+
+- **The TLS column of Audit → Download Audit and of Downloads → Other Files has a tooltip that says what `verified` means, and what it does not** (#201). It is the sentence of the report.
+
+- **The cells of three tables cannot be edited on the screen any more** (#201): Downloads → Available and → Other Files, and the Download Manager opened a text field on F2 or a double click. Nothing typed there was stored.
+
 - **Browser → Browser Config shows the default search engine of a Firefox profile and the search engines that were added** (#8).
   - Firefox Config reads `search.json.mozlz4` of Firefox, Tor Browser and the forks. The rows have the type **Search Json**: `search_default_engine`, `search_default_engine_private` (for private windows, if the file has one) and `search_engine_added` for each engine that does not come with the browser, with the address a search goes to, the keyword, and where it comes from: the user, the search description of a website, an add-on or an enterprise policy.
   - If no other engine is set, the row shows the browser's own default and says so. An added engine that Firefox itself would not use as the default, because the verification hash in the file is wrong, has a note.

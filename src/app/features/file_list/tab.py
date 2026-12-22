@@ -1402,20 +1402,6 @@ class FileListTab(QWidget):
                 wait_or_retire(worker, 2000, "FileListFilterLoadWorker")
         self._ended_filter_workers.clear()
 
-        # Stop import worker
-        if hasattr(self, 'import_worker') and self.import_worker is not None:
-            try:
-                self.import_worker.progress.disconnect()
-                self.import_worker.finished.disconnect()
-                self.import_worker.error.disconnect()
-            except (RuntimeError, TypeError):
-                pass
-            if self.import_worker.isRunning():
-                self.import_worker.requestInterruption()
-                self.import_worker.quit()
-                wait_or_retire(self.import_worker, 2000, "ImportWorker")
-            self.import_worker = None
-
         # Stop the matching: ``progress`` is disconnected; the worker goes to
         # ``_unheard_match_workers``, so a result it sends is ignored.
         # ``finished`` and ``error`` stay connected: ``sender()`` names a

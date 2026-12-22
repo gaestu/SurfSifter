@@ -249,6 +249,13 @@ class DatabaseManager:
         """Return a connection to the case database, creating it if necessary."""
         return self._get_or_create_conn(self._case_db_path, init_case=True)
 
+    def get_evidence_label(self, evidence_id: int) -> Optional[str]:
+        """The name of the evidence in the case database (None without such an evidence)."""
+        row = self.get_case_conn().execute(
+            "SELECT label FROM evidences WHERE id = ?", (evidence_id,)
+        ).fetchone()
+        return row[0] if row else None
+
     def get_evidence_conn(
         self,
         evidence_id: int,

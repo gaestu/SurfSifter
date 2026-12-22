@@ -10,6 +10,7 @@ import traceback
 import inspect
 import time
 
+from core.ingestion_status import IngestionStatus
 from core.logging import get_logger, one_line
 
 from .base import BaseExtractor
@@ -617,8 +618,8 @@ class IngestionWorker(QThread):
 
     Signals:
         finished(bool, object): whether the ingestion was kept, and its
-            ``IngestionResult`` (status, records, reason; also the dict of
-            the extractor's own counts)
+            ``IngestionResult`` (status, records, reason, and in
+            ``counts`` the extractor's own counts)
         error(str): the worker itself failed (no result); ``finished`` is
             not emitted then
 
@@ -714,7 +715,7 @@ class IngestionWorker(QThread):
                     self.callbacks
                 )
                 # Status, counts and reason come from the result (#155),
-                # not from its truth value as a dict.
+                # not from what the extractor's own code returned.
                 result = as_ingestion_result(result)
                 elapsed = time.time() - start_time
                 if self._evidence_logger:
@@ -751,7 +752,7 @@ class IngestionWorker(QThread):
                         errors=1,
                         elapsed_sec=elapsed,
                         process_log_id=process_log_id,
-                        status="error",
+                        status=IngestionStatus.ERROR,
                         reason=f"{type(e).__name__}: {e}",
                     )
                 except Exception as log_e:

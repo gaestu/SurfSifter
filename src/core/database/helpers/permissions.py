@@ -11,7 +11,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_distinct_values, get_rows, insert_row, insert_rows
+from .generic import get_distinct_values, get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_permission",
@@ -20,7 +20,6 @@ __all__ = [
     "get_permissions",
     "get_site_permissions",  # legacy alias
     "get_distinct_permission_types",
-    "delete_permissions_by_run",
 ]
 
 
@@ -126,8 +125,3 @@ get_site_permissions = get_permissions
 def get_distinct_permission_types(conn: sqlite3.Connection, evidence_id: int) -> List[str]:
     """Get distinct permission types for an evidence (sorted)."""
     return get_distinct_values(conn, TABLE_SCHEMAS["site_permissions"], evidence_id, "permission_type")
-
-
-def delete_permissions_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete site permissions from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["site_permissions"], evidence_id, run_id)

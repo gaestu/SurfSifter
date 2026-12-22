@@ -12,14 +12,13 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows, insert_row, insert_rows
+from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_autofill_profile_token",
     "insert_autofill_profile_tokens",
     "get_autofill_profile_tokens",
     "get_autofill_profile_tokens_by_guid",
-    "delete_autofill_profile_tokens_by_run",
 ]
 
 # Chromium token type mappings (from components/autofill/core/browser/field_types.h)
@@ -224,12 +223,3 @@ def get_autofill_profile_tokens_by_guid(
     return get_autofill_profile_tokens(
         conn, evidence_id, guid=guid, limit=1000
     )
-
-
-def delete_autofill_profile_tokens_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-) -> int:
-    """Delete autofill profile tokens from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["autofill_profile_tokens"], evidence_id, run_id)

@@ -1210,7 +1210,7 @@ class TestBlockfileIngestionIntegration:
             evidence_id=1,
             config={},
             callbacks=callbacks,
-        )
+        ).counts
 
         # Verify URLs were inserted (may be less than 3 due to hash collisions in buckets)
         url_count = evidence_conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0]

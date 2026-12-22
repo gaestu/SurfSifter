@@ -17,7 +17,7 @@ import pytest
 
 import core.database.helpers.url_search_index as usi
 from core.database import EVIDENCE_MIGRATIONS_DIR, migrate
-from core.database.helpers import deduplicate_urls, delete_urls_by_run, insert_urls
+from core.database.helpers import deduplicate_urls, insert_urls
 from core.database.helpers.batch import purge_evidence_data
 from core.database.helpers.url_search_index import (
     URL_SEARCH_INDEX_TABLE,
@@ -578,17 +578,21 @@ def test_deduplicate_urls_keeps_index_exact(tmp_path):
     conn.close()
 
 
-def test_delete_urls_by_run_keeps_index_exact(tmp_path):
+def _delete_run(conn, run_id):
+    return conn.execute("DELETE FROM urls WHERE evidence_id = 1 AND run_id = ?", (run_id,)).rowcount
+
+
+def test_deleting_the_urls_of_a_run_keeps_index_exact(tmp_path):
     conn = _new_db(tmp_path)
     records = [{"url": u, "discovered_by": "s"} for u in _corpus(20)]
     insert_urls(conn, 1, records[:10], run_id="run-a")
     insert_urls(conn, 1, records[10:], run_id="run-b")
     conn.commit()
     build_url_search_index_step(conn, 15)
-    delete_urls_by_run(conn, 1, "run-b")  # indexed + tail rows
+    _delete_run(conn, "run-b")  # indexed + tail rows
     _assert_index_exact(conn)
     assert conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0] == 10
-    delete_urls_by_run(conn, 1, "run-a")
+    _delete_run(conn, "run-a")
     _assert_index_exact(conn)
     assert conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0] == 0
     assert get_url_search_index_status(conn).is_ready
@@ -596,11 +600,11 @@ def test_delete_urls_by_run_keeps_index_exact(tmp_path):
     conn.close()
 
 
-def test_delete_urls_by_run_count_excludes_index_maintenance(tmp_path):
+def test_the_count_of_deleted_urls_excludes_index_maintenance(tmp_path):
     conn = _new_db(tmp_path)
     insert_urls(conn, 1, [{"url": u, "discovered_by": "s"} for u in _corpus(10)], run_id="run-a")
     _build_all(conn)
-    assert delete_urls_by_run(conn, 1, "run-a") == 10
+    assert _delete_run(conn, "run-a") == 10
     conn.close()
 
 

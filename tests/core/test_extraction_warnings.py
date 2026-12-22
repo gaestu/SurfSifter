@@ -23,7 +23,6 @@ from core.database.helpers.extraction_warnings import (
     get_extraction_warnings_count,
     get_extraction_warnings_summary,
     get_extraction_warnings_by_run,
-    delete_extraction_warnings_by_run,
     delete_extraction_warnings_by_extractor,
     get_distinct_warning_extractors,
     get_warning_count_for_extractor,
@@ -293,13 +292,6 @@ class TestDeleteExtractionWarnings:
         ]
         insert_extraction_warnings(evidence_db, evidence_id=1, warnings=warnings)
         return evidence_db
-
-    def test_delete_by_run(self, seeded_db):
-        """Delete warnings by run ID."""
-        deleted = delete_extraction_warnings_by_run(seeded_db, evidence_id=1, extractor_name="ex1", run_id="run1")
-
-        assert deleted == 2
-        assert get_extraction_warnings_count(seeded_db, evidence_id=1) == 2
 
     def test_delete_by_extractor(self, seeded_db):
         """Delete all warnings for an extractor."""

@@ -84,14 +84,14 @@ def test_ingestion_inserts_top_sites_urls_and_inventory(case_context, tmp_path: 
             case_context.evidence_id,
             {"evidence_label": case_context.evidence_label},
             _Callbacks(),
-        )
+        ).counts
         stats_second = extractor.run_ingestion(
             output_dir,
             conn,
             case_context.evidence_id,
             {"evidence_label": case_context.evidence_label},
             _Callbacks(),
-        )
+        ).counts
 
         assert stats_first["top_sites"] == 4
         assert stats_first["urls"] == 2

@@ -11,11 +11,9 @@ from core.database import (
     insert_storage_tokens,
     get_storage_tokens,
     get_storage_token_stats,
-    delete_storage_tokens_by_run,
     insert_storage_identifiers,
     get_storage_identifiers,
     get_storage_identifier_stats,
-    delete_storage_identifiers_by_run,
     DatabaseManager,
 )
 from tests.fixtures.db import CaseContext
@@ -244,41 +242,6 @@ class TestStorageTokens:
         finally:
             case_conn.close()
 
-    def test_delete_tokens_by_run(self, tmp_path: Path) -> None:
-        """Test deleting tokens by run_id."""
-        case_db_path = tmp_path / "test_surfsifter.sqlite"
-        manager = DatabaseManager(tmp_path, case_db_path=case_db_path)
-        case_conn = manager.get_case_conn()
-
-        try:
-            with case_conn:
-                case_conn.execute(
-                    "INSERT INTO cases(case_id, title, created_at_utc) VALUES (?, ?, ?)",
-                    ("CASE-1", "Test Case", "2024-01-01T00:00:00"),
-                )
-                case_conn.execute(
-                    "INSERT INTO evidences(case_id, label, source_path, added_at_utc) VALUES (?, ?, ?, ?)",
-                    (1, "EWF", "path", "2024-01-01T00:00:00"),
-                )
-
-            evidence_conn = manager.get_evidence_conn(1, "EWF")
-
-            tokens = [
-                {"run_id": "run-001", "browser": "firefox", "origin": "https://a.com", "storage_type": "local_storage", "storage_key": "k1", "token_type": "jwt", "token_value": "v1", "token_hash": "h1"},
-                {"run_id": "run-002", "browser": "firefox", "origin": "https://b.com", "storage_type": "local_storage", "storage_key": "k2", "token_type": "jwt", "token_value": "v2", "token_hash": "h2"},
-            ]
-            insert_storage_tokens(evidence_conn, 1, tokens)
-
-            assert len(get_storage_tokens(evidence_conn, 1)) == 2
-
-            deleted = delete_storage_tokens_by_run(evidence_conn, 1, "run-001")
-            assert deleted == 1
-            assert len(get_storage_tokens(evidence_conn, 1)) == 1
-
-            evidence_conn.close()
-        finally:
-            case_conn.close()
-
 
 class TestStorageIdentifiers:
     """Tests for storage_identifiers table operations."""
@@ -408,41 +371,6 @@ class TestStorageIdentifiers:
             assert stats["by_type"]["email"] == 2
             assert stats["by_type"]["tracking_id"] == 1
             assert stats["unique_origins"] == 3
-
-            evidence_conn.close()
-        finally:
-            case_conn.close()
-
-    def test_delete_identifiers_by_run(self, tmp_path: Path) -> None:
-        """Test deleting identifiers by run_id."""
-        case_db_path = tmp_path / "test_surfsifter.sqlite"
-        manager = DatabaseManager(tmp_path, case_db_path=case_db_path)
-        case_conn = manager.get_case_conn()
-
-        try:
-            with case_conn:
-                case_conn.execute(
-                    "INSERT INTO cases(case_id, title, created_at_utc) VALUES (?, ?, ?)",
-                    ("CASE-1", "Test Case", "2024-01-01T00:00:00"),
-                )
-                case_conn.execute(
-                    "INSERT INTO evidences(case_id, label, source_path, added_at_utc) VALUES (?, ?, ?, ?)",
-                    (1, "EWF", "path", "2024-01-01T00:00:00"),
-                )
-
-            evidence_conn = manager.get_evidence_conn(1, "EWF")
-
-            identifiers = [
-                {"run_id": "run-001", "browser": "firefox", "origin": "https://a.com", "storage_type": "local_storage", "storage_key": "k1", "identifier_type": "email", "identifier_value": "user@example.com"},
-                {"run_id": "run-002", "browser": "firefox", "origin": "https://b.com", "storage_type": "local_storage", "storage_key": "k2", "identifier_type": "email", "identifier_value": "other@example.com"},
-            ]
-            insert_storage_identifiers(evidence_conn, 1, identifiers)
-
-            assert len(get_storage_identifiers(evidence_conn, 1)) == 2
-
-            deleted = delete_storage_identifiers_by_run(evidence_conn, 1, "run-001")
-            assert deleted == 1
-            assert len(get_storage_identifiers(evidence_conn, 1)) == 1
 
             evidence_conn.close()
         finally:

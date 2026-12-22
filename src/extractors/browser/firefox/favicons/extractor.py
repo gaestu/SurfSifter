@@ -229,9 +229,9 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             # it. A partition that cannot be read is skipped (#79, #90, #111).
             file_index = 0
             # The names of the copies of this run: two files never share one.
-            # Ingestion writes the icons into "favicons" and "thumbnails".
+            # Ingestion writes the icons into "favicons".
             output_names = OutputNames(
-                output_dir, own_names=["manifest.json", "favicons", "thumbnails"]
+                output_dir, own_names=["manifest.json", "favicons"]
             )
             for partition_index, file_list in files_by_partition.items():
                 if callbacks.is_cancelled():
@@ -562,7 +562,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         content = read.content
         if output_names is None:
             output_names = OutputNames(
-                output_dir, own_names=["manifest.json", "favicons", "thumbnails"]
+                output_dir, own_names=["manifest.json", "favicons"]
             )
         result = self._copy_database_from_content(
             file_info, content, output_dir, callbacks, output_names=output_names,
@@ -614,7 +614,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
 
             if output_names is None:
                 output_names = OutputNames(
-                    output_dir, own_names=["manifest.json", "favicons", "thumbnails"]
+                    output_dir, own_names=["manifest.json", "favicons"]
                 )
             dest_path = output_names.unique(safe_name(filename, 200), source_path)
             dest_path.write_bytes(content)
@@ -852,13 +852,12 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         profile: str,
         output_dir: Path,
     ) -> int:
-        """Insert icon as image with discovery record, write to disk, and generate thumbnail.
+        """Insert icon as image with discovery record and write it to disk.
 
         Returns:
             1 if inserted/enriched, 0 on error
         """
         from core.database import insert_image_with_discovery
-        from extractors._shared.carving.exif import generate_thumbnail
 
         try:
             # Generate paths for the image file
@@ -903,14 +902,6 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             if was_inserted and not image_path.exists():
                 image_dir.mkdir(parents=True, exist_ok=True)
                 image_path.write_bytes(icon_data)
-
-                # Generate thumbnail for formats PIL can handle (not SVG or unknown)
-                if ext not in ("svg", "bin"):
-                    thumb_dir = output_dir / "thumbnails" / "favicons" / browser / icon_sha256[:2]
-                    thumb_dir.mkdir(parents=True, exist_ok=True)
-                    thumb_path = thumb_dir / f"{icon_sha256}_thumb.jpg"
-                    if not thumb_path.exists():
-                        generate_thumbnail(image_path, thumb_path)
 
                 LOGGER.debug("Inserted favicon as image id=%d (sha256=%s)", image_id, icon_sha256[:8])
             else:

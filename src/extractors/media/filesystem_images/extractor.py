@@ -371,7 +371,9 @@ class FilesystemImagesExtractor(BaseExtractor):
 
         try:
             # Clean up previous run if re-extracting
-            deleted = delete_extracted_files_by_run(evidence_conn, evidence_id, run_id)
+            deleted = delete_extracted_files_by_run(
+                evidence_conn, evidence_id, run_id, extractor_name=self.metadata.name
+            )
             if deleted > 0:
                 callbacks.on_log(
                     f"Cleaned up {deleted} previous extracted_files records",

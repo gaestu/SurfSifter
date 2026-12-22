@@ -86,7 +86,7 @@ Source: `src/extractors/browser/firefox/`
 - Purpose: Extract favicon icons and page-to-icon mappings.
 - Extraction (source): favicons.sqlite via firefox/_patterns ("favicons") with journal/WAL/SHM companions; copied to output_dir.
 - Ingestion (transform + store): Parses moz_icons/moz_pages_w_icons/moz_icons_to_pages and legacy moz_favicons; hashes and deduplicates icons within one source database and run (browser, path, partition and run, #131); inserts via insert_favicon_with_status and insert_favicon_mappings (a deduplicated icon is counted once, #116); an ingestion replaces the favicons and mappings this extractor wrote before, of every run; cross-posts icon/page URLs to urls; inserts large icons (>=64px) to images with pHash.
-- Outputs: Copied DBs + manifest.json + extracted_files audit records; favicon image files under output_dir/favicons/ and thumbnails/; urls/images entries.
+- Outputs: Copied DBs + manifest.json + extracted_files audit records; favicon image files under output_dir/favicons/; urls/images entries.
 - Special behavior: Skips icons >1MB; ignores fixed_icon_url_hash; legacy schema support for Firefox <55.
 - Not read (#3): Firefox before version 55 and, as far as known, Pale Moon keep the favicons in `places.sqlite` (table `moz_favicons`). This extractor copies `favicons.sqlite` only, so it finds no favicons for them; that is no sign that there are none. The table can be read by hand from the copy of `places.sqlite` that Firefox History makes.
 - Notes: Image insertion uses compute_phash; favicon files saved by SHA256-based pathing.

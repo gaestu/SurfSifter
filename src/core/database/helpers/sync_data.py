@@ -11,7 +11,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows, insert_row, insert_rows
+from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
     # Sync data
@@ -19,13 +19,11 @@ __all__ = [
     "insert_sync_datas",
     "insert_sync_data_row",  # alias
     "get_sync_data",
-    "delete_sync_data_by_run",
     # Synced devices
     "insert_synced_device",
     "insert_synced_devices",
     "insert_synced_device_row",  # alias
     "get_synced_devices",
-    "delete_synced_devices_by_run",
     # Stats
     "get_sync_stats",
 ]
@@ -106,17 +104,6 @@ def get_sync_data(
     return get_rows(conn, TABLE_SCHEMAS["sync_data"], evidence_id, filters=filters or None, limit=limit)
 
 
-def delete_sync_data_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    commit: bool = True,
-) -> int:
-    """Delete sync data from a specific run. ``commit=False``: see ``delete_by_run``."""
-    return delete_by_run(conn, TABLE_SCHEMAS["sync_data"], evidence_id, run_id, commit=commit)
-
-
 # ============================================================================
 # Synced Devices
 # ============================================================================
@@ -192,17 +179,6 @@ def get_synced_devices(
     if device_type:
         filters["device_type"] = (FilterOp.EQ, device_type)
     return get_rows(conn, TABLE_SCHEMAS["synced_devices"], evidence_id, filters=filters or None, limit=limit)
-
-
-def delete_synced_devices_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    commit: bool = True,
-) -> int:
-    """Delete synced devices from a specific run. ``commit=False``: see ``delete_by_run``."""
-    return delete_by_run(conn, TABLE_SCHEMAS["synced_devices"], evidence_id, run_id, commit=commit)
 
 
 # ============================================================================

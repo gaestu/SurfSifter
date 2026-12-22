@@ -30,6 +30,7 @@ from core.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
+from core.ingestion_status import IngestionStatus
 from core.logging import get_logger
 
 LOGGER = get_logger("extractors._shared.extracted_paths")
@@ -57,7 +58,7 @@ def report_missing_files(
     Report files that the manifest names and that are not there.
 
     Each file goes through ``callbacks.on_error``; the run is recorded as
-    ``failed`` in the statistics. The caller then returns without changing
+    ``error`` in the statistics. The caller then returns without changing
     the database, so the rows of an earlier ingestion stay.
     """
     for item in missing:
@@ -74,6 +75,6 @@ def report_missing_files(
     try:
         collector.continue_run(evidence_id, evidence_label, extractor_name, run_id)
         collector.report_failed(evidence_id, extractor_name, files=len(missing))
-        collector.finish_run(evidence_id, extractor_name, status="failed")
+        collector.finish_run(evidence_id, extractor_name, status=IngestionStatus.ERROR)
     except Exception as exc:  # the statistics must not hide the error itself
         LOGGER.warning("Could not record the failed ingestion of %s: %s", extractor_name, exc)

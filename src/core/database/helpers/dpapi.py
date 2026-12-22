@@ -10,33 +10,29 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_evidence, delete_by_run, get_rows, insert_row, insert_rows
+from .generic import delete_by_evidence, get_rows, insert_row, insert_rows
 
 __all__ = [
     # Windows users
     "insert_windows_user",
     "insert_windows_users",
     "get_windows_users",
-    "delete_windows_users_by_run",
     "update_windows_user_key_counts",
     # DPAPI master keys
     "insert_dpapi_master_key",
     "insert_dpapi_master_keys",
     "get_dpapi_master_keys",
     "update_dpapi_master_key_status",
-    "delete_dpapi_master_keys_by_run",
     # Chromium app keys
     "insert_chromium_app_key",
     "insert_chromium_app_keys",
     "get_chromium_app_keys",
     "update_chromium_app_key_status",
-    "delete_chromium_app_keys_by_run",
     # Decrypt audit
     "insert_decrypt_audit",
     "insert_decrypt_audits",
     "get_decrypt_audit",
     "get_decrypt_summary",
-    "delete_decrypt_audit_by_run",
     # Decrypt result updates
     "update_credential_decrypted",
     "update_cookie_decrypted",
@@ -100,15 +96,6 @@ def get_windows_users(
         filters=filters or None,
         limit=limit or 1000,
     )
-
-
-def delete_windows_users_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-) -> int:
-    """Delete Windows users by run_id. Returns count deleted."""
-    return delete_by_run(conn, TABLE_SCHEMAS["windows_users"], evidence_id, run_id)
 
 
 def update_windows_user_key_counts(
@@ -193,15 +180,6 @@ def update_dpapi_master_key_status(
     conn.commit()
 
 
-def delete_dpapi_master_keys_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-) -> int:
-    """Delete DPAPI master keys by run_id. Returns count deleted."""
-    return delete_by_run(conn, TABLE_SCHEMAS["dpapi_master_keys"], evidence_id, run_id)
-
-
 # =============================================================================
 # Chromium App Keys
 # =============================================================================
@@ -275,15 +253,6 @@ def update_chromium_app_key_status(
         (status, master_key_guid, error_message, key_id),
     )
     conn.commit()
-
-
-def delete_chromium_app_keys_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-) -> int:
-    """Delete Chromium app keys by run_id. Returns count deleted."""
-    return delete_by_run(conn, TABLE_SCHEMAS["chromium_app_keys"], evidence_id, run_id)
 
 
 # =============================================================================
@@ -389,15 +358,6 @@ def get_decrypt_summary(
             summary["by_table"][table][status] += count
 
     return summary
-
-
-def delete_decrypt_audit_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-) -> int:
-    """Delete decrypt audit records by run_id. Returns count deleted."""
-    return delete_by_run(conn, TABLE_SCHEMAS["decrypt_audit"], evidence_id, run_id)
 
 
 # =============================================================================

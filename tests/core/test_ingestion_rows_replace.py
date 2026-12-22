@@ -719,3 +719,23 @@ def test_the_count_of_written_rows_is_per_table_and_evidence(evidence_db):
 
     assert rows.count_written() == {"urls": 2, "browser_config": 1}
     assert isinstance(evidence_db, sqlite3.Connection)
+
+
+def test_a_row_without_an_extractor_gets_its_name_in_every_table_that_allows_one(evidence_db):
+    """``bookmarks`` had the column before migration 0016 and its inserts can leave it
+    empty; such a row had no owner and the next ingestion did not replace it (#189)."""
+    def write(conn):
+        for url, discovered_by in (("https://open.example/", None), ("https://named.example/", "other_name")):
+            conn.execute(
+                "INSERT INTO bookmarks (evidence_id, browser, url, run_id, source_path, discovered_by) "
+                "VALUES (?, 'firefox', ?, 'run-1', '/places.sqlite', ?)", (EVIDENCE, url, discovered_by),
+            )
+
+    replace(evidence_db, "firefox_bookmarks", ["bookmarks"], write)
+
+    assert [tuple(row) for row in evidence_db.execute("SELECT url, discovered_by FROM bookmarks ORDER BY id")] == [
+        ("https://open.example/", "firefox_bookmarks"), ("https://named.example/", "other_name"),
+    ]
+
+    rows = replace(evidence_db, "firefox_bookmarks", ["bookmarks"], lambda conn: None)
+    assert rows.deleted == {"bookmarks": 1}

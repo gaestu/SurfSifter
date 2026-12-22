@@ -15,7 +15,6 @@ import pytest
 from core.database.helpers.hsts import (
     insert_hsts_entries,
     get_hsts_entries,
-    delete_hsts_by_run,
 )
 from core.database import EVIDENCE_MIGRATIONS_DIR, migrate
 from core.database.manager import _ensure_hsts_entries_key
@@ -393,7 +392,7 @@ class TestIngestionSamePathOnTwoPartitions:
         self._write_run(output_dir)
         evidence_id = case_context.evidence_id
 
-        counts = extractor.run_ingestion(output_dir, evidence_db, evidence_id, {}, mock_callbacks())
+        counts = extractor.run_ingestion(output_dir, evidence_db, evidence_id, {}, mock_callbacks()).counts
 
         rows = get_hsts_entries(evidence_db, evidence_id)
         assert counts == {"hsts_entries": 4}

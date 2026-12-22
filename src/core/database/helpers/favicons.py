@@ -11,7 +11,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows, insert_row, insert_rows
+from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
     # Favicons
@@ -22,19 +22,16 @@ __all__ = [
     "get_favicons",
     "get_favicon_by_hash",
     "get_favicon_by_id",
-    "delete_favicons_by_run",
     "get_favicon_stats",
     # Favicon mappings
     "insert_favicon_mapping",
     "insert_favicon_mappings",
     "get_favicon_mappings",
-    "delete_favicon_mappings_by_run",
     # Top sites
     "insert_top_site",
     "insert_top_sites",
     "get_top_sites",
     "get_top_sites_stats",
-    "delete_top_sites_by_run",
 ]
 
 
@@ -206,11 +203,6 @@ def get_favicon_by_hash(conn: sqlite3.Connection, evidence_id: int, sha256: str)
     return dict(row) if row else None
 
 
-def delete_favicons_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete favicons from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["favicons"], evidence_id, run_id)
-
-
 # ============================================================================
 # Favicon Mappings
 # ============================================================================
@@ -264,11 +256,6 @@ def get_favicon_mappings(
     if page_url:
         filters["page_url"] = (FilterOp.LIKE, f"%{page_url}%")
     return get_rows(conn, TABLE_SCHEMAS["favicon_mappings"], evidence_id, filters=filters or None, limit=limit)
-
-
-def delete_favicon_mappings_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete favicon mappings from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["favicon_mappings"], evidence_id, run_id)
 
 
 # ============================================================================
@@ -345,11 +332,6 @@ def get_top_sites(
         params
     ).fetchall()
     return [dict(row) for row in rows]
-
-
-def delete_top_sites_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete top sites from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["top_sites"], evidence_id, run_id)
 
 
 # ============================================================================

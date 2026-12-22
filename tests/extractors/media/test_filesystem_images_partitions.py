@@ -506,7 +506,7 @@ class TestSamePathOnTwoPartitions:
         result = extractor.run_ingestion(
             output_dir, evidence_db, case_context.evidence_id,
             {"evidence_label": case_context.evidence_label}, mock_callbacks(),
-        )
+        ).counts
 
         assert result["inserted"] == 1
         assert result["enriched"] == 1

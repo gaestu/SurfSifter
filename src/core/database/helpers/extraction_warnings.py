@@ -428,42 +428,6 @@ def get_extraction_warnings_by_run(
     )
 
 
-def delete_extraction_warnings_by_run(
-    conn: "sqlite3.Connection",
-    evidence_id: int,
-    extractor_name: str,
-    run_id: str,
-    *,
-    commit: bool = True,
-) -> int:
-    """
-    Delete all warnings for a specific extractor run.
-
-    Called when an extractor is re-run to clear old warnings.
-
-    Args:
-        conn: Database connection
-        evidence_id: Evidence ID
-        extractor_name: Extractor name
-        run_id: Run ID
-        commit: Commit at once (default). ``False`` deletes in the caller's
-            open transaction (#134).
-
-    Returns:
-        Number of warnings deleted
-    """
-    cursor = conn.execute(
-        """
-        DELETE FROM extraction_warnings
-        WHERE evidence_id = ? AND extractor_name = ? AND run_id = ?
-        """,
-        (evidence_id, extractor_name, run_id),
-    )
-    if commit:
-        conn.commit()
-    return cursor.rowcount
-
-
 def delete_extraction_warnings_by_extractor(
     conn: "sqlite3.Connection",
     evidence_id: int,

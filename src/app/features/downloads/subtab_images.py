@@ -33,6 +33,7 @@ from PySide6.QtGui import QColor, QPainter, QPalette, QPen, QPixmap, QIcon
 from app.common.file_export import LISTED_NAMES, ExportItem, export_files, show_export_result
 from app.common.local_files import open_file_or_explain, open_folder
 from app.common.gui_text import PlainLabel, plain_text, shown_item, shown_text
+from app.common.tls_state import tls_state_text
 from app.common.dialogs.similar_images import (
     SimilarImagesDialog,
     SimilarReference,
@@ -46,7 +47,6 @@ from app.features.downloads.helpers import (
     TLS_NOT_VERIFIED_COLOR,
     TLS_NOT_VERIFIED_TOOLTIP,
     get_downloads_folder,
-    tls_state_text,
 )
 from app.services import thumbnailer
 from app.services.query_loader import wait_or_retire

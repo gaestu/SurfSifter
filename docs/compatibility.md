@@ -30,7 +30,7 @@ This module centralizes legacy database alias names that historically came from
   - `insert_autofill`, `get_autofill`
   - `insert_site_permissions`, `get_site_permissions`
   - `insert_browser_extensions`, `get_browser_extensions`
-  - `insert_local_storage_row`, `delete_indexeddb_by_run`
+  - `insert_local_storage_row`, `insert_indexeddb_entry_row`
   - and related alias families.
 
 Canonical equivalents are defined in `core.database.helpers.*`.

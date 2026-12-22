@@ -12,14 +12,13 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_distinct_values, get_rows, insert_row, insert_rows
+from .generic import get_distinct_values, get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_search_engine",
     "insert_search_engines",
     "get_search_engines",
     "get_distinct_search_engine_browsers",
-    "delete_search_engines_by_run",
 ]
 
 
@@ -141,12 +140,3 @@ def get_distinct_search_engine_browsers(
         evidence_id,
         "browser",
     )
-
-
-def delete_search_engines_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-) -> int:
-    """Delete search engines from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["search_engines"], evidence_id, run_id)

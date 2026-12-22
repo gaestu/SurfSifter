@@ -63,7 +63,6 @@ def test_registry_ingestion_persists_original_hive_path(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ingestion, "process_hive_file", fake_process_hive_file)
     monkeypatch.setattr(core.database, "insert_os_indicators", fake_insert_os_indicators)
-    monkeypatch.setattr(core.database, "delete_os_indicators_by_run", lambda *args: 0)
 
     result = ingestion.run_registry_ingestion(
         manifest_data=manifest_data,

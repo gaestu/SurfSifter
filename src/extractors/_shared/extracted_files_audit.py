@@ -31,7 +31,6 @@ from core.database.helpers.extracted_files import (
     insert_extracted_files_batch,
     delete_extracted_files_by_run,
 )
-from core.database.helpers.transactions import commits_held
 from extractors._shared.path_utils import normalize_evidence_path
 
 LOGGER = get_logger("extractors._shared.extracted_files_audit")
@@ -50,6 +49,9 @@ def record_browser_files(
 ) -> int:
     """
     Record browser extractor files to extracted_files audit table.
+
+    For the extraction: rows that cannot be written are a warning in the log,
+    the copied files and their manifest are there.
 
     This handles the common pattern for browser extractors that copy
     SQLite databases and JSON files from evidence to the case folder.
@@ -177,7 +179,9 @@ def record_browser_files(
         return count
 
     except Exception as exc:
-        return _audit_write_failed(evidence_conn, callbacks, exc)
+        LOGGER.warning("Failed to record extracted files: %s", exc, exc_info=True)
+        callbacks.on_log(f"Failed to record extracted files: {exc}", level="warning")
+        return 0
 
 
 def record_carved_files(
@@ -197,6 +201,10 @@ def record_carved_files(
 
     This handles carving tools (bulk_extractor, SwiftBeaver) that produce
     files with byte offsets but no source paths.
+
+    For the ingestion: rows that cannot be written are taken back (the unit
+    of the ingestion frame, #155) and reported as an error, so that the
+    ingestion does not end as a success with its list of files missing.
 
     Args:
         evidence_conn: Evidence database connection (can be None)
@@ -284,25 +292,10 @@ def record_carved_files(
         return count
 
     except Exception as exc:
-        return _audit_write_failed(evidence_conn, callbacks, exc)
-
-
-def _audit_write_failed(evidence_conn, callbacks, exc: Exception) -> int:
-    """
-    The audit rows could not be written.
-
-    In an extraction this is a warning, as before. Inside an ingestion (its
-    commits are held, #155) the half-written unit is taken back and the
-    failure is reported, so that the ingestion does not end as a success
-    with its list of files missing.
-    """
-    LOGGER.warning("Failed to record extracted files: %s", exc, exc_info=True)
-    if commits_held(evidence_conn):
+        LOGGER.warning("Failed to record extracted files: %s", exc, exc_info=True)
         evidence_conn.rollback()
         callbacks.on_error("The list of extracted files could not be written", str(exc))
-    else:
-        callbacks.on_log(f"Failed to record extracted files: {exc}", level="warning")
-    return 0
+        return 0
 
 
 def _companion_records(file_info: Dict[str, Any], database_path: str) -> List[Dict[str, Any]]:

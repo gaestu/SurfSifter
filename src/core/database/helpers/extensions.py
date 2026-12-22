@@ -11,7 +11,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows, insert_row, insert_rows
+from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_extension",
@@ -22,8 +22,6 @@ __all__ = [
     "get_browser_extensions",  # legacy alias
     "get_extension_stats",
     "get_browser_extension_stats",  # legacy alias
-    "delete_extensions_by_run",
-    "delete_browser_extensions_by_run",  # legacy alias
 ]
 
 
@@ -176,11 +174,6 @@ def get_extension_stats(conn: sqlite3.Connection, evidence_id: int) -> Dict[str,
     }
 
 
-def delete_extensions_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete browser extensions from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["browser_extensions"], evidence_id, run_id)
-
-
 # ============================================================================
 # Legacy Aliases (backward compatibility with db.py)
 # Deprecated compatibility shims for older import paths.
@@ -191,4 +184,3 @@ insert_browser_extension_row = insert_extension
 insert_browser_extensions = insert_extensions
 get_browser_extensions = get_extensions
 get_browser_extension_stats = get_extension_stats
-delete_browser_extensions_by_run = delete_extensions_by_run

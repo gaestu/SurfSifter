@@ -12,14 +12,13 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_distinct_values, get_rows, insert_row, insert_rows
+from .generic import get_distinct_values, get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_deleted_form_history",
     "insert_deleted_form_history_entries",
     "get_deleted_form_history",
     "get_distinct_deleted_form_history_browsers",
-    "delete_deleted_form_history_by_run",
 ]
 
 
@@ -124,12 +123,3 @@ def get_distinct_deleted_form_history_browsers(
         evidence_id,
         "browser",
     )
-
-
-def delete_deleted_form_history_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-) -> int:
-    """Delete deleted form history entries from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["deleted_form_history"], evidence_id, run_id)

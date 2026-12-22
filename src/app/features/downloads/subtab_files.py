@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
 )
 from app.common.gui_text import PlainLabel, plain_text, shown_item, shown_text
+from app.common.tls_state import TLS_COLUMN_TOOLTIP, tls_state_text
 from app.common.file_export import ExportItem, export_files, show_export_result
 from app.common.local_files import open_file_or_explain, open_folder
 
@@ -41,7 +42,6 @@ from app.features.downloads.helpers import (
     TLS_NOT_VERIFIED_COLOR,
     TLS_NOT_VERIFIED_TOOLTIP,
     get_downloads_folder,
-    tls_state_text,
 )
 from app.services.query_loader import wait_or_retire
 from core.logging import get_logger
@@ -124,7 +124,9 @@ class DownloadedFilesPanel(QWidget):
         self.table.setColumnWidth(4, 140)
         self.table.setColumnWidth(5, 120)
         self.table.setColumnWidth(6, 90)
+        self.table.horizontalHeaderItem(6).setToolTip(plain_text(TLS_COLUMN_TOOLTIP))
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)

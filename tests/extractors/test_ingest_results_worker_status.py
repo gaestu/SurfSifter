@@ -116,7 +116,7 @@ def test_success_carries_the_result_and_the_counted_records(case_context, tmp_pa
     assert len(finished) == 1
     ok, result = finished[0]
     assert ok is True and isinstance(result, IngestionResult)
-    assert (result.status, result.records, result["encrypted"]) == ("success", 1, 7)
+    assert (result.status, result.records, result.counts["encrypted"]) == ("success", 1, 7)
     assert ingest_row(case_context) == ("success", 0, 1, None)
     assert urls(case_context) == ["https://a.example/"]
 

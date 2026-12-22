@@ -12,6 +12,7 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor
 
 from app.common.gui_text import plain_tooltips
+from app.common.tls_state import TLS_COLUMN_TOOLTIP, tls_state_text
 
 from core.database import (
     DatabaseManager,
@@ -164,12 +165,15 @@ class DownloadAuditTableModel(QAbstractTableModel):
             return 0
         return len(self.COLUMNS)
 
+    @plain_tooltips
     def headerData(
         self,
         section: int,
         orientation: Qt.Orientation,
         role: int = Qt.DisplayRole,
     ):
+        if role == Qt.ToolTipRole and orientation == Qt.Horizontal and section == self.COL_TLS:
+            return TLS_COLUMN_TOOLTIP
         if role != Qt.DisplayRole:
             return None
         if orientation == Qt.Horizontal and 0 <= section < len(self.HEADERS):
@@ -196,10 +200,7 @@ class DownloadAuditTableModel(QAbstractTableModel):
                     return ""
                 return f"{float(value):.2f}s"
             if col == self.COL_TLS:
-                # NULL: written before the column existed (#183)
-                if value is None:
-                    return "–"
-                return "verified" if int(value) else "not verified"
+                return tls_state_text(value)
             if value is None:
                 return ""
             return str(value)

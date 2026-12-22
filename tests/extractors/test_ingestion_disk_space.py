@@ -327,7 +327,7 @@ def outcome_of(case_factory, caplog, change=None) -> dict:
     seen = {
         "result": (
             result.status, result.records, result.written, result.replaced, result.missing,
-            result.error, result.tags_carried, result.tags_lost, dict(result), callbacks.errors,
+            result.error, result.tags_carried, result.tags_lost, result.counts, callbacks.errors,
         ),
         "rows": [tuple(row) for row in evidence.execute("SELECT url, discovered_by FROM urls ORDER BY id")],
         "logs": list(callbacks.logs),

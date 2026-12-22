@@ -91,7 +91,7 @@ def test_entries_written_to_bookmarks_and_urls(tmp_path, evidence_conn, collecto
     result, callbacks = ingest(tmp_path, evidence_conn)
 
     assert result.status == "success"
-    assert dict(result) == {"bookmarks": 2, "urls": 2, "failed_files": 0}
+    assert result.counts == {"bookmarks": 2, "urls": 2, "failed_files": 0}
     bookmarks = rows(evidence_conn, "SELECT * FROM bookmarks WHERE run_id = ? ORDER BY url")
     assert [(b["url"], b["title"], b["date_added_utc"]) for b in bookmarks] == [
         ("https://rl-a.example/page", "A", "2021-03-04T10:00:00+00:00"),
@@ -194,7 +194,7 @@ def test_failed_entry_is_counted_and_named(tmp_path, evidence_conn, collector, m
 
     result, callbacks = ingest(tmp_path, evidence_conn)
 
-    assert dict(result) == {"bookmarks": 1, "urls": 1, "failed_files": 0}
+    assert result.counts == {"bookmarks": 1, "urls": 1, "failed_files": 0}
     # The entry that was not written is reported: the ingestion is partial
     assert result.status == "partial"
     assert any("1 of 2 Reading List entries not inserted" in text for text in result.missing)
@@ -227,7 +227,7 @@ def test_no_entry_written_keeps_the_inventory_row(tmp_path, evidence_conn, colle
 
     result, callbacks = ingest(tmp_path, evidence_conn)
 
-    assert dict(result) == {"bookmarks": 0, "urls": 0, "failed_files": 0}
+    assert result.counts == {"bookmarks": 0, "urls": 0, "failed_files": 0}
     # Reported; the inventory row of the file is kept with its status
     assert result.status == "partial"
     callbacks.on_error.assert_called_once()
@@ -262,7 +262,7 @@ def test_unreadable_file_ends_error(tmp_path, evidence_conn, collector, monkeypa
 
     result, callbacks = ingest(tmp_path, evidence_conn)
 
-    assert result["bookmarks"] == 2
+    assert result.counts["bookmarks"] == 2
     assert result.status == "partial"
     inventory = {
         Path(i["extracted_path"]).name: i
@@ -286,7 +286,7 @@ def test_failed_urls_cross_post_is_reported(tmp_path, evidence_conn, collector, 
 
     result, callbacks = ingest(tmp_path, evidence_conn)
 
-    assert dict(result) == {"bookmarks": 2, "urls": 0, "failed_files": 0}
+    assert result.counts == {"bookmarks": 2, "urls": 0, "failed_files": 0}
     assert result.status == "partial"
     assert len(rows(evidence_conn, "SELECT id FROM bookmarks WHERE run_id = ?")) == 2
     assert rows(evidence_conn, "SELECT id FROM urls WHERE run_id = ?") == []
@@ -311,7 +311,7 @@ def test_inventory_status_failure_does_not_stop_the_run(tmp_path, evidence_conn,
     result, callbacks = ingest(tmp_path, evidence_conn)
 
     assert calls == ["ok", "error", "ok"]
-    assert result["bookmarks"] == 2
+    assert result.counts["bookmarks"] == 2
     assert result.status == "partial"
     # The rows of the file whose status could not be written are taken back
     assert len(rows(evidence_conn, "SELECT id FROM bookmarks WHERE run_id = ?")) == 2

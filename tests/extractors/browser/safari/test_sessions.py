@@ -8,6 +8,7 @@ Tests cover:
 """
 
 import inspect
+import json
 import plistlib
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
@@ -467,3 +468,29 @@ class TestSafariSessionsDualWrite:
 
         assert "session:safari" in source
         assert "closed_tab:safari" in source
+
+
+def test_a_file_of_an_unknown_type_is_reported(tmp_path, evidence_db, case_context):
+    """It took the record count of the file before it, or ended with an unbound name (#189)."""
+    from tests.extractors.reingest_fixtures.safari import sessions
+
+    sessions(tmp_path, None)
+    manifest_path = tmp_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    unknown = {**manifest["files"][1], "artifact_type": "tab_snapshots"}
+    manifest["files"].append(unknown)
+    manifest_path.write_text(json.dumps(manifest))
+    callbacks = MagicMock()
+    callbacks.is_cancelled.return_value = False
+
+    result = SafariSessionsExtractor().run_ingestion(
+        tmp_path, evidence_db, case_context.evidence_id, {"evidence_label": "test"}, callbacks
+    )
+
+    assert result.status == "partial"
+    assert "tab_snapshots" in callbacks.on_error.call_args.args[1]
+    rows = evidence_db.execute(
+        "SELECT ingestion_status, records_parsed FROM browser_cache_inventory ORDER BY id"
+    ).fetchall()
+    assert [row[0] for row in rows] == ["ok", "ok", "error"]
+    assert rows[1][1] == 1 and not rows[2][1]

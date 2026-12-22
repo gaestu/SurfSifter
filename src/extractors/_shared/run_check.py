@@ -3,8 +3,7 @@ The reason "cannot run" when the check of an extractor raised (issue #220).
 
 ``can_run_extraction`` and ``can_run_ingestion`` answer whether an extractor
 can run. A check that raises instead gives this text as the reason: Run
-Extraction, Ingest Results and the extraction orchestrator answer "cannot
-run" with it, and Run All and the case-wide run count the extractor as
+Extraction and Ingest Results answer "cannot run" with it, and Run All and the case-wide run count the extractor as
 failed with it and go on with the next one.
 """
 from __future__ import annotations

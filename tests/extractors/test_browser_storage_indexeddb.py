@@ -114,7 +114,7 @@ def test_chromium_writes_the_database_and_its_entries(tmp_path, evidence_db, mon
     # A string key needs no note
     assert {entry["notes"] for entry in entries} == {None}
 
-    assert result["indexeddb"] == 3
+    assert result.counts["indexeddb"] == 3
     assert callbacks.errors == [] and callbacks.warnings() == []
     ingested = collector.report_ingested.call_args.kwargs
     assert ingested["indexeddb"] == 3
@@ -167,7 +167,7 @@ def test_chromium_writes_the_image_with_where_it_was_stored(tmp_path, evidence_d
     assert metadata["key"] == "img"
     assert metadata["key_type"] == "string"
     assert metadata["browser"] == "chrome" and metadata["profile"] == "Default"
-    assert result["images"] == 1
+    assert result.counts["images"] == 1
 
 
 def test_chromium_values_and_keys_as_stored(tmp_path, monkeypatch):
@@ -302,7 +302,7 @@ def test_firefox_writes_the_database_and_analyses_its_values(tmp_path, evidence_
     urls = rows(evidence_db, "SELECT * FROM urls WHERE discovered_by = 'firefox_storage_indexeddb'")
     assert [url["url"] for url in urls] == ["https://idb.example/"]
 
-    assert result["indexeddb"] == 2
+    assert result.counts["indexeddb"] == 2
     assert callbacks.errors == [] and callbacks.warnings() == []
     assert collector.report_ingested.call_args.kwargs["indexeddb_databases"] == 1
     assert finish_status(collector) == "success"
@@ -376,7 +376,7 @@ def test_a_database_that_cannot_be_written_is_reported(name, tmp_path, evidence_
     assert rows(evidence_db, "SELECT * FROM indexeddb_databases") == []
     assert rows(evidence_db, "SELECT * FROM indexeddb_entries") == []
     assert rows(evidence_db, "SELECT * FROM local_storage") != []
-    assert result["indexeddb"] == 0
+    assert result.counts["indexeddb"] == 0
 
     warnings = callbacks.warnings()
     assert any("IndexedDB database not written" in message and "mydb" in message
@@ -395,7 +395,7 @@ def test_chromium_image_that_cannot_be_written_is_reported(tmp_path, evidence_db
     _, result, callbacks = ingest("chromium_browser_storage", tmp_path, evidence_db, monkeypatch)
 
     assert len(rows(evidence_db, "SELECT * FROM indexeddb_databases")) == 1
-    assert result["images"] == 0
+    assert result.counts["images"] == 0
     assert any("IndexedDB image not written" in message and "/store1/img" in message
                for message in callbacks.warnings())
     assert collector.report_failed.call_args.kwargs["images"] == 1

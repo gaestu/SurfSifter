@@ -13,7 +13,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows, insert_row, insert_rows
+from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
     # Session windows
@@ -21,29 +21,22 @@ __all__ = [
     "insert_session_windows",
     "get_session_windows",
     "get_session_window_by_id",
-    "delete_session_windows_by_run",
     # Session tabs
     "insert_session_tab",
     "insert_session_tabs",
     "get_session_tabs",
-    "delete_session_tabs_by_run",
     # Session tab history
     "insert_session_tab_history",
     "insert_session_tab_histories",
     "get_session_tab_history",
-    "delete_session_tab_history_by_run",
     # Closed tabs
     "insert_closed_tab",
     "insert_closed_tabs",
     "get_closed_tabs",
-    "delete_closed_tabs_by_run",
     # Session form data
     "insert_session_form_data",
     "insert_session_form_datas",
     "get_session_form_data",
-    "delete_session_form_data_by_run",
-    # Combined delete
-    "delete_sessions_by_run",
 ]
 
 
@@ -161,19 +154,6 @@ def get_session_window_by_id(
     return results[0] if results else None
 
 
-def delete_session_windows_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    discovered_by: Optional[Iterable[str]] = None,
-) -> int:
-    """Delete session windows from a specific run."""
-    return delete_by_run(
-        conn, TABLE_SCHEMAS["session_windows"], evidence_id, run_id, discovered_by=discovered_by
-    )
-
-
 # ============================================================================
 # Session Tabs
 # ============================================================================
@@ -270,19 +250,6 @@ def get_session_tabs(
     )
 
 
-def delete_session_tabs_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    discovered_by: Optional[Iterable[str]] = None,
-) -> int:
-    """Delete session tabs from a specific run."""
-    return delete_by_run(
-        conn, TABLE_SCHEMAS["session_tabs"], evidence_id, run_id, discovered_by=discovered_by
-    )
-
-
 # ============================================================================
 # Session Tab History
 # ============================================================================
@@ -356,19 +323,6 @@ def get_session_tab_history(
         evidence_id,
         filters=filters or None,
         limit=limit,
-    )
-
-
-def delete_session_tab_history_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    discovered_by: Optional[Iterable[str]] = None,
-) -> int:
-    """Delete session tab history from a specific run."""
-    return delete_by_run(
-        conn, TABLE_SCHEMAS["session_tab_history"], evidence_id, run_id, discovered_by=discovered_by
     )
 
 
@@ -446,19 +400,6 @@ def get_closed_tabs(
         evidence_id,
         filters=filters or None,
         limit=limit,
-    )
-
-
-def delete_closed_tabs_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    discovered_by: Optional[Iterable[str]] = None,
-) -> int:
-    """Delete closed tabs from a specific run."""
-    return delete_by_run(
-        conn, TABLE_SCHEMAS["closed_tabs"], evidence_id, run_id, discovered_by=discovered_by
     )
 
 
@@ -555,34 +496,3 @@ def get_session_form_data(
         filters=filters or None,
         limit=limit,
     )
-
-
-def delete_session_form_data_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    discovered_by: Optional[Iterable[str]] = None,
-) -> int:
-    """Delete session form data from a specific run."""
-    return delete_by_run(
-        conn, TABLE_SCHEMAS["session_form_data"], evidence_id, run_id, discovered_by=discovered_by
-    )
-
-
-def delete_sessions_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    discovered_by: Optional[Iterable[str]] = None,
-) -> int:
-    """Delete session data from a specific extraction run (all session tables).
-
-    ``discovered_by`` limits the delete to the rows of these extractors when
-    the run ID can be shared (#132).
-    """
-    total = 0
-    for table in ("session_windows", "session_tabs", "session_tab_history", "closed_tabs", "session_form_data"):
-        total += delete_by_run(conn, TABLE_SCHEMAS[table], evidence_id, run_id, discovered_by=discovered_by)
-    return total

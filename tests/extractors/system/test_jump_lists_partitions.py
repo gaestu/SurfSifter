@@ -333,7 +333,7 @@ def test_ingestion_keeps_the_entries_of_both_partitions(
     result = SystemJumpListsExtractor().run_ingestion(
         output_dir, evidence_db, case_context.evidence_id,
         {"evidence_label": case_context.evidence_label}, mock_callbacks(),
-    )
+    ).counts
 
     assert result["jump_list_entries"] == 2
     rows = evidence_db.execute(

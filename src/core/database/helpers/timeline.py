@@ -11,14 +11,13 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, OrderColumn, TABLE_SCHEMAS
-from .generic import delete_by_run, get_distinct_values, get_rows, insert_row, insert_rows
+from .generic import get_distinct_values, get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_timeline_event",
     "insert_timeline_events",
     "get_timeline_events",
     "get_timeline_stats",
-    "delete_timeline_by_run",
     "clear_timeline",
     "iter_timeline",
     "get_timeline_kinds",
@@ -286,11 +285,6 @@ def get_timeline_confidences(conn: sqlite3.Connection, evidence_id: int) -> List
     # Sort with high > medium > low
     confidence_order = {"high": 0, "medium": 1, "low": 2}
     return sorted(confidences, key=lambda c: confidence_order.get(c, 99))
-
-
-def delete_timeline_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete timeline events from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["timeline"], evidence_id, run_id)
 
 
 def clear_timeline(conn: sqlite3.Connection, evidence_id: int) -> int:

@@ -4,22 +4,23 @@ import os
 import sqlite3
 import threading
 import traceback
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Dict, Iterator, List, Optional, Tuple, TYPE_CHECKING
 
 from PySide6.QtCore import QObject, QRunnable, QThread, QThreadPool, Signal, Slot
 
 from core.evidence_fs import MountedFS, PyEwfTskFS, find_ewf_segments, is_ewf_first_segment
 from core.validation import validate_case_quick, validate_case_full
+from core.ingestion_status import IngestionStatus
 from core.logging import get_logger
 
 if TYPE_CHECKING:
     from core.audit_logging import AuditLogger, EvidenceLogger
     from reports.generator import ExternalInvocation
-from core.extraction_orchestrator import run_extraction_pipeline
 from core.database import (
     create_process_log,
     finalize_process_log,
@@ -31,12 +32,15 @@ from core.output_paths import OutputNames, OutputPathError
 from app.services.net_download import TLS_ERROR_PREFIX, DownloadRequest, download_items, sanitize_filename
 from app.config.settings import NetworkSettings
 from app.data.case_data import CaseDataAccess
-from extractors._shared.ingestion_frame import IngestionResult, as_ingestion_result
+from extractors._shared.ingestion_frame import IngestionResult, as_ingestion_result, earlier_artifact_rows
 from extractors._shared.run_check import check_failed_reason, error_text as _error_text
 from extractors._shared.run_id import new_run_id
 from extractors.workers import OUTPUT_MARKED_TEXT, OUTPUT_UNMARKED_TEXT, record_cancelled_output
 
 _worker_logger = get_logger("app.services.workers")
+
+# The reason of an ingestion that "Skip if exists" left out
+_SKIPPED_EARLIER_ROWS = "Data already exists (skip mode)"
 
 
 # -----------------------------------------------------------------------------
@@ -81,7 +85,6 @@ class TaskSignals(QObject):
     result = Signal(object)
     error = Signal(str, str)
     finished = Signal()
-    step_update = Signal(str, str, str)  # key, status, message/label
 
 
 class DownloadTaskSignals(TaskSignals):
@@ -113,24 +116,6 @@ class BaseTask(QRunnable):
 
     def cancel(self) -> None:
         self._cancelled = True
-        # If this is an ExecutorTask, also kill any active subprocess
-        if hasattr(self, '_active_process') and self._active_process:
-            try:
-                import signal
-                # Check if process is still running
-                if self._active_process.poll() is None:
-                    self._active_process.send_signal(signal.SIGTERM)
-                    from core.logging import get_logger
-                    logger = get_logger("app.workers")
-                    logger.info("Sent SIGTERM to subprocess (PID: %s)", self._active_process.pid)
-                else:
-                    from core.logging import get_logger
-                    logger = get_logger("app.workers")
-                    logger.debug("Subprocess already exited (returncode: %s)", self._active_process.returncode)
-            except Exception as e:
-                from core.logging import get_logger
-                logger = get_logger("app.workers")
-                logger.error("Failed to kill subprocess: %s", e)
 
     def is_cancelled(self) -> bool:
         return self._cancelled
@@ -145,15 +130,6 @@ class BaseTask(QRunnable):
         except RuntimeError:
             # Signal receiver deleted (dialog closed) - silently ignore
             pass
-
-    def report_step(self, key: str, status: str, message: str = "") -> None:
-        """Emit structured step updates (key/status/message) for the GUI."""
-        try:
-            self.signals.step_update.emit(key, status, message)
-        except RuntimeError:
-            from core.logging import get_logger
-            logger = get_logger("app.workers")
-            logger.debug("Step signal not emitted - receiver deleted (%s:%s)", key, status)
 
     def run(self) -> None:  # noqa: D401
         try:
@@ -206,127 +182,26 @@ class BaseTask(QRunnable):
         raise NotImplementedError
 
 
-@dataclass(frozen=True)
-class ExecutorTaskConfig:
-    case_root: Path
-    db_path: Path
-    evidence_id: int
-    mount_root: Optional[Path] = None
-    ewf_paths: Optional[List[Path]] = None
-    partition_index: int = -1  # -1 = auto-detect, 0 = direct FS, 1+ = specific partition
-    selected_extractors: Optional[List[str]] = None  # NEW: Filter rules by extractor type
-    db_manager: Optional[DatabaseManager] = None
-    evidence_label: Optional[str] = None
-    # bulk_extractor configuration
-    bulk_extractor_scanners: Optional[List[str]] = None  # Scanner list (None/[] = all, ['email'] = URLs-only)
-    bulk_extractor_threads: Optional[int] = None  # Thread count (None = auto-detect)
-    bulk_extractor_existing_policy: str = "overwrite"  # "overwrite" | "reuse" | "skip"
+@contextmanager
+def _task_manager(
+    db_manager: Optional[DatabaseManager], case_root: Path, case_db_path: Path
+) -> Iterator[DatabaseManager]:
+    """
+    The database manager a task works with.
 
-
-class ExecutorTask(BaseTask):
-    """Runs the full rule executor pipeline for a single evidence."""
-
-    def __init__(self, config: ExecutorTaskConfig) -> None:
-        super().__init__()
-        self.config = config
-        self._active_process = None  # Track subprocess for cancellation
-
-    def run_task(self) -> None:
-        self.report_progress(0, "Preparing extraction")
-        self.raise_if_cancelled()
-
-        self.report_progress(10, "Preparing evidence filesystem")
-        self.raise_if_cancelled()
-
-        # Choose filesystem backend based on configuration
-        if self.config.ewf_paths:
-            # Direct E01 reading via pyewf + pytsk3
-            try:
-                fs = PyEwfTskFS(self.config.ewf_paths, partition_index=self.config.partition_index)
-            except RuntimeError as exc:
-                raise RuntimeError(
-                    f"Unable to open E01 image directly: {exc}\n"
-                    "Please ensure pyewf and pytsk3 are installed, or mount the image manually."
-                ) from exc
-        elif self.config.mount_root:
-            # Traditional mounted filesystem
-            fs = MountedFS(self.config.mount_root)
-        else:
-            raise ValueError("Either ewf_paths or mount_root must be provided")
-
-        self.report_progress(20, "Starting extraction pipeline")
-        self.raise_if_cancelled()
-        case_conn: Optional[sqlite3.Connection] = None
-        evidence_conn: Optional[sqlite3.Connection] = None
-        try:
-            manager = self.config.db_manager or DatabaseManager(
-                self.config.case_root,
-                case_db_path=self.config.db_path,
-            )
-            case_conn = manager.get_case_conn()
-            label = self.config.evidence_label
-            if label is None:
-                case_conn.row_factory = sqlite3.Row
-                label_row = case_conn.execute(
-                    "SELECT label FROM evidences WHERE id = ?",
-                    (self.config.evidence_id,),
-                ).fetchone()
-                label = label_row["label"] if label_row else None
-            evidence_conn = manager.get_evidence_conn(self.config.evidence_id, label)
-            evidence_db_path = manager.evidence_db_path(self.config.evidence_id, label, create_dirs=False)
-        except Exception as exc:
-            raise RuntimeError(f"Failed to open case database: {exc}") from exc
-
-        try:
-            # Create a log callback that forwards messages to the GUI via progress signal
-            def log_callback(message: str):
-                # Also log to system logger
-                from core.logging import get_logger
-                logger = get_logger("core.extraction_orchestrator")
-                logger.info(message)
-
-                # Parse progress from bulk_extractor messages
-                # Format: "bulk_extractor: fraction_read: 45.3 %"
-                import re
-                progress_match = re.search(r'fraction_read:\s+([\d.]+)\s*%', message)
-                if progress_match:
-                    # Scale 0-100% bulk_extractor progress to 20-80% overall progress
-                    # (reserve 0-20% for init, 80-100% for post-processing)
-                    bulk_pct = float(progress_match.group(1))
-                    overall_pct = 20 + int(bulk_pct * 0.6)  # 20% + (0-100% * 60%)
-                    self.report_progress(overall_pct, message)
-                else:
-                    # For non-progress messages, keep at base 20%
-                    self.report_progress(20, message)
-
-            # Create a process callback to track the subprocess
-            def process_callback(process):
-                self._active_process = process
-
-            def step_callback(step_key: str, status: str, message: str = ""):
-                self.report_step(step_key, status, message)
-
-            summary = run_extraction_pipeline(
-                fs=fs,
-                case_conn=case_conn,
-                evidence_conn=evidence_conn,
-                evidence_id=self.config.evidence_id,
-                case_root=self.config.case_root,
-                selected_extractors=self.config.selected_extractors,
-                bulk_extractor_scanners=self.config.bulk_extractor_scanners,  #
-                bulk_extractor_threads=self.config.bulk_extractor_threads,  #
-                bulk_extractor_existing_policy=self.config.bulk_extractor_existing_policy,  #
-                evidence_db_path=evidence_db_path,  # For bulk_extractor output location
-                log_cb=log_callback,  # Pass GUI logging callback
-                process_cb=process_callback,  # Track subprocess for cancellation
-                step_cb=step_callback,  # Structured step updates for GUI
-            )
-            return None
-        finally:
-            if evidence_conn is not None:
-                evidence_conn.close()
-            if case_conn is not None:
-                case_conn.close()
+    ``db_manager`` is that of the application: its case connection is cached
+    per thread and stays open for the next task on the thread (issue #201).
+    Without one the task gets its own, whose connections are closed at the
+    end.
+    """
+    if db_manager is not None:
+        yield db_manager
+        return
+    manager = DatabaseManager(case_root, case_db_path=case_db_path)
+    try:
+        yield manager
+    finally:
+        manager.close_all()
 
 
 # =============================================================================
@@ -362,7 +237,6 @@ class TimelineBuildTask(BaseTask):
     def run_task(self) -> int:
         """Build and persist timeline. Returns event count."""
         from app.features.timeline.config import load_timeline_config
-        from app.features.timeline.engine import build_timeline, persist_timeline
 
         self.report_progress(0, "Loading timeline configuration...")
 
@@ -370,25 +244,17 @@ class TimelineBuildTask(BaseTask):
 
         self.report_progress(10, "Opening evidence database...")
 
-        # Create or get database connection via manager
-        manager = self.config.db_manager or DatabaseManager(
-            self.config.case_root,
-            case_db_path=self.config.db_path,
-        )
+        with _task_manager(self.config.db_manager, self.config.case_root, self.config.db_path) as manager:
+            return self._build(manager, config)
 
-        case_conn: Optional[sqlite3.Connection] = None
+    def _build(self, manager: DatabaseManager, config: Any) -> int:
+        """Build and persist the timeline with the databases of ``manager``."""
+        from app.features.timeline.engine import build_timeline, persist_timeline
+
         evidence_conn: Optional[sqlite3.Connection] = None
 
         try:
-            # Get evidence label from case DB
-            case_conn = manager.get_case_conn()
-            case_conn.row_factory = sqlite3.Row
-            label_row = case_conn.execute(
-                "SELECT label FROM evidences WHERE id = ?",
-                (self.config.evidence_id,)
-            ).fetchone()
-            label = label_row["label"] if label_row else None
-
+            label = manager.get_evidence_label(self.config.evidence_id)
             evidence_conn = manager.get_evidence_conn(self.config.evidence_id, label)
 
             self.report_progress(20, "Building timeline from artifact sources...")
@@ -420,8 +286,6 @@ class TimelineBuildTask(BaseTask):
         finally:
             if evidence_conn is not None:
                 evidence_conn.close()
-            if case_conn is not None:
-                case_conn.close()
 
 
 def start_task(task: BaseTask, pool: Optional[QThreadPool] = None) -> None:
@@ -545,21 +409,15 @@ class DownloadTask(BaseTask):
                 continue
 
     def run_task(self) -> Dict[str, Any]:
-        manager = self.config.db_manager or DatabaseManager(
-            self.config.case_root,
-            case_db_path=self.config.case_db_path,
-        )
+        with _task_manager(self.config.db_manager, self.config.case_root, self.config.case_db_path) as manager:
+            return self._download(manager)
+
+    def _download(self, manager: DatabaseManager) -> Dict[str, Any]:
+        """Download the items, with the databases of ``manager``."""
         # Retrieve evidence label if not provided
         label = self.config.evidence_label
         if label is None:
-            case_conn = manager.get_case_conn()
-            case_conn.row_factory = sqlite3.Row
-            label_row = case_conn.execute(
-                "SELECT label FROM evidences WHERE id = ?",
-                (self.config.evidence_id,),
-            ).fetchone()
-            label = label_row["label"] if label_row else None
-            case_conn.close()
+            label = manager.get_evidence_label(self.config.evidence_id)
         conn = manager.get_evidence_conn(self.config.evidence_id, label)
         log_id = create_process_log(
             conn,
@@ -888,17 +746,17 @@ class DownloadPostProcessTask(BaseTask):
         self.config = config
 
     def run_task(self) -> Dict[str, Any]:
+        with _task_manager(self.config.db_manager, self.config.case_root, self.config.case_db_path) as manager:
+            return self._process(manager)
+
+    def _process(self, manager: DatabaseManager) -> Dict[str, Any]:
+        """Process the images, with the databases of ``manager``."""
         import json
         from PIL import UnidentifiedImageError
         from core.image_codecs import open_picture
         from core.phash import compute_phash
         from extractors._shared.carving.exif import extract_exif
         from app.services.thumbnailer import ensure_thumbnail
-
-        manager = self.config.db_manager or DatabaseManager(
-            self.config.case_root,
-            case_db_path=self.config.case_db_path,
-        )
 
         case_data = CaseDataAccess(
             self.config.case_root,
@@ -909,14 +767,7 @@ class DownloadPostProcessTask(BaseTask):
         # Compute evidence slug for thumbnail path
         evidence_label = self.config.evidence_label
         if evidence_label is None:
-            case_conn = manager.get_case_conn()
-            case_conn.row_factory = sqlite3.Row
-            label_row = case_conn.execute(
-                "SELECT label FROM evidences WHERE id = ?",
-                (self.config.evidence_id,),
-            ).fetchone()
-            evidence_label = label_row["label"] if label_row else None
-            case_conn.close()
+            evidence_label = manager.get_evidence_label(self.config.evidence_id)
 
         evidence_slug = slugify_label(evidence_label, self.config.evidence_id) if evidence_label else f"evidence_{self.config.evidence_id}"
 
@@ -1233,6 +1084,9 @@ class ExtractAndIngestWorker(QThread):
         # The run id of each extraction of the batch, by extractor name: an
         # ingestion of output without a run id in its manifest takes it
         self._extraction_run_ids: Dict[str, str] = {}
+        # The extractors of this batch whose output was reused, each with its
+        # statistics as they were before the batch (None without any)
+        self._reused_output: Dict[str, Any] = {}
         self.extractors = extractors
         self.evidence_fs = evidence_fs
         self.evidence_source_path = evidence_source_path
@@ -1448,19 +1302,38 @@ class ExtractAndIngestWorker(QThread):
 
             if ingest_success is None:
                 # Ingestion skipped (but extraction succeeded)
-                # Check if this is a "data already exists" skip (count as success) vs a real skip
-                if "already in database" in ingest_msg.lower() or "already exists" in ingest_msg.lower():
-                    # Extractor wrote directly to DB during extraction - count as success
+                left_out = ingest_msg == _SKIPPED_EARLIER_ROWS
+                # Nothing ran for output that was reused and left out, so its
+                # statistics stay those of the earlier ingestion
+                kept = self._keep_earlier_statistics(meta.name) if left_out else None
+                if kept == IngestionStatus.PARTIAL:
+                    partial.append(meta.display_name)
+                    self.log_message.emit(
+                        f"⚠️ Completed {meta.display_name} with status 'partial' (not ingested: the rows "
+                        "of an earlier ingestion stay, which had ended partial)"
+                    )
+                    self.extractor_finished.emit(i, meta.name, "ingest", True, "")
+                elif kept == IngestionStatus.SUCCESS:
                     finish_ok(
                         meta.display_name, ended_partial,
-                        f"✅ Completed {meta.display_name} (data written during extraction)",
+                        f"✅ Completed {meta.display_name} (not ingested: the rows of an earlier ingestion stay)",
                     )
                     self.extractor_finished.emit(i, meta.name, "ingest", True, "")
                 else:
+                    if left_out:
+                        # The rows are not known to be those of the output
+                        # that is there: it is of this run, or its own
+                        # ingestion did not run, failed or was cancelled, or
+                        # the extractor does not report its ingestions
+                        ingest_msg = "the rows of an earlier ingestion stay; " + (
+                            "the statistics do not say whether they are of the output that is there now"
+                            if kept is None and meta.name in self._reused_output
+                            else "they are not of the output that is there now, or not all of it"
+                        ) + "; Ingest Results writes them again from it"
                     skipped.append((meta.display_name, f"Ingestion: {ingest_msg}"))
                     self.log_message.emit(f"⚠️ Ingestion skipped for {meta.display_name} - {ingest_msg}")
                     self.extractor_finished.emit(i, meta.name, "ingest", False, ingest_msg)
-            elif ingest_status == "cancelled":
+            elif ingest_status == IngestionStatus.CANCELLED:
                 # Rolled back: the database holds what it held before. The
                 # batch ends as cancelled; the extractor is listed as cancelled.
                 cancelled_extractors.append(
@@ -1476,7 +1349,7 @@ class ExtractAndIngestWorker(QThread):
                 failed.append((meta.display_name, f"Ingestion failed: {ingest_msg}"))
                 self.log_message.emit(f"❌ Ingestion failed for {meta.display_name} - {ingest_msg}")
                 self.extractor_finished.emit(i, meta.name, "ingest", False, ingest_msg)
-            elif ingest_status == "partial":
+            elif ingest_status == IngestionStatus.PARTIAL:
                 # Kept what could be read; the log names what is missing
                 partial.append(meta.display_name)
                 self.log_message.emit(
@@ -1740,6 +1613,9 @@ class ExtractAndIngestWorker(QThread):
                 # Track statistics for reused output from manifest
                 from core.statistics_collector import DEGRADED_STATUSES, StatisticsCollector
                 stats = StatisticsCollector.instance()
+                self._reused_output[meta.name] = (
+                    stats.copy_of_run(self.evidence_id, self.evidence_label, meta.name) if stats else None
+                )
                 if stats and run_id:
                     stats.start_run(self.evidence_id, self.evidence_label, meta.name, run_id)
                     # Reused output keeps the outcome of the extraction that
@@ -2081,8 +1957,8 @@ class ExtractAndIngestWorker(QThread):
 
         # Output of a run that ended with error or cancelled is not ingested
         # (#96); some extractors report success for a cancelled run. The
-        # message has no manifest notes: run() searches skip reasons for
-        # "already exists", and the run's reason is already in this run's log.
+        # message has no manifest notes: the run's reason is already in this
+        # run's log.
         unusable_status = unusable_run_status(output_dir)
         if unusable_status:
             reason = unusable_output_message(meta.display_name, unusable_status)
@@ -2128,14 +2004,21 @@ class ExtractAndIngestWorker(QThread):
                 evidence_conn = None
 
                 if has_data:
-                    reason = "Data already exists (skip mode)"
+                    reason = _SKIPPED_EARLIER_ROWS
                     self._log_not_run(ingest_name, reason, run_id=run_id)
                     return (None, reason)
-            except Exception as e:
-                logger.warning(f"Failed to check existing data: {e}")
+            except Exception as exc:
+                # Not ingested: it would replace rows the user asked to keep
                 if evidence_conn:
                     evidence_conn.close()
                     evidence_conn = None
+                reason = self._phase_raised(
+                    meta, "ingestion", exc,
+                    f"The check for the rows of an earlier ingestion failed, nothing was ingested: {_error_text(exc)}",
+                )
+                self._log_not_run(ingest_name, reason, status="error", run_id=run_id)
+                self._keep_earlier_statistics(meta.name)
+                return _IngestionOutcome(False, reason)
 
         # Get config and add run_id + evidence context. The mode is not
         # passed on: every ingestion replaces the extractor's earlier rows
@@ -2199,17 +2082,15 @@ class ExtractAndIngestWorker(QThread):
                         errors=0 if kept else 1,
                         elapsed_sec=elapsed_sec,
                         process_log_id=process_log_id,
-                        status=result.status if result is not None else "error",
+                        status=result.status if result is not None else IngestionStatus.ERROR,
                         reason=result.stored_reason() if result is not None else None,
                     )
                 except Exception as e:
                     logger.warning(f"Failed to log ingestion result: {e}")
 
             if result is None:
-                # Not a reported error as the reason: run() searches skip
-                # reasons for "already exists"
                 return _IngestionOutcome(None, "")
-            if result.status == "cancelled":
+            if result.status == IngestionStatus.CANCELLED:
                 return _IngestionOutcome(False, "Cancelled; the database was not changed", result)
             if not result.ok:
                 # A failed ingestion names its reason: the one of the result,
@@ -2250,7 +2131,7 @@ class ExtractAndIngestWorker(QThread):
                         errors=1,
                         elapsed_sec=elapsed_sec,
                         process_log_id=process_log_id,
-                        status="error",
+                        status=IngestionStatus.ERROR,
                         reason=message,
                     )
                 except Exception as ex:
@@ -2280,51 +2161,39 @@ class ExtractAndIngestWorker(QThread):
                     "Failed to log output not reused for %s: %s", extractor_name, exc
                 )
 
+    def _keep_earlier_statistics(self, extractor_name: str) -> Optional[IngestionStatus]:
+        """
+        Set the statistics of an extractor back to what they were before this
+        batch, which reused its output and did not ingest it. Returns how the
+        ingestion of that output ended: None when the statistics know none (a
+        new extraction starts them over) or the output is of this batch.
+
+        Not for an extractor that ingests the output of another one (IE
+        History and the others of WebCache): its statistics do not start over
+        with the extraction. Those cannot extract, so no batch reaches them.
+        """
+        from core.statistics_collector import SUCCESS_STATUSES, StatisticsCollector
+
+        earlier = self._reused_output.get(extractor_name)
+        collector = StatisticsCollector.instance()
+        if earlier is None or collector is None:
+            return None
+        collector.set_run(earlier)
+        if earlier.ingestion_status in SUCCESS_STATUSES:
+            return IngestionStatus.SUCCESS  # Registry and macOS Plist report "ok"
+        return IngestionStatus.read(earlier.ingestion_status)
+
     def _has_existing_data(self, extractor, evidence_conn) -> bool:
-        """Check if extractor has data in database."""
-        from core.logging import get_logger
-        logger = get_logger("app.services.workers")
-        meta = extractor.metadata
-
-        # Map extractor names to their primary tables
-        table_map = {
-            'browser_history': 'browser_history',
-            'browser_cookies': 'cookies',
-            'browser_bookmarks': 'bookmarks',
-            'browser_downloads': 'browser_downloads',
-            'browser_autofill': 'autofill',
-            'browser_credentials': 'credentials',
-            'browser_sessions': 'session_windows',
-            'browser_permissions': 'site_permissions',
-            'browser_media': 'media_playback',
-            'browser_extensions': 'browser_extensions',
-            'browser_storage': 'local_storage',
-            'sync_data': 'sync_data',
-            'transport_security': 'hsts_entries',
-            'jump_lists': 'jump_list_entries',
-            'browser_favicons': 'favicons',
-            'safari': 'browser_history',
-            'cache_simple': 'browser_cache_inventory',
-            'registry': 'os_indicators',
-            'bulk_extractor': 'urls',
-            'bulk_extractor_images': 'images',
-        }
-
-        table = table_map.get(meta.name)
-        if not table:
+        """
+        Whether this extractor has artifact rows of the evidence in a table
+        its ingestion would replace ("Skip if exists", #189). Rows another
+        extractor wrote into the same table do not count. An extractor that
+        completes the rows of others is always ingested.
+        """
+        if getattr(extractor, "ingestion_completes_other_rows", False):
             return False
-
-        try:
-            cursor = evidence_conn.cursor()
-            cursor.execute(
-                f"SELECT COUNT(*) FROM {table} WHERE evidence_id = ?",
-                (self.evidence_id,)
-            )
-            count = cursor.fetchone()[0]
-            return count > 0
-        except Exception as e:
-            logger.warning(f"Failed to check existing data for {meta.name}: {e}")
-            return False
+        config = dict(getattr(extractor, '_config', {}) or {})
+        return bool(earlier_artifact_rows(extractor, evidence_conn, self.evidence_id, config))
 
 
 # =============================================================================

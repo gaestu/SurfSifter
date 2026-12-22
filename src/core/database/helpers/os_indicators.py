@@ -11,19 +11,17 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows, insert_row, insert_rows
+from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
     # OS Indicators
     "insert_os_indicator",
     "insert_os_indicators",
     "get_os_indicators",
-    "delete_os_indicators_by_run",
     # Platform detections
     "insert_platform_detection",
     "insert_platform_detections",
     "get_platform_detections",
-    "delete_platform_detections_by_run",
 ]
 
 
@@ -85,11 +83,6 @@ def get_os_indicators(
     if indicator_type:
         filters["indicator_type"] = (FilterOp.EQ, indicator_type)
     return get_rows(conn, TABLE_SCHEMAS["os_indicators"], evidence_id, filters=filters or None, limit=limit)
-
-
-def delete_os_indicators_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete OS indicators from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["os_indicators"], evidence_id, run_id)
 
 
 # ============================================================================
@@ -157,8 +150,3 @@ def get_platform_detections(
     if platform_name:
         filters["platform_name"] = (FilterOp.LIKE, f"%{platform_name}%")
     return get_rows(conn, TABLE_SCHEMAS["platform_detections"], evidence_id, filters=filters or None, limit=limit)
-
-
-def delete_platform_detections_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete platform detections from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["platform_detections"], evidence_id, run_id)

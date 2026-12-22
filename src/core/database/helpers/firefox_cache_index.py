@@ -16,7 +16,6 @@ __all__ = [
     "get_firefox_cache_index_entries",
     "get_firefox_cache_index_count",
     "get_firefox_cache_index_stats",
-    "delete_firefox_cache_index_by_run",
 ]
 
 # SQLite INTEGER is signed 64-bit.  Firefox stores origin_attrs_hash as
@@ -373,25 +372,3 @@ def get_firefox_cache_index_stats(
         "by_content_type": by_content_type,
         "by_entry_source": by_entry_source,
     }
-
-
-def delete_firefox_cache_index_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-) -> int:
-    """Delete Firefox cache index entries for a given run.
-
-    Args:
-        conn: Evidence database connection.
-        evidence_id: Evidence ID.
-        run_id: Run ID whose entries should be deleted.
-
-    Returns:
-        Number of rows deleted.
-    """
-    cursor = conn.execute(
-        "DELETE FROM firefox_cache_index WHERE evidence_id = ? AND run_id = ?",
-        (evidence_id, run_id),
-    )
-    return cursor.rowcount

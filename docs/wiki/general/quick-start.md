@@ -20,7 +20,7 @@ The **Case** tab provides an **⚡ Extract & Ingest All Selected** button that r
 - See the selected evidences (read-only list).
 - Pick extractors from the full registry with Select All / Select None shortcuts.
 - Set the options of an extractor that has settings (**Configure Selected…**; Filesystem Images, bulk_extractor, SwiftBeaver, DPAPI Decrypt). The browser extractors have none and always extract everything.
-- Choose an ingestion mode: **Overwrite** or **Skip if exists**. An ingestion replaces the rows the extractor wrote before (see Extraction → What an ingestion does with the earlier rows).
+- Choose an ingestion mode: **Overwrite** or **Skip if exists**. An ingestion replaces the rows the extractor wrote before (see Extraction → What an ingestion does with the earlier rows). **Skip if exists** leaves out the ingestion of an extractor that has rows of its own for the evidence (see the same page).
 
 Evidences are processed sequentially; progress is tracked in the main window.
 

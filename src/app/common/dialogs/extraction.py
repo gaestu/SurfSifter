@@ -311,6 +311,10 @@ class CaseWideExtractIngestDialog(QDialog):
         self.mode_overwrite.setToolTip("Each ingestion replaces the earlier rows of its extractor")
         self.mode_overwrite.setChecked(True)
         self.mode_skip = QRadioButton("Skip if exists")
+        self.mode_skip.setToolTip(
+            "No ingestion for an extractor that has rows of its own in the evidence database already.\n"
+            "An extractor that has any row is left out as a whole, also when its settings changed."
+        )
         mode_layout.addWidget(self.mode_overwrite)
         mode_layout.addWidget(self.mode_skip)
         mode_layout.addStretch()

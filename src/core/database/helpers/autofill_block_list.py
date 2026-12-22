@@ -18,13 +18,12 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows, insert_row, insert_rows
+from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_autofill_block_list_entry",
     "insert_autofill_block_list_entries",
     "get_autofill_block_list",
-    "delete_autofill_block_list_by_run",
 ]
 
 
@@ -146,12 +145,3 @@ def get_autofill_block_list(
         filters=filters or None,
         limit=limit,
     )
-
-
-def delete_autofill_block_list_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str
-) -> int:
-    """Delete autofill block list entries from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["autofill_block_list"], evidence_id, run_id)

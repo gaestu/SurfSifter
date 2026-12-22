@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtWidgets import QApplication
 from app.common.local_files import open_folder
 from app.common.gui_text import PlainLabel, shown_item
-from app.features.downloads.helpers import tls_state_text
+from app.common.tls_state import tls_state_text
 
 
 @dataclass
@@ -63,6 +63,7 @@ class DownloadManagerDialog(QDialog):
 
         self.table = QTableWidget(0, 7)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setHorizontalHeaderLabels(
             [
                 "URL",

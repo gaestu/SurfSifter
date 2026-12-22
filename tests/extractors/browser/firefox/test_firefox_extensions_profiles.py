@@ -68,7 +68,7 @@ class _Case:
         callbacks = mock_callbacks()
         result = FirefoxExtensionsExtractor().run_ingestion(
             self.output_dir, self.conn, self.config["evidence_id"], self.config, callbacks
-        )
+        ).counts
         assert result["records"] == len(self.rows())
         callbacks.on_error.assert_not_called()
         return callbacks

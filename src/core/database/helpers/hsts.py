@@ -11,14 +11,13 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows, insert_row, insert_rows
+from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_hsts_entry",
     "insert_hsts_entries",
     "get_hsts_entries",
     "get_hsts_stats",
-    "delete_hsts_by_run",
 ]
 
 
@@ -171,8 +170,3 @@ def get_hsts_stats(conn: sqlite3.Connection, evidence_id: int) -> Dict[str, Any]
         "by_browser": by_browser,
         "unique_domains": unique_domains,
     }
-
-
-def delete_hsts_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete HSTS entries from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["hsts_entries"], evidence_id, run_id)

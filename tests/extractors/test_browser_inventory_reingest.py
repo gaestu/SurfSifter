@@ -3,8 +3,8 @@
 Every extractor writes one ``browser_cache_inventory`` row per extracted file
 when it ingests a run. Before #95 only Firefox Cache and Safari Cache deleted
 the run's rows first, so each further *Ingest Results* added another row per
-file. Now every extractor calls ``delete_browser_inventory_by_run`` before it
-writes the rows.
+file. Now the ingestion frame removes the extractor's rows of the run before
+it writes the rows.
 
 The extractors are found in the source: every package under ``src/extractors``
 that calls ``insert_browser_inventory``. Each one ingests a run twice and must

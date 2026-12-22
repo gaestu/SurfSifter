@@ -140,21 +140,6 @@ def test_partial_run_without_ingestion_is_reported_as_partial(case_context, tmp_
     assert succeeded == [] and partial == ["Fake Extractor"]
 
 
-def test_partial_run_with_data_written_during_extraction_is_partial(
-    case_context, tmp_path, qtbot, monkeypatch
-):
-    extractor = _FakeExtractor(tmp_path / "output", "partial")
-    monkeypatch.setattr(
-        ExtractAndIngestWorker,
-        "_run_single_ingestion",
-        lambda self, *args: (None, "Data already in database"),
-    )
-
-    (succeeded, partial, skipped, *_), _ = run_batch(case_context, tmp_path, extractor)
-
-    assert succeeded == [] and skipped == [] and partial == ["Fake Extractor"]
-
-
 def test_partial_run_whose_ingestion_fails_is_failed(case_context, tmp_path, qtbot, monkeypatch):
     extractor = _FakeExtractor(tmp_path / "output", "partial")
     monkeypatch.setattr(

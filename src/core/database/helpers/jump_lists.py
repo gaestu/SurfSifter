@@ -11,15 +11,13 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows, insert_row, insert_rows
+from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_jump_list_entry",
     "insert_jump_list_entries",
     "get_jump_list_entries",
     "get_jump_list_stats",
-    "delete_jump_list_by_run",
-    "delete_jump_lists_by_run",  # legacy alias
 ]
 
 
@@ -147,10 +145,4 @@ def get_jump_list_stats(conn: sqlite3.Connection, evidence_id: int) -> Dict[str,
     }
 
 
-def delete_jump_list_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete jump list entries from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["jump_list_entries"], evidence_id, run_id)
-
-
 # Legacy alias (deprecated; target removal)
-delete_jump_lists_by_run = delete_jump_list_by_run

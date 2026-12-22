@@ -10,23 +10,12 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 from core.database import slugify_label
 from core.logging import get_logger
 
 logger = get_logger(__name__)
-
-
-def tls_state_text(tls_verified: Any) -> str:
-    """
-    Whether the run of a download verified TLS certificates (its setting),
-    as the views show it: "verified", "not verified", or "–" where it is not
-    known (a row written before #183, or a download that has not run).
-    """
-    if tls_verified is None:
-        return "–"
-    return "verified" if int(tls_verified) else "not verified"
 
 
 # The colour of the mark of a download whose run did not verify TLS

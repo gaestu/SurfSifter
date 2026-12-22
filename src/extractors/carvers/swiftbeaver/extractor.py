@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional, List
 from urllib.parse import urlparse
-import os
 import re
 
 from PySide6.QtWidgets import QWidget
@@ -28,14 +27,11 @@ from ..._shared.carving.common import (
     read_extraction_info,
     write_extraction_info,
 )
+from ..._shared.carving import defaults as carver_defaults
 from ..._shared.tool_calls import ToolCallLog, run_streamed
+from . import defaults
 
 LOGGER = get_logger("extractors.swiftbeaver")
-
-# Default configuration
-DEFAULT_IMAGE_TYPES = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "heic", "ico"]
-DEFAULT_MIN_SIZE_BYTES = 4096  # 4 KB
-DEFAULT_SCAN_URLS = True
 
 # SwiftBeaver output file locations (inside run directory)
 METADATA_DIR = "metadata"
@@ -137,9 +133,9 @@ class SwiftbeaverExtractor(BaseExtractor):
         ``import_images`` off the earlier pictures and their list.
         """
         tables = []
-        if config.get("import_urls", True):
+        if config.get("import_urls", defaults.IMPORT_URLS):
             tables.append("urls")
-        if config.get("import_images", True):
+        if config.get("import_images", defaults.IMPORT_IMAGES):
             tables += ["image_discoveries", "extracted_files"]
         return tuple(tables)
 
@@ -263,16 +259,15 @@ class SwiftbeaverExtractor(BaseExtractor):
             stats.start_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
         # Get config
-        image_types = config.get("image_types", DEFAULT_IMAGE_TYPES)
-        scan_urls = config.get("scan_urls", DEFAULT_SCAN_URLS)
+        image_types = config.get("image_types", defaults.IMAGE_TYPES)
+        scan_urls = config.get("scan_urls", defaults.SCAN_URLS)
         num_workers = config.get("num_workers")
-        min_size_bytes = config.get("min_size_bytes", DEFAULT_MIN_SIZE_BYTES)
-        reuse_policy = config.get("output_reuse_policy", "reuse")
+        min_size_bytes = config.get("min_size_bytes", defaults.MIN_SIZE_BYTES)
+        reuse_policy = config.get("output_reuse_policy", carver_defaults.OUTPUT_REUSE_POLICY)
 
         # Auto-detect workers
         if num_workers is None:
-            cpu_count = os.cpu_count() or 4
-            num_workers = max(1, min(cpu_count - 2, 16))
+            num_workers = carver_defaults.thread_count()
 
         callbacks.on_log(
             f"Configuration: {num_workers} workers, types: {', '.join(image_types)}, "
@@ -500,9 +495,9 @@ class SwiftbeaverExtractor(BaseExtractor):
         if stats:
             stats.continue_run(evidence_id, evidence_label, self.metadata.name, run_id)
 
-        import_images = config.get("import_images", True)
-        import_urls = config.get("import_urls", True)
-        min_size_bytes = config.get("min_size_bytes", DEFAULT_MIN_SIZE_BYTES)
+        import_images = config.get("import_images", defaults.IMPORT_IMAGES)
+        import_urls = config.get("import_urls", defaults.IMPORT_URLS)
+        min_size_bytes = config.get("min_size_bytes", defaults.MIN_SIZE_BYTES)
 
         # Find latest run directory
         run_dir = self._find_latest_run_dir(output_dir)

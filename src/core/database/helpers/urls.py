@@ -11,7 +11,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, OrderColumn, TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows, insert_row, insert_rows
+from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_url_row",
@@ -19,7 +19,6 @@ __all__ = [
     "get_urls",
     "get_url_by_id",
     "get_url_stats",
-    "delete_urls_by_run",
     # URL groups
     "insert_url_groups",
     "get_url_groups",
@@ -188,27 +187,6 @@ def get_url_stats(conn: sqlite3.Connection, evidence_id: int) -> Dict[str, Any]:
         "unique_domains": unique_domains,
         "by_extractor": by_extractor,
     }
-
-
-def delete_urls_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    discovered_by: Optional[Iterable[str]] = None,
-) -> int:
-    """
-    Delete URLs from a specific extraction run.
-
-    Used for idempotent re-ingestion. ``discovered_by`` limits the delete to
-    the rows of these extractors when the run ID can be shared (#132).
-
-    Returns:
-        Number of rows deleted
-    """
-    return delete_by_run(
-        conn, TABLE_SCHEMAS["urls"], evidence_id, run_id, discovered_by=discovered_by
-    )
 
 
 # ============================================================================

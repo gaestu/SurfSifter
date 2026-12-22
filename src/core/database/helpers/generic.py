@@ -5,7 +5,6 @@ This module provides generic operations for TableSchema-based tables:
 - insert_rows: Batch insert
 - insert_row: Single row insert
 - get_rows: Generic SELECT with filtering/pagination
-- delete_by_run: Run-based deletion for re-ingestion
 - get_distinct_values: DISTINCT column values
 - get_count: Row count with optional filters
 
@@ -257,56 +256,6 @@ def discovered_by_condition(names: Iterable[str]) -> Tuple[str, List[str]]:
         parts.append("discovered_by = ? OR substr(discovered_by, 1, length(?)) = ?")
         params.extend([name, prefix, prefix])
     return f" AND ({' OR '.join(parts)})", params
-
-
-def delete_by_run(
-    conn: sqlite3.Connection,
-    schema: TableSchema,
-    evidence_id: int,
-    run_id: str,
-    *,
-    commit: bool = True,
-    discovered_by: Optional[Iterable[str]] = None,
-) -> int:
-    """Delete rows by run_id for re-ingestion support.
-
-    Args:
-        conn: SQLite connection to evidence database
-        schema: Table schema
-        evidence_id: Evidence ID
-        run_id: Extraction run ID whose rows are deleted
-        commit: With ``False`` the rows are deleted in the caller's open
-            transaction and neither committed nor rolled back here (#134).
-        discovered_by: Only delete rows written by these extractors (see
-            ``discovered_by_condition``). Pass it when the run ID can be
-            shared by several extractors (#132). An empty iterable deletes
-            nothing.
-
-    Returns:
-        Number of rows deleted
-    """
-    if not schema.supports_run_delete:
-        raise ValueError(f"Table {schema.name} does not support run-based deletion")
-
-    sql = f"DELETE FROM {schema.name} WHERE evidence_id = ? AND run_id = ?"
-    params: List[Any] = [evidence_id, run_id]
-    if discovered_by is not None:
-        if "discovered_by" not in {column.name for column in schema.columns}:
-            raise ValueError(f"Table {schema.name} has no discovered_by column")
-        names = list(discovered_by)
-        if not names:
-            return 0
-        condition, condition_params = discovered_by_condition(names)
-        sql += condition
-        params.extend(condition_params)
-
-    # rowcount excludes rows changed by triggers (e.g. URL search index, #62).
-    if commit:
-        with conn:
-            cursor = conn.execute(sql, params)
-    else:
-        cursor = conn.execute(sql, params)
-    return cursor.rowcount
 
 
 def delete_by_evidence(

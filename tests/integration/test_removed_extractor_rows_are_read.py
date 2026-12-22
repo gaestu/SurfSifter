@@ -24,7 +24,6 @@ from core.database.helpers import (
 )
 from core.database.helpers.process_log import get_tool_call_rows
 from core.export import ExportOptions, create_export_package
-from core.extraction_orchestrator import EXTRACTOR_TOOL_REQUIREMENTS
 from core.extractor_sections import EXTRACTOR_SECTIONS
 from core.image_paths import resolve_case_image_path
 from core.import_case import ImportOptions, import_case
@@ -65,7 +64,9 @@ def test_no_extractor_section_or_tool_requirement_names_a_removed_extractor():
 
     assert set(REMOVED).isdisjoint(registry.list_names())
     assert all(registry.get(name) is None for name in REMOVED)
-    assert set(REMOVED).isdisjoint(EXTRACTOR_TOOL_REQUIREMENTS)
+    tools = {tool for name in registry.list_names() for tool in registry.get(name).metadata.requires_tools}
+    assert "swiftbeaver" in tools
+    assert {"foremost", "scalpel"}.isdisjoint(tools)
     for section in EXTRACTOR_SECTIONS:
         assert set(REMOVED).isdisjoint(section["extractors"]), section["name"]
     # No section is left without an extractor

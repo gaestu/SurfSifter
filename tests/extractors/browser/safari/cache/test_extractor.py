@@ -148,7 +148,7 @@ def test_full_extraction_ingestion_flow(case_context, tmp_path: Path) -> None:
             case_context.evidence_id,
             {},
             _Callbacks(),
-        )
+        ).counts
         assert stats["entries_parsed"] >= 1
         assert stats["urls_inserted"] >= 1
     finally:

@@ -355,8 +355,8 @@ def test_process_image_worker_decompression_bomb_skips(temp_images, monkeypatch)
     assert result.md5 is None  # hashing should be skipped on bomb
 
 
-def test_exif_helpers_handle_decompression_bomb(monkeypatch, tmp_path):
-    """EXIF and thumbnail helpers should swallow DecompressionBombError (generate_thumbnail stays for Firefox Favicons)."""
+def test_exif_helper_handles_decompression_bomb(monkeypatch, tmp_path):
+    """The EXIF helper should swallow DecompressionBombError."""
     from extractors._shared.carving import exif as exif_mod
     bomb_path = tmp_path / "bomb.jpg"
     bomb_path.write_bytes(b"fake")
@@ -371,7 +371,6 @@ def test_exif_helpers_handle_decompression_bomb(monkeypatch, tmp_path):
     monkeypatch.setattr(exif_mod, "open_picture", lambda path: BombCtx())
 
     assert exif_mod.extract_exif(bomb_path) == {}
-    assert exif_mod.generate_thumbnail(bomb_path, tmp_path / "out.jpg") is None
 
 
 def test_parallel_processor_progress_logging(temp_images, caplog):

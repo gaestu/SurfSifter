@@ -24,7 +24,7 @@ from PySide6.QtCore import Qt, Slot
 from PySide6.QtGui import QFont
 from app.common.gui_text import PlainLabel, RichLabel, markup, plain_text
 
-from core.statistics_collector import StatisticsCollector, ExtractorRunStats
+from core.statistics_collector import FAILED_STATUSES, ExtractorRunStats, StatisticsCollector
 from core.logging import get_logger
 
 LOGGER = get_logger("app.features.audit.statistics")
@@ -81,6 +81,11 @@ class StatisticCard(QFrame):
         self._stats_layout.setSpacing(4)
         layout.addWidget(self._stats_widget)
 
+    @staticmethod
+    def _shown_status(status: str) -> str:
+        """One word for a run or phase that failed: "error" and "failed" are both stored (#189)."""
+        return "failed" if status in FAILED_STATUSES else str(status)
+
     def set_stats(self, stats: ExtractorRunStats) -> None:
         """Update card with extractor statistics."""
         # Name - convert snake_case to Title Case
@@ -96,14 +101,15 @@ class StatisticCard(QFrame):
             "cancelled": ("#eceff1", "#546e7a"),
             "skipped": ("#e3f2fd", "#1565c0"),  # Blue - no artifacts found
         }
-        bg, fg = status_colors.get(stats.status, ("#eceff1", "#546e7a"))
-        self._status_label.setText(stats.status.upper())
+        status = self._shown_status(stats.status)
+        bg, fg = status_colors.get(status, ("#eceff1", "#546e7a"))
+        self._status_label.setText(status.upper())
         self._status_label.setStyleSheet(
             f"background-color: {bg}; color: {fg}; padding: 2px 8px; border-radius: 4px;"
         )
         # The badge shows the combined outcome; the tooltip shows each phase.
         phases = [
-            f"{label}: {value}"
+            f"{label}: {self._shown_status(value)}"
             for label, value in (
                 ("Extraction", stats.extraction_status),
                 ("Ingestion", stats.ingestion_status),

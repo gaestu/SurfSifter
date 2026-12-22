@@ -145,6 +145,7 @@ class AvailableDownloadsPanel(QWidget):
         self.table.setColumnWidth(4, 100)
         self.table.setColumnWidth(5, 80)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
         layout.addWidget(self.table, 1)

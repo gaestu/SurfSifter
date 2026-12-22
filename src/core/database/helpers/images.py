@@ -11,7 +11,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, OrderColumn, TABLE_SCHEMAS
-from .generic import delete_by_run, discovered_by_condition, get_count, get_rows, insert_row, insert_rows
+from .generic import get_count, get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_image",
@@ -24,7 +24,6 @@ __all__ = [
     "count_images_without_phash",
     "list_images_without_phash",
     "set_missing_image_phash",
-    "delete_images_by_run",
     "update_image_tags",
     "update_image_notes",
     # Image discoveries
@@ -33,7 +32,6 @@ __all__ = [
     "insert_image_with_discovery",
     "get_image_sources",
     "get_image_fs_path",
-    "delete_discoveries_by_run",
 ]
 
 
@@ -344,18 +342,6 @@ def set_missing_image_phash(
     return cursor.rowcount > 0
 
 
-def delete_images_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """
-    Delete images from a specific extraction run.
-
-    Used for idempotent re-ingestion.
-
-    Returns:
-        Number of rows deleted
-    """
-    return delete_by_run(conn, TABLE_SCHEMAS["images"], evidence_id, run_id)
-
-
 def update_image_tags(conn: sqlite3.Connection, image_id: int, tags: str) -> None:
     """
     Update tags for an image.
@@ -578,15 +564,6 @@ def get_image_fs_path(
     return row[0] if row else None
 
 
-def delete_discoveries_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete image discoveries from a specific run."""
-    cursor = conn.execute(
-        "DELETE FROM image_discoveries WHERE evidence_id = ? AND run_id = ?",
-        (evidence_id, run_id),
-    )
-    return cursor.rowcount
-
-
 # =============================================================================
 # Helper functions for image discovery
 # =============================================================================
@@ -763,37 +740,3 @@ def get_image_fs_path(
     )
     row = cursor.fetchone()
     return row[0] if row else None
-
-
-def delete_discoveries_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    discovered_by: Optional[Iterable[str]] = None,
-) -> int:
-    """
-    Delete discovery records for a specific run (cleanup before re-ingest).
-
-    Args:
-        conn: Database connection
-        evidence_id: Evidence ID
-        run_id: Run ID to delete
-        discovered_by: Only delete rows written by these extractors when the
-            run ID can be shared (#132); see ``discovered_by_condition``. An
-            empty iterable deletes nothing.
-
-    Returns:
-        Number of rows deleted
-    """
-    sql = "DELETE FROM image_discoveries WHERE evidence_id = ? AND run_id = ?"
-    params: List[Any] = [evidence_id, run_id]
-    if discovered_by is not None:
-        names = list(discovered_by)
-        if not names:
-            return 0
-        condition, condition_params = discovered_by_condition(names)
-        sql += condition
-        params.extend(condition_params)
-    cursor = conn.execute(sql, params)
-    return cursor.rowcount

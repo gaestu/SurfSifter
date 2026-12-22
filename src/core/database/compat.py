@@ -28,9 +28,7 @@ from .helpers.extensions import (
     insert_extensions,
     get_extensions,
     get_extension_stats,
-    delete_extensions_by_run,
 )
-from .helpers.jump_lists import delete_jump_list_by_run
 from .helpers.permissions import insert_permissions, get_permissions
 from .helpers.storage import (
     insert_local_storage,
@@ -39,7 +37,6 @@ from .helpers.storage import (
     insert_session_storages,
     insert_indexeddb_database,
     insert_indexeddb_entry,
-    delete_indexeddb_entries_by_run,
 )
 
 # Artifacts aliases
@@ -60,15 +57,11 @@ get_autofill = get_autofill_entries
 insert_site_permissions = insert_permissions
 get_site_permissions = get_permissions
 
-# Jump lists alias
-delete_jump_lists_by_run = delete_jump_list_by_run
-
 # Extensions aliases
 insert_browser_extension_row = insert_extension
 insert_browser_extensions = insert_extensions
 get_browser_extensions = get_extensions
 get_browser_extension_stats = get_extension_stats
-delete_browser_extensions_by_run = delete_extensions_by_run
 
 # Storage aliases
 insert_local_storage_row = insert_local_storage
@@ -77,7 +70,6 @@ insert_session_storage_row = insert_session_storage
 insert_session_storage_rows = insert_session_storages
 insert_indexeddb_database_row = insert_indexeddb_database
 insert_indexeddb_entry_row = insert_indexeddb_entry
-delete_indexeddb_by_run = delete_indexeddb_entries_by_run
 
 __all__ = [
     "insert_bitcoin_addresses",
@@ -92,18 +84,15 @@ __all__ = [
     "get_autofill",
     "insert_site_permissions",
     "get_site_permissions",
-    "delete_jump_lists_by_run",
     "insert_browser_extension_row",
     "insert_browser_extensions",
     "get_browser_extensions",
     "get_browser_extension_stats",
-    "delete_browser_extensions_by_run",
     "insert_local_storage_row",
     "insert_local_storage_rows",
     "insert_session_storage_row",
     "insert_session_storage_rows",
     "insert_indexeddb_database_row",
     "insert_indexeddb_entry_row",
-    "delete_indexeddb_by_run",
 ]
 

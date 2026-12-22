@@ -153,12 +153,16 @@ def test_a_failed_audit_write_inside_an_ingestion_is_reported(conn, monkeypatch)
     assert _urls(conn) == ["https://kept.example/"]
 
 
+COPIED = {"files": [{"extracted_path": "History", "logical_path": "Users/a/History", "size_bytes": 10}]}
+
+
 def test_a_failed_audit_write_in_an_extraction_stays_a_warning(conn, monkeypatch):
+    """Browser extractors record their files in the extraction, the carvers in the ingestion."""
     monkeypatch.setattr(extracted_files_audit, "insert_extracted_files_batch", _failing_batch)
     callbacks = MagicMock()
 
-    count = extracted_files_audit.record_carved_files(
-        conn, EVIDENCE_ID, "run", "foremost_carver", "1.0", CARVED, callbacks,
+    count = extracted_files_audit.record_browser_files(
+        conn, EVIDENCE_ID, "run", "chromium_history", "1.0", COPIED, callbacks,
     )
 
     assert count == 0

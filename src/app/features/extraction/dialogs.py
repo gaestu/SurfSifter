@@ -374,7 +374,10 @@ class ExtractAndIngestDialog(QDialog):
         right_layout.addWidget(self.overwrite_radio)
 
         self.skip_radio = QRadioButton("Skip if data exists")
-        self.skip_radio.setToolTip("Skip ingestion for extractors with existing data")
+        self.skip_radio.setToolTip(
+            "No ingestion for an extractor that has rows of its own in the evidence database already.\n"
+            "An extractor that has any row is left out as a whole, also when its settings changed."
+        )
         self.mode_group.addButton(self.skip_radio, 2)
         right_layout.addWidget(self.skip_radio)
 

@@ -42,6 +42,7 @@ class SystemDpapiDecryptExtractor(BaseExtractor):
     has_configuration = True
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
+    ingestion_completes_other_rows = True
     ingestion_tables = (
         "chromium_app_keys",
         "decrypt_audit",

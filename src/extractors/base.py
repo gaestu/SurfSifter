@@ -122,6 +122,11 @@ class BaseExtractor(ABC):
     # a tag on a replaced row looks for the equal new row.
     ingestion_not_compared: dict = {}
 
+    # Whether the ingestion also writes into rows of other extractors (DPAPI
+    # Decrypt: the decrypted values of cookies and passwords). "Skip if
+    # exists" never leaves it out: there can be new rows to complete.
+    ingestion_completes_other_rows: bool = False
+
     def ingestion_tables_for(self, config: Dict[str, Any]) -> tuple:
         """The tables one ingestion writes, given its configuration.
 
@@ -157,17 +162,6 @@ class BaseExtractor(ABC):
             ExtractorMetadata describing this module
         """
         pass
-
-    @property
-    def downstream_extractors(self) -> List[str]:
-        """
-        Return list of extractor names whose ingestion should be triggered
-        after this extractor's extraction succeeds.
-
-        Override in extractors that produce output consumed by ingest-only extractors.
-        Default returns empty list (no downstream dependencies).
-        """
-        return []
 
     @abstractmethod
     def can_run_extraction(self, evidence_fs) -> tuple[bool, str]:

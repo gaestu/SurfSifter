@@ -13,27 +13,23 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows, insert_row, insert_rows
+from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
     # Media playback
     "insert_media_playback",
     "insert_media_playbacks",
     "get_media_playback",
-    "delete_media_playback_by_run",
     # Media sessions
     "insert_media_session",
     "insert_media_sessions",
     "get_media_sessions",
-    "delete_media_sessions_by_run",
     # Media origins
     "insert_media_origin",
     "insert_media_origins",
     "get_media_origins",
-    "delete_media_origins_by_run",
-    # Stats and combined delete
+    # Stats
     "get_media_stats",
-    "delete_media_by_run",
 ]
 
 
@@ -129,11 +125,6 @@ def get_media_playback(
     )
 
 
-def delete_media_playback_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete media playback entries from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["media_playback"], evidence_id, run_id)
-
-
 # ============================================================================
 # Media Sessions
 # ============================================================================
@@ -225,11 +216,6 @@ def get_media_sessions(
     )
 
 
-def delete_media_sessions_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete media session entries from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["media_sessions"], evidence_id, run_id)
-
-
 def get_media_stats(conn: sqlite3.Connection, evidence_id: int) -> Dict[str, Any]:
     """Get media history statistics for an evidence."""
     # Total watch time
@@ -270,22 +256,6 @@ def get_media_stats(conn: sqlite3.Connection, evidence_id: int) -> Dict[str, Any
         "video_count": video_count,
         "audio_only_count": audio_only_count,
     }
-
-
-def delete_media_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete media history from a specific extraction run."""
-    total = 0
-    for table in ("media_playback", "media_sessions", "media_origins"):
-        try:
-            cursor = conn.execute(
-                f"DELETE FROM {table} WHERE evidence_id = ? AND run_id = ?",
-                (evidence_id, run_id),
-            )
-            total += cursor.rowcount
-        except sqlite3.OperationalError:
-            # Table may not exist in older databases
-            pass
-    return total
 
 
 # ============================================================================
@@ -408,12 +378,3 @@ def get_media_origins(
     ).fetchall()
 
     return [dict(row) for row in rows]
-
-
-def delete_media_origins_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete media origin entries from a specific run."""
-    cursor = conn.execute(
-        "DELETE FROM media_origins WHERE evidence_id = ? AND run_id = ?",
-        (evidence_id, run_id),
-    )
-    return cursor.rowcount

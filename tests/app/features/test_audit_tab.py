@@ -497,3 +497,39 @@ class TestStatisticCardPhases:
         card = self._card(qtbot)
 
         assert card._status_label.toolTip() == ""
+
+    @pytest.mark.parametrize("stored", ["failed", "error"])
+    def test_both_stored_words_for_a_failure_show_a_red_failed(self, qtbot, stored):
+        """Statistics stored ``failed`` up to v0.5.1-beta and store ``error`` since (#189)."""
+        from app.features.audit.statistics_subtab import StatisticCard
+        from core.statistics_collector import ExtractorRunStats
+
+        card = StatisticCard()
+        qtbot.addWidget(card)
+        card.set_stats(ExtractorRunStats(
+            evidence_id=1, evidence_label="test", extractor_name="chromium_history", run_id="r1",
+            status=stored, extraction_status="success", ingestion_status=stored,
+        ))
+
+        assert card._status_label.text() == "FAILED"
+        assert "#c62828" in card._status_label.styleSheet()
+        assert card._status_label.toolTip() == "Extraction: success\nIngestion: failed"
+
+
+def test_download_audit_tls_column(db_manager):
+    """The text of the state and the tooltip of the header are those of the Downloads feature (#201)."""
+    from app.common.tls_state import TLS_COLUMN_TOOLTIP, tls_state_text
+    from app.features.audit.models.download_audit_model import DownloadAuditTableModel
+
+    model = DownloadAuditTableModel(db_manager, 1, "test")
+    model._rows = [{"tls_verified": value} for value in (1, 0, None)]
+
+    assert model.HEADERS[model.COL_TLS] == "TLS"
+    assert [model.data(model.index(row, model.COL_TLS)) for row in range(3)] == [
+        tls_state_text(1), tls_state_text(0), tls_state_text(None),
+    ] == ["verified", "not verified", "–"]
+    tooltips = [
+        model.headerData(column, Qt.Horizontal, Qt.ToolTipRole) for column in range(model.columnCount())
+    ]
+    assert [text for text in tooltips if text] == [TLS_COLUMN_TOOLTIP]
+    assert tooltips[model.COL_TLS] == TLS_COLUMN_TOOLTIP

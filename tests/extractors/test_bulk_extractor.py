@@ -388,7 +388,7 @@ class TestBulkExtractorIngestion:
                 evidence_id=1,
                 config=config,
                 callbacks=callbacks
-            )
+            ).counts
 
             # Verify results
             assert "url" in results
@@ -469,7 +469,7 @@ class TestBulkExtractorIngestion:
                 evidence_id=1,
                 config=config,
                 callbacks=callbacks
-            )
+            ).counts
 
             # Verify results
             assert results["url"] == 2
@@ -542,7 +542,7 @@ class TestBulkExtractorIngestion:
                 evidence_id=1,
                 config=config,
                 callbacks=callbacks
-            )
+            ).counts
 
             # Should have imported some URLs but not all
             assert results["url"] < 10000
@@ -585,7 +585,7 @@ class TestBulkExtractorIngestion:
                 evidence_id=1,
                 config=config,
                 callbacks=callbacks
-            )
+            ).counts
 
             # Should return count of imported URLs
             assert "url" in results
@@ -638,7 +638,7 @@ class TestBulkExtractorIngestion:
                 config=config,
                 callbacks=callbacks
             )
-            assert results["url"] == 2
+            assert results.counts["url"] == 2
 
             results = extractor.run_ingestion(
                 output_dir=output_dir,
@@ -648,7 +648,7 @@ class TestBulkExtractorIngestion:
                 callbacks=callbacks
             )
             assert results.status == "success"
-            assert results["url"] == 2
+            assert results.counts["url"] == 2
 
             # The two URLs of the latest ingestion, once
             cursor = conn.cursor()
@@ -817,7 +817,7 @@ class TestBulkExtractorUnifiedImageIngestion:
                 evidence_id=1,
                 config=config,
                 callbacks=callbacks
-            )
+            ).counts
 
             # Should only have 2 phases
             assert any("Phase 1/2" in s for s in step_calls), f"Phase 1/2 not found in {step_calls}"
@@ -862,7 +862,7 @@ class TestBulkExtractorUnifiedImageIngestion:
                 evidence_id=1,
                 config=config,
                 callbacks=callbacks
-            )
+            ).counts
 
             # URLs should be ingested
             assert results["url"] == 1

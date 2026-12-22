@@ -5,7 +5,6 @@ from pathlib import Path
 
 from core.database import EVIDENCE_MIGRATIONS_DIR, migrate
 from core.database.helpers.os_indicators import (
-    delete_os_indicators_by_run,
     get_os_indicators,
     insert_os_indicators,
 )
@@ -273,13 +272,3 @@ def test_get_os_indicators_returns_the_partition(evidence_db, case_context) -> N
     assert sorted((row["partition_index"] for row in rows), key=lambda value: (value is None, value)) == [
         1, 2, None,
     ]
-
-
-def test_delete_by_run_removes_the_rows_of_every_partition(evidence_db, case_context) -> None:
-    evidence_id = case_context.evidence_id
-    insert_os_indicators(evidence_db, evidence_id, [_record(1), _record(2), _record(2, run_id="r2")])
-
-    deleted = delete_os_indicators_by_run(evidence_db, evidence_id, "r1")
-
-    assert deleted == 2
-    assert _partitions(evidence_db) == [("Windows 10 Pro", 2, "r2")]

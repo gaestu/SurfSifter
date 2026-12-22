@@ -11,7 +11,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_distinct_values, get_rows, insert_row, insert_rows
+from .generic import get_distinct_values, get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_cookie_row",
@@ -20,7 +20,6 @@ __all__ = [
     "get_cookie_domains",
     "get_cookie_by_id",
     "get_distinct_cookie_browsers",
-    "delete_cookies_by_run",
 ]
 
 
@@ -239,24 +238,3 @@ def get_distinct_cookie_browsers(conn: sqlite3.Connection, evidence_id: int) -> 
         Sorted list of browser names
     """
     return get_distinct_values(conn, TABLE_SCHEMAS["cookies"], evidence_id, "browser")
-
-
-def delete_cookies_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-    *,
-    discovered_by: Optional[Iterable[str]] = None,
-) -> int:
-    """
-    Delete cookies from a specific extraction run.
-
-    Used for idempotent re-ingestion. ``discovered_by`` limits the delete to
-    the rows of these extractors when the run ID can be shared (#132).
-
-    Returns:
-        Number of rows deleted
-    """
-    return delete_by_run(
-        conn, TABLE_SCHEMAS["cookies"], evidence_id, run_id, discovered_by=discovered_by
-    )

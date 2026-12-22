@@ -127,30 +127,6 @@ def delete_extractor_statistics_by_evidence(
     return cursor.rowcount
 
 
-def delete_extractor_statistics_by_run(
-    db_manager,
-    evidence_id: int,
-    evidence_label: str,
-    extractor_name: str
-) -> int:
-    """Delete statistics for a specific extractor. Returns count deleted."""
-    conn = db_manager.get_evidence_conn(evidence_id, evidence_label)
-
-    # Check if table exists
-    tables = {row[0] for row in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'"
-    )}
-    if "extractor_statistics" not in tables:
-        return 0
-
-    cursor = conn.execute("""
-        DELETE FROM extractor_statistics
-        WHERE evidence_id = ? AND extractor_name = ?
-    """, (evidence_id, extractor_name))
-    conn.commit()
-    return cursor.rowcount
-
-
 def get_extractor_statistics_by_name(
     db_manager,
     evidence_id: int,

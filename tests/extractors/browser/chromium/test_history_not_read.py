@@ -492,7 +492,7 @@ def test_a_history_whose_visits_cannot_be_read_is_reported_and_keeps_its_search_
 
     # Not a plain success: the frame and the statistics say partial
     assert result.status == "partial"
-    assert result["failed_files"] == 1
+    assert result.counts["failed_files"] == 1
     assert _statistics_status(case_context) == "partial"
     # One warning in processing.log and one in the log of the run, each with
     # the file in the evidence, its copy and the error
@@ -593,7 +593,7 @@ def test_a_run_whose_only_file_gives_nothing_ends_error_over_earlier_rows(
     result, _run_log = _ingest(output_dir, evidence_db, case_context, statistics)
 
     assert result.status == "error"
-    assert _statistics_status(case_context) == "failed"
+    assert _statistics_status(case_context) == "error"
     after = {
         table: _rows(evidence_db, f"SELECT * FROM {table} ORDER BY id")
         for table in ("browser_history", "browser_search_terms", "urls", "browser_cache_inventory")
@@ -615,7 +615,7 @@ def test_an_empty_history_gives_no_warning_and_ends_as_a_success(
         result, run_log = _ingest(output_dir, evidence_db, case_context, statistics)
 
     assert result.status == "success"
-    assert result["failed_files"] == 0
+    assert result.counts["failed_files"] == 0
     assert _statistics_status(case_context) == "success"
     assert _warnings(caplog) == []
     assert run_log.warnings() == []
@@ -642,7 +642,7 @@ def test_one_damaged_history_does_not_cost_the_visits_of_the_others(
         result, _run_log = _ingest(output_dir, evidence_db, case_context, statistics)
 
     assert result.status == "partial"
-    assert result["failed_files"] == 1
+    assert result.counts["failed_files"] == 1
     assert sorted(_rows(evidence_db, "SELECT url FROM browser_history")) == sorted(
         [(url,) for url in URLS] + [("https://d.example/",)]
     )
@@ -738,7 +738,7 @@ def test_a_damaged_context_annotations_does_not_count_the_file_as_failed(
         result, run_log = _ingest(output_dir, evidence_db, case_context, statistics)
 
     assert result.status == "success"
-    assert result["failed_files"] == 0
+    assert result.counts["failed_files"] == 0
     assert _inventory(evidence_db) == {logical: ("ok", None)}
     assert run_log.warnings() == []
     [warning] = _warnings(caplog)

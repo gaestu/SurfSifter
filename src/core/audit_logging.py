@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .ingestion_status import IngestionStatus
 from .logging import KeepAllRotatingFileHandler, OneLineFormatter, get_logger
 
 LOGGER = get_logger("core.audit_logging")
@@ -954,7 +955,7 @@ class EvidenceLogger:
         elapsed_sec: float,
         process_log_id: Optional[int] = None,
         *,
-        status: Optional[str] = None,
+        status: Optional[IngestionStatus] = None,
         reason: Optional[str] = None,
     ):
         """
@@ -971,8 +972,7 @@ class EvidenceLogger:
             process_log_id: The row of this step, from
                 ``log_extraction_start``. Without it no row is written: a
                 row of another step is never completed here.
-            status: How the ingestion ended (``success``, ``partial``,
-                ``error``, ``cancelled``). The exit code of the row is 0
+            status: How the ingestion ended (``IngestionStatus``). The exit code of the row is 0
                 for an ingestion that was kept (``success``, ``partial``),
                 else 1. Without a status the exit code follows ``errors``.
             reason: Why it ended ``error``, or what a ``partial`` ingestion
@@ -987,11 +987,11 @@ class EvidenceLogger:
                 extra=extra
             )
         else:
-            exit_code = 0 if status in ("success", "partial") else 1
+            exit_code = 0 if IngestionStatus(status).kept else 1
             # Without the reason: an error or a missing file is in the log
             # already, reported when it happened
-            log = self._logger.info if status == "success" else (
-                self._logger.error if status == "error" else self._logger.warning
+            log = self._logger.info if status == IngestionStatus.SUCCESS else (
+                self._logger.error if status == IngestionStatus.ERROR else self._logger.warning
             )
             log(
                 f"Ingestion {status}: run_id={run_id}, {records_ingested} records ingested, "

@@ -168,7 +168,7 @@ class TestSameExtensionOnTwoPartitions:
         result = ChromiumExtensionsExtractor().run_ingestion(
             output_dir, evidence_db, case_context.evidence_id,
             _config(evidence_db, case_context), mock_callbacks(),
-        )
+        ).counts
 
         assert result["extensions"] == 2
         rows = evidence_db.execute(
@@ -353,7 +353,7 @@ def test_ingestion_keeps_records_that_differ_by_partition_only(tmp_path, evidenc
     result = ChromiumExtensionsExtractor().run_ingestion(
         output_dir, evidence_db, case_context.evidence_id,
         _config(evidence_db, case_context), mock_callbacks(),
-    )
+    ).counts
 
     assert result["extensions"] == 2
     partitions = [

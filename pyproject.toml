@@ -27,6 +27,8 @@ rich = "^13.7.0"
 libewf-python = ">=20240506"
 attrs = "^23.2.0"
 requests = "^2.31.0"
+# Imported directly (retry and TLS handling of the downloads)
+urllib3 = ">=2,<3"
 typing-extensions = "^4.9.0"
 Jinja2 = "^3.1.2"
 chardet = "^5.2.0"

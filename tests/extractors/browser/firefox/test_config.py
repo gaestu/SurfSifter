@@ -202,7 +202,7 @@ class TestIngestion:
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest))
 
-        result = extractor.run_ingestion(tmp_path, evidence_db, 1, {}, mock_callbacks)
+        result = extractor.run_ingestion(tmp_path, evidence_db, 1, {}, mock_callbacks).counts
 
         assert result["config_records"] == 4
         rows = get_browser_configs(evidence_db, 1, run_id="run_firefox_config_1", limit=100)
@@ -256,7 +256,7 @@ class TestIngestion:
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest))
 
-        result = extractor.run_ingestion(tmp_path, evidence_db, 1, {}, mock_callbacks)
+        result = extractor.run_ingestion(tmp_path, evidence_db, 1, {}, mock_callbacks).counts
 
         assert result["config_records"] == 1
         tor_rows = get_browser_configs(evidence_db, 1, run_id="tor_run_existing", limit=10)
@@ -284,7 +284,7 @@ class TestIngestion:
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest))
 
-        result = extractor.run_ingestion(tmp_path, evidence_db, 1, {}, mock_callbacks)
+        result = extractor.run_ingestion(tmp_path, evidence_db, 1, {}, mock_callbacks).counts
 
         assert result == {"records": 0, "config_records": 0}
         warning_type = evidence_db.execute(

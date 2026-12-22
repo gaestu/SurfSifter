@@ -367,7 +367,7 @@ def test_leftover_csv_is_not_ingested(extractor, case_context, evidence_db, tmp_
 
     returned = extractor.run_ingestion(
         output_dir, evidence_db, case_context.evidence_id, {}, callbacks
-    )
+    ).counts
 
     assert returned == {}
     assert file_list_rows(evidence_db) == []

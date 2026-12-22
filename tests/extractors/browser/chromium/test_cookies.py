@@ -466,7 +466,7 @@ class TestIngestionPartition:
             partition_index=partition_index,
         )
 
-        result = self.ingest(output_dir, [entry], evidence_db, case_context)
+        result = self.ingest(output_dir, [entry], evidence_db, case_context).counts
 
         assert result == {"cookies": 2, "encrypted": 2, "failed_files": 0}
         assert self.rows(evidence_db) == [
@@ -480,7 +480,7 @@ class TestIngestionPartition:
         entry = self.manifest_entry(output_dir, "chrome_Cookies", ["first"])
         assert "partition_index" not in entry
 
-        result = self.ingest(output_dir, [entry], evidence_db, case_context)
+        result = self.ingest(output_dir, [entry], evidence_db, case_context).counts
 
         assert result["cookies"] == 1
         assert self.rows(evidence_db) == [("first", None, self.SOURCE, 1)]

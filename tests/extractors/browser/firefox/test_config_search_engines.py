@@ -297,7 +297,7 @@ def test_run_over_all_partitions(run):
 
     result, manifest, callbacks = run.run()
 
-    assert result["config_records"] == 4
+    assert result.counts["config_records"] == 4
     callbacks.on_error.assert_not_called()
     copies = {item["logical_path"]: item["extracted_path"] for item in manifest["files"]}
     assert set(copies) == {f"/{PATH}", f"/{PATH.replace('search.json.mozlz4', 'prefs.js')}", f"/{linux}"}
@@ -332,7 +332,7 @@ def test_damaged_file_is_reported_and_the_others_are_read(run):
 
     result, _, callbacks = run.run()
 
-    assert result["config_records"] == 1
+    assert result.counts["config_records"] == 1
     callbacks.on_error.assert_called_once()
     assert [tuple(row) for row in run.conn.execute(
         "SELECT warning_type, artifact_type, source_file FROM extraction_warnings"
@@ -346,6 +346,6 @@ def test_name_that_sqlite_cannot_store(run):
     text = b'{"version": 14, "metaData": {}, "engines": [{"_name": "a\\ud800b", "_loadPath": "[user]\\udfff"}]}'
     run.add(PATH, mozlz4(text))
     result, _, _ = run.run()
-    assert result["config_records"] == 2
+    assert result.counts["config_records"] == 2
     rows = get_browser_configs(run.conn, run.evidence_id, config_key="search_engine_added")
     assert rows[0]["config_value"] == "a?b"

@@ -23,12 +23,10 @@ __all__ = [
     "get_browser_configs",
     "get_browser_config_keys",
     "get_browser_config_filter_values",
-    "delete_browser_config_by_run",
     # Tor state
     "insert_tor_state",
     "insert_tor_states",
     "get_tor_states",
-    "delete_tor_state_by_run",
 ]
 
 
@@ -297,25 +295,6 @@ def get_browser_config_keys(
     return [row[0] for row in cursor.fetchall()]
 
 
-def delete_browser_config_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-) -> int:
-    """
-    Delete browser config entries for a specific run.
-
-    Returns:
-        Number of rows deleted
-    """
-    cursor = conn.cursor()
-    cursor.execute(
-        "DELETE FROM browser_config WHERE evidence_id = ? AND run_id = ?",
-        (evidence_id, run_id),
-    )
-    return cursor.rowcount
-
-
 # ============================================================================
 # Tor State
 # ============================================================================
@@ -447,22 +426,3 @@ def get_tor_states(
     cursor.execute(query, params)
 
     return [dict(row) for row in cursor.fetchall()]
-
-
-def delete_tor_state_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-) -> int:
-    """
-    Delete Tor state entries for a specific run.
-
-    Returns:
-        Number of rows deleted
-    """
-    cursor = conn.cursor()
-    cursor.execute(
-        "DELETE FROM tor_state WHERE evidence_id = ? AND run_id = ?",
-        (evidence_id, run_id),
-    )
-    return cursor.rowcount

@@ -10,14 +10,13 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_distinct_values, get_rows, insert_row, insert_rows
+from .generic import get_distinct_values, get_rows, insert_row, insert_rows
 
 __all__ = [
     "insert_autofill_iban",
     "insert_autofill_ibans",
     "get_autofill_ibans",
     "get_distinct_autofill_iban_browsers",
-    "delete_autofill_ibans_by_run",
 ]
 
 
@@ -126,12 +125,3 @@ def get_distinct_autofill_iban_browsers(
         evidence_id,
         "browser",
     )
-
-
-def delete_autofill_ibans_by_run(
-    conn: sqlite3.Connection,
-    evidence_id: int,
-    run_id: str,
-) -> int:
-    """Delete autofill IBAN entries from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["autofill_ibans"], evidence_id, run_id)

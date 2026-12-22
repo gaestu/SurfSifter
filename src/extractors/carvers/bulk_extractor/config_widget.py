@@ -5,7 +5,10 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QRadioButton, QButtonGroup
 )
 from PySide6.QtCore import Signal
+from extractors._shared.carving import defaults as carver_defaults
 from extractors._shared.gui_text import PlainLabel, plain_text
+
+from . import defaults
 
 
 class BulkExtractorConfigWidget(QWidget):
@@ -34,17 +37,17 @@ class BulkExtractorConfigWidget(QWidget):
         scanner_layout = QVBoxLayout()
 
         self.email_scanner_cb = QCheckBox("email (URLs, emails, domains)")
-        self.email_scanner_cb.setChecked(True)
+        self.email_scanner_cb.setChecked("email" in defaults.SCANNERS)
         self.email_scanner_cb.setToolTip("Extract URLs, email addresses, and domains")
         scanner_layout.addWidget(self.email_scanner_cb)
 
         self.accts_scanner_cb = QCheckBox("accts (Phone numbers, credit cards)")
-        self.accts_scanner_cb.setChecked(True)
+        self.accts_scanner_cb.setChecked("accts" in defaults.SCANNERS)
         self.accts_scanner_cb.setToolTip("Extract telephone numbers and credit card numbers")
         scanner_layout.addWidget(self.accts_scanner_cb)
 
         self.images_scanner_cb = QCheckBox("Carve images (jpeg_carve)")
-        self.images_scanner_cb.setChecked(True)
+        self.images_scanner_cb.setChecked(defaults.CARVE_IMAGES)
         self.images_scanner_cb.setToolTip("Enable bulk_extractor jpeg_carve scanner to carve images (outputs jpeg_carved/)")
         scanner_layout.addWidget(self.images_scanner_cb)
 
@@ -64,12 +67,10 @@ class BulkExtractorConfigWidget(QWidget):
         self.thread_spinner = QSpinBox()
         self.thread_spinner.setMinimum(1)
         self.thread_spinner.setMaximum(32)
-        import os
-        cpu_count = os.cpu_count() or 4
-        default_threads = max(1, min(cpu_count - 2, 16))
+        default_threads = carver_defaults.thread_count()
         self.thread_spinner.setValue(default_threads)
         self.thread_spinner.setToolTip(
-            plain_text(f"Recommended: {default_threads} (CPU cores: {cpu_count})")
+            plain_text(f"Recommended: {default_threads} (CPU cores: {carver_defaults.cpu_count():d})")
         )
         thread_layout.addWidget(self.thread_spinner)
 
@@ -84,7 +85,6 @@ class BulkExtractorConfigWidget(QWidget):
         self.reuse_button_group = QButtonGroup(self)
 
         self.reuse_radio = QRadioButton("Reuse existing output if available")
-        self.reuse_radio.setChecked(True)
         self.reuse_radio.setToolTip("Skip extraction if output files already exist")
         self.reuse_button_group.addButton(self.reuse_radio, 0)
         reuse_layout.addWidget(self.reuse_radio)
@@ -93,6 +93,8 @@ class BulkExtractorConfigWidget(QWidget):
         self.overwrite_radio.setToolTip("Delete existing output and run extraction again")
         self.reuse_button_group.addButton(self.overwrite_radio, 1)
         reuse_layout.addWidget(self.overwrite_radio)
+        reuse = carver_defaults.OUTPUT_REUSE_POLICY == "reuse"
+        (self.reuse_radio if reuse else self.overwrite_radio).setChecked(True)
 
         reuse_group.setLayout(reuse_layout)
         layout.addWidget(reuse_group)
@@ -130,16 +132,16 @@ class BulkExtractorConfigWidget(QWidget):
 
     def set_config(self, config: dict):
         """Set configuration from dict."""
-        scanners = config.get("scanners", ["email", "accts"])
+        scanners = config.get("scanners", defaults.SCANNERS)
 
         self.email_scanner_cb.setChecked("email" in scanners)
         self.accts_scanner_cb.setChecked("accts" in scanners)
-        self.images_scanner_cb.setChecked(config.get("carve_images", True))
+        self.images_scanner_cb.setChecked(config.get("carve_images", defaults.CARVE_IMAGES))
 
         if "num_threads" in config:
             self.thread_spinner.setValue(config["num_threads"])
 
-        reuse_policy = config.get("output_reuse_policy", "reuse")
+        reuse_policy = config.get("output_reuse_policy", carver_defaults.OUTPUT_REUSE_POLICY)
         if reuse_policy == "reuse":
             self.reuse_radio.setChecked(True)
         else:

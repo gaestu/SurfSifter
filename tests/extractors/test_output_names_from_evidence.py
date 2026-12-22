@@ -783,7 +783,7 @@ class TestFilesystemImagesRun:
 
         result = extractor_registry.get("filesystem_images").run_ingestion(
             output_dir, run_listed.conn, case_context.evidence_id, run_listed.config, mock_callbacks(),
-        )
+        ).counts
 
         assert result["errors"] == 0
         assert result["inserted"] == 2

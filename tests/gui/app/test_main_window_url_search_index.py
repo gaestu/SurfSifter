@@ -137,15 +137,21 @@ def test_export_is_not_started_while_a_build_is_still_finishing(monkeypatch):
     assert events == ["pause a", "warning", "resume a"]
 
 
-@pytest.mark.parametrize("loader", ["_load_existing_evidences", "_load_existing_evidences_lazy"])
-def test_opening_another_case_shuts_down_url_tabs(loader):
+def test_opening_another_case_shuts_down_url_tabs():
     # Every sub-tab of every evidence tab is shut down (issue #63); here
     # each evidence tab holds only its URLs tab.
     events: List[str] = []
     window = _window([FakeUrlsTab(events, "broken"), FakeUrlsTab(events, "b")])
-    if loader == "_load_existing_evidences":
-        MainWindow._load_existing_evidences(window)
-    else:
-        MainWindow._load_existing_evidences_lazy(window, [])
+    MainWindow._load_existing_evidences_lazy(window, [])
     assert events == ["shutdown broken", "shutdown b"]  # one failing tab does not stop the others
     assert window.main_tabs.count() == 1
+
+
+def test_the_label_of_an_evidence_is_read_through_the_manager():
+    """Not with a connection of its own that stays open (issue #201)."""
+    asked: List[int] = []
+    manager = SimpleNamespace(get_evidence_label=lambda evidence_id: asked.append(evidence_id) or "EV")
+
+    assert MainWindow._get_evidence_label(SimpleNamespace(case_data=object(), db_manager=manager), 3) == "EV"
+    assert asked == [3]
+    assert MainWindow._get_evidence_label(SimpleNamespace(case_data=object(), db_manager=None), 3) is None

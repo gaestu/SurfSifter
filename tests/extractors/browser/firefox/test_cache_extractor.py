@@ -801,7 +801,7 @@ class TestIngestionSkipsSupportingFiles:
 
         stats = CacheFirefoxExtractor().run_ingestion(
             tmp_path, evidence_db, case_context.evidence_id, {}, callbacks,
-        )
+        ).counts
 
         assert stats["supporting_files_skipped"] == 2
         assert stats["entries_parsed"] == 0

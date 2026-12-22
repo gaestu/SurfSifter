@@ -7,15 +7,13 @@ from unittest.mock import Mock, patch, MagicMock
 
 from extractors.carvers.swiftbeaver.extractor import (
     SwiftbeaverExtractor,
-    DEFAULT_IMAGE_TYPES,
-    DEFAULT_MIN_SIZE_BYTES,
-    DEFAULT_SCAN_URLS,
     METADATA_DIR,
     CARVED_DIR,
     CARVED_FILES_JSONL,
     STRING_ARTEFACTS_JSONL,
     parse_log_line,
 )
+from extractors.carvers.swiftbeaver import defaults
 
 
 # ---------------------------------------------------------------------------
@@ -910,7 +908,7 @@ class TestRunIngestion:
         with patch("extractors.carvers.swiftbeaver.extractor.StatisticsCollector") as mock_stats:
             mock_stats.instance.return_value = None
 
-            result = extractor.run_ingestion(tmp_path, mock_conn, 1, config, mock_callbacks)
+            result = extractor.run_ingestion(tmp_path, mock_conn, 1, config, mock_callbacks).counts
             assert result == {}
             mock_callbacks.on_error.assert_called_once()
 
@@ -1016,12 +1014,12 @@ class TestRegistryDiscovery:
 
 class TestConstants:
     def test_default_image_types(self):
-        assert "jpeg" in DEFAULT_IMAGE_TYPES
-        assert "png" in DEFAULT_IMAGE_TYPES
-        assert len(DEFAULT_IMAGE_TYPES) == 8
+        assert "jpeg" in defaults.IMAGE_TYPES
+        assert "png" in defaults.IMAGE_TYPES
+        assert len(defaults.IMAGE_TYPES) == 8
 
     def test_default_min_size(self):
-        assert DEFAULT_MIN_SIZE_BYTES == 4096
+        assert defaults.MIN_SIZE_BYTES == 4096
 
     def test_default_scan_urls(self):
-        assert DEFAULT_SCAN_URLS is True
+        assert defaults.SCAN_URLS is True

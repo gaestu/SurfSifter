@@ -75,7 +75,6 @@ class TableSchema:
     sortable_columns: List[str] = field(default_factory=list)
     default_order: List[OrderColumn] = field(default_factory=list)
     filterable_columns: List[FilterColumn] = field(default_factory=list)
-    supports_run_delete: bool = True
     pre_insert_hook: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None
     post_fetch_hook: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None
 

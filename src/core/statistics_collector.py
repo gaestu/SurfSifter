@@ -12,21 +12,26 @@ Initial implementation
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QObject, Signal
 
+from .ingestion_status import IngestionStatus
 from .logging import get_logger
 
 LOGGER = get_logger("core.statistics_collector")
 
 # Run outcomes, grouped for combining the extraction and ingestion outcome
 # of one run (issue #102). Statuses not listed are passed through unchanged.
-SUCCESS_STATUSES = frozenset({"success", "ok", "completed"})
+# "failed" is the word for an ingestion that ended ``error`` in rows stored
+# before #189; extractors also report it for an extraction.
+SUCCESS_STATUSES = frozenset({IngestionStatus.SUCCESS, "ok", "completed"})
 NOTHING_FOUND_STATUSES = frozenset({"skipped", "no_artifacts"})
-DEGRADED_STATUSES = frozenset({"partial", "cancelled", "error", "failed"})
+FAILED_STATUSES = frozenset({IngestionStatus.ERROR, "failed"})
+DEGRADED_STATUSES = FAILED_STATUSES | {IngestionStatus.PARTIAL, IngestionStatus.CANCELLED}
 
 
 def combine_run_status(extraction_status: Optional[str], ingestion_status: str) -> str:
@@ -45,7 +50,7 @@ def combine_run_status(extraction_status: Optional[str], ingestion_status: str) 
     if extraction_status not in DEGRADED_STATUSES:
         return ingestion_status
     if ingestion_status in SUCCESS_STATUSES:
-        return "partial"
+        return IngestionStatus.PARTIAL
     if ingestion_status in NOTHING_FOUND_STATUSES:
         return extraction_status
     return ingestion_status
@@ -72,7 +77,7 @@ class ExtractorRunStats:
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
     duration_seconds: Optional[float] = None
-    status: str = "running"  # running, success, partial, failed, cancelled, skipped
+    status: str = "running"  # running, success, partial, error, cancelled, skipped (failed: see above)
     discovered: Dict[str, int] = field(default_factory=dict)
     ingested: Dict[str, int] = field(default_factory=dict)
     failed: Dict[str, int] = field(default_factory=dict)
@@ -236,6 +241,35 @@ class StatisticsCollector(QObject):
         LOGGER.debug("Started run: evidence=%d, extractor=%s, run_id=%s",
                      evidence_id, extractor_name, run_id)
 
+    def copy_of_run(
+        self, evidence_id: int, evidence_label: str, extractor_name: str
+    ) -> Optional[ExtractorRunStats]:
+        """
+        The statistics of an extractor as they are now, for ``set_run``. None
+        when there are none, or when their run never ended.
+        """
+        stats = self._cache.get(self._cache_key(evidence_id, extractor_name))
+        if stats is None and self._db_manager and evidence_label:
+            from .database import get_extractor_statistics_by_name
+            try:
+                row = get_extractor_statistics_by_name(
+                    self._db_manager, evidence_id, evidence_label, extractor_name
+                )
+                stats = ExtractorRunStats.from_row(row, evidence_label) if row else None
+            except Exception as exc:
+                LOGGER.warning("Failed to load the statistics of %s: %s", extractor_name, exc)
+        return None if stats is None or stats.status == "running" else deepcopy(stats)
+
+    def set_run(self, stats: ExtractorRunStats) -> None:
+        """
+        Set the statistics of an extractor back to a ``copy_of_run``: for a
+        run that reused the output and did not ingest it, after which the
+        database holds what it held before (issue #189).
+        """
+        self._cache[self._cache_key(stats.evidence_id, stats.extractor_name)] = stats
+        self._persist(stats)
+        self.run_finished.emit(stats.evidence_id, stats.extractor_name)
+
     def continue_run(
         self,
         evidence_id: int,
@@ -373,7 +407,8 @@ class StatisticsCollector(QObject):
         continue_run(), or on a run that already finished) records it as the
         ingestion outcome; the status shown is then combined with the
         extraction outcome (see combine_run_status()), so an ingestion cannot
-        turn a partial extraction into ``success``.
+        turn a partial extraction into ``success``. An ingestion reported as
+        ``failed`` is recorded as ``error`` (IngestionStatus).
         """
         key = self._cache_key(evidence_id, extractor_name)
         if key not in self._cache:
@@ -395,6 +430,7 @@ class StatisticsCollector(QObject):
                 # An ingestion that ended before continue_run() wrote
                 # nothing: the counts of an earlier one are not its own.
                 self._reset_counts_for_ingestion(stats)
+            status = IngestionStatus.read(status) or status
             stats.ingestion_status = status
             stats.status = combine_run_status(stats.extraction_status, status)
             if stats.status != status:
@@ -449,7 +485,7 @@ class StatisticsCollector(QObject):
         self,
         evidence_id: int,
         extractor_name: str,
-        status: str,
+        status: IngestionStatus,
         *,
         rolled_back: bool,
     ) -> None:
@@ -459,7 +495,7 @@ class StatisticsCollector(QObject):
         The frame calls this after it committed or rolled back the
         transaction of an ingestion, so what is written here stays.
 
-        - ``rolled_back``: the ingestion changed nothing (``failed`` or
+        - ``rolled_back``: the ingestion changed nothing (``error`` or
           ``cancelled``). Its counts are taken back: ``ingested`` is
           cleared, ``failed`` and ``skipped`` are those of the extraction.
           The rows of an earlier ingestion that stay in the tables are not
@@ -480,7 +516,7 @@ class StatisticsCollector(QObject):
         if rolled_back:
             self._reset_counts_for_ingestion(stats)
         elif stats.ingestion_status != "running" and not (
-            status == "partial" and stats.ingestion_status in SUCCESS_STATUSES
+            status == IngestionStatus.PARTIAL and stats.ingestion_status in SUCCESS_STATUSES
         ):
             # Kept as the extractor finished it; what it wrote inside the
             # transaction is in the database

@@ -80,8 +80,8 @@ NEVER_REPLACED_TABLES = frozenset({
 })
 
 # Tables shared by several extractors that got ``discovered_by`` with
-# migration 0016. The ingestion frame sets it on the rows an ingestion
-# wrote, so no insert has to pass it.
+# migration 0016 (which fills it for the rows of earlier versions). Their
+# inserts do not pass it: ``set_discovered_by`` names the extractor.
 DISCOVERED_BY_ADDED_TABLES: Tuple[str, ...] = (
     "browser_cache_inventory",
     "browser_config",
@@ -489,13 +489,13 @@ class ExtractorRows:
     def set_discovered_by(self) -> None:
         """Name the extractor on the rows it wrote, where the insert left it open.
 
-        Only in the tables that got ``discovered_by`` with migration 0016:
-        the inserts of the other tables write it themselves. A row is one the
-        ingestion wrote when its id is above the mark; the transaction holds
-        the write lock, so no other writer made such a row.
+        In every table whose owner is told by ``discovered_by`` and that
+        allows a row without one. A row is one the ingestion wrote when its
+        id is above the mark; the transaction holds the write lock, so no
+        other writer made such a row.
         """
         for table in self.tables:
-            if table not in DISCOVERED_BY_ADDED_TABLES or self._owner_kind[table] != "discovered_by":
+            if self._owner_kind[table] != "discovered_by" or not _is_nullable(self.conn, table, "discovered_by"):
                 continue
             self.conn.execute(
                 f"UPDATE {_quote(table)} SET discovered_by = ? "
@@ -794,6 +794,10 @@ class ExtractorRows:
             tagged.old_id: new_ids[tagged.signature][tagged.place]
             for tagged in placed if len(new_ids[tagged.signature]) == tagged.equal_rows
         }
+
+
+def _is_nullable(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    return any(info[1] == column and not info[3] for info in _table_info(conn, table))
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> List[str]:

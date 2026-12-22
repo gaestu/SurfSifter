@@ -66,6 +66,7 @@ from extractors._shared.output_reuse import (
 from extractors._shared.run_check import check_failed_reason
 from extractors._shared.run_id import new_run_id
 from core.database import slugify_label
+from core.ingestion_status import IngestionStatus
 from core.logging import get_logger
 from core.process_log_service import get_extractor_run_status
 from core.extractor_sections import (
@@ -2068,11 +2069,11 @@ class ExtractionTab(QWidget):
         changes_str = ("\n\n" + "\n".join(changes)) if changes else ""
         unchanged = "The database was not changed; the rows of an earlier ingestion stay."
 
-        if result.status == "cancelled":
+        if result.status == IngestionStatus.CANCELLED:
             self.log_message.emit(self.evidence_id, f"{name} ingestion cancelled. {unchanged}")
             return
 
-        if result.status == "error":
+        if result.status == IngestionStatus.ERROR:
             self.log_message.emit(self.evidence_id, f"{name} ingestion failed: {result.error}")
             QMessageBox.critical(
                 self,
@@ -2081,7 +2082,7 @@ class ExtractionTab(QWidget):
             )
             return
 
-        if result.status == "partial":
+        if result.status == IngestionStatus.PARTIAL:
             missing = "\n".join(f"  {_shortened(item, 300)}" for item in result.missing[:_MISSING_SHOWN])
             if len(result.missing) > _MISSING_SHOWN:
                 missing += f"\n  ... and {len(result.missing) - _MISSING_SHOWN} more (see the log)"

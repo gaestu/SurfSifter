@@ -328,7 +328,7 @@ class TestExtractionPerPartition:
 
         counts = extractor.run_ingestion(
             output_dir, evidence_db, case_context.evidence_id, {}, callbacks
-        )
+        ).counts
 
         assert counts == {"urls": 1, "hsts_entries": 1}
         rows = get_hsts_entries(evidence_db, case_context.evidence_id)
@@ -363,7 +363,7 @@ class TestExtractionPerPartition:
 
         counts = extractor.run_ingestion(
             output_dir, evidence_db, case_context.evidence_id, {}, callbacks
-        )
+        ).counts
 
         assert counts == {"urls": 1, "hsts_entries": 1}
         warnings = get_extraction_warnings_by_run(
@@ -672,7 +672,7 @@ class TestFailuresAreVisible:
         monkeypatch.setattr(extractor_module, "MAX_HSTS_FILE_BYTES", len(CONTENT_P1) - 1)
         counts = extractor.run_ingestion(
             output_dir, evidence_db, case_context.evidence_id, {}, callbacks
-        )
+        ).counts
 
         assert counts == {"urls": 0, "hsts_entries": 0}
         callbacks.on_error.assert_called_once()
@@ -912,7 +912,7 @@ class TestHstsEntriesKey:
         )
         assert len(manifest["files"]) == 2
 
-        counts = self._ingest(extractor, output_dir, evidence_db, case_context, callbacks)
+        counts = self._ingest(extractor, output_dir, evidence_db, case_context, callbacks).counts
 
         rows = get_hsts_entries(evidence_db, case_context.evidence_id)
         assert counts == {"urls": 4, "hsts_entries": 4}
@@ -959,7 +959,7 @@ class TestHstsEntriesKey:
             extractor, fs, output_dir, callbacks, evidence_db, case_context.evidence_id
         )
 
-        counts = self._ingest(extractor, output_dir, evidence_db, case_context, callbacks)
+        counts = self._ingest(extractor, output_dir, evidence_db, case_context, callbacks).counts
 
         rows = get_hsts_entries(evidence_db, case_context.evidence_id)
         assert counts == {"urls": 3, "hsts_entries": 3}
@@ -994,7 +994,7 @@ class TestHstsEntriesKey:
             extractor, fs, output_dir, callbacks, evidence_db, case_context.evidence_id
         )
 
-        counts = self._ingest(extractor, output_dir, evidence_db, case_context, callbacks)
+        counts = self._ingest(extractor, output_dir, evidence_db, case_context, callbacks).counts
 
         rows = get_hsts_entries(evidence_db, case_context.evidence_id)
         assert counts["hsts_entries"] == len(rows) == 1
@@ -1142,7 +1142,7 @@ class TestOriginAttributesIngestion:
             + f"tracker.example{SUFFIX_SHOP}:HSTS\t0\t19701\t1893456000000,1,1\n".encode(),
         )
 
-        assert counts == {"urls": 3, "hsts_entries": 3}
+        assert counts.counts == {"urls": 3, "hsts_entries": 3}
         rows = get_hsts_entries(evidence_db, case_context.evidence_id)
         assert {r["decoded_host"] for r in rows} == {"tracker.example"}
         by_key = {r["hashed_host"]: r for r in rows}
@@ -1182,7 +1182,7 @@ class TestOriginAttributesIngestion:
         )
 
         rows = get_hsts_entries(evidence_db, case_context.evidence_id)
-        assert counts["hsts_entries"] == len(rows) == 1
+        assert counts.counts["hsts_entries"] == len(rows) == 1
         assert rows[0]["expiry"] == 1767225600.0
         warnings = [
             w

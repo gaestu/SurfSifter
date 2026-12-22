@@ -12,19 +12,17 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_rows
+from .generic import get_rows
 
 __all__ = [
     # Hash matches
     "insert_hash_match",
     "insert_hash_matches",
     "get_hash_matches",
-    "delete_hash_matches_by_run",
     # URL matches
     "insert_url_match",
     "insert_url_matches",
     "get_url_matches",
-    "delete_url_matches_by_run",
 ]
 
 
@@ -184,15 +182,6 @@ def get_hash_matches(
     return [dict(row) for row in rows]
 
 
-def delete_hash_matches_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete hash matches from a specific run."""
-    cur = conn.execute(
-        "DELETE FROM hash_matches WHERE evidence_id = ? AND run_id = ?",
-        (evidence_id, run_id),
-    )
-    return cur.rowcount
-
-
 # ============================================================================
 # URL Matches
 # ============================================================================
@@ -280,8 +269,3 @@ def get_url_matches(
         } if list_name or category else None,
         limit=limit,
     )
-
-
-def delete_url_matches_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete URL matches from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["url_matches"], evidence_id, run_id)

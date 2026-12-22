@@ -21,6 +21,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, Qt
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QLineEdit
 from PySide6.QtGui import QColor
 
+from app.common.tls_state import TLS_COLUMN_TOOLTIP
 from app.data.case_data import CaseDataAccess
 from app.features.downloads.subtab_files import DownloadedFilesPanel
 from app.features.downloads.subtab_images import DownloadedImagesPanel
@@ -337,3 +338,17 @@ def test_the_check_box_still_checks_and_unchecks(case_env, qtbot, monkeypatch) -
             _settle()
             assert item.checkState() == expected
         assert panel._get_selected_downloads() == []
+
+
+def test_other_files_explains_the_tls_column_and_opens_no_editor(case_env, qtbot) -> None:
+    """The header says what "verified" does not mean; F2 and a double click edit nothing (#201)."""
+    table = case_env.make(DownloadedFilesPanel).table
+
+    assert table.horizontalHeaderItem(6).text() == "TLS"
+    assert table.horizontalHeaderItem(6).toolTip() == TLS_COLUMN_TOOLTIP
+    for column in range(table.columnCount()):
+        table.setCurrentCell(0, column)
+        table.setFocus()
+        qtbot.keyClick(table, Qt.Key_F2)
+        assert table.state() != QAbstractItemView.EditingState
+        assert table.viewport().findChildren(QLineEdit) == []

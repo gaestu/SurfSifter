@@ -163,7 +163,7 @@ def run_rows(conn, run_id: str) -> Dict[str, List[tuple]]:
 def assert_rolled_back(collector, case, case_context) -> None:
     """The ingestion frame ended the statistics of a failed ingestion: nothing kept."""
     collector.end_ingestion.assert_called_once_with(
-        case_context.evidence_id, case.extractor_class().metadata.name, "failed", rolled_back=True
+        case_context.evidence_id, case.extractor_class().metadata.name, "error", rolled_back=True
     )
 
 
@@ -233,7 +233,7 @@ def test_first_ingestion_writes_the_rows(case, extracted, evidence_db, case_cont
 
     result = ingest(case, output_dir, evidence_db, case_context)
 
-    assert result == {"accounts": 2, "devices": 2}
+    assert result.counts == {"accounts": 2, "devices": 2}
     rows = run_rows(evidence_db, run_id)
     assert len(rows["sync_data"]) == 2
     assert len(rows["synced_devices"]) == 2
@@ -258,7 +258,7 @@ def test_ingestion_again_replaces_the_rows_of_the_run(
 
     result = ingest(case, output_dir, evidence_db, case_context)
 
-    assert result == {"accounts": 2, "devices": 2}
+    assert result.counts == {"accounts": 2, "devices": 2}
     again = run_rows(evidence_db, run_id)
     for table in TABLES:
         assert len(again[table]) == len(first[table]), table
@@ -454,7 +454,7 @@ def test_cancelled_ingestion_keeps_the_rows_of_the_earlier_ingestion(
 
     result = ingest(case, output_dir, evidence_db, case_context, callbacks)
 
-    assert result == {"accounts": 0, "devices": 0}
+    assert result.counts == {"accounts": 0, "devices": 0}
     assert run_rows(evidence_db, run_id) == before
     assert_ingested(collector, case, records=0, accounts=0, status="cancelled")
     callbacks.on_log.assert_any_call(f"Ingestion cancelled: nothing was written; {KEPT}", "warning")
@@ -471,7 +471,7 @@ def test_no_files_to_ingest_removes_the_rows_of_the_run(
 
     result = ingest(case, output_dir, evidence_db, case_context)
 
-    assert result == {"accounts": 0, "devices": 0}
+    assert result.counts == {"accounts": 0, "devices": 0}
     assert run_rows(evidence_db, run_id) == {table: [] for table in TABLES}
     assert_ingested(collector, case, records=0, accounts=0, status="success")
 
@@ -489,7 +489,7 @@ def test_unreadable_manifest_entry_does_not_change_the_inventory_row_of_the_file
 
     result = ingest(case, output_dir, evidence_db, case_context)
 
-    assert result == {"accounts": 2, "devices": 2}
+    assert result.counts == {"accounts": 2, "devices": 2}
     statuses = [
         row[0] for row in evidence_db.execute(
             "SELECT ingestion_status FROM browser_cache_inventory WHERE run_id = ? ORDER BY id",
@@ -530,7 +530,7 @@ def test_statistics_on_the_same_connection_do_not_commit_the_transaction(
             (case_context.evidence_id, case.extractor_class().metadata.name),
         ).fetchone()[0]
         # Ended by the ingestion frame after its rollback
-        assert status == "failed"
+        assert status == "error"
     finally:
         StatisticsCollector.reset()
 
@@ -593,7 +593,7 @@ def test_values_sqlite_cannot_store_do_not_cost_the_rows_of_the_other_files(
 
     result = ingest(case, output_dir, evidence_db, case_context)
 
-    assert result["accounts"] == 2
+    assert result.counts["accounts"] == 2
     accounts = {
         row[0]: (row[1], row[2]) for row in evidence_db.execute(
             "SELECT source_path, email, account_id FROM sync_data WHERE run_id = ?", (run_id,)

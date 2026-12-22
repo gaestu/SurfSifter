@@ -1,13 +1,14 @@
 """SwiftBeaver configuration widget."""
 
-import os
-
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QGroupBox, QCheckBox, QSpinBox,
     QHBoxLayout, QRadioButton, QButtonGroup, QComboBox
 )
 from PySide6.QtCore import Signal
+from extractors._shared.carving import defaults as carver_defaults
 from extractors._shared.gui_text import PlainLabel, plain_text
+
+from . import defaults
 
 
 class SwiftbeaverConfigWidget(QWidget):
@@ -49,7 +50,7 @@ class SwiftbeaverConfigWidget(QWidget):
         ]
         for type_id, label in image_types:
             cb = QCheckBox(label)
-            cb.setChecked(True)
+            cb.setChecked(type_id in defaults.IMAGE_TYPES)
             cb.toggled.connect(self._emit_config)
             types_layout.addWidget(cb)
             self._type_checkboxes[type_id] = cb
@@ -62,7 +63,7 @@ class SwiftbeaverConfigWidget(QWidget):
         strings_layout = QVBoxLayout()
 
         self._scan_urls_cb = QCheckBox("Scan for URLs")
-        self._scan_urls_cb.setChecked(True)
+        self._scan_urls_cb.setChecked(defaults.SCAN_URLS)
         self._scan_urls_cb.setToolTip("Extract URLs from evidence using string scanning")
         self._scan_urls_cb.toggled.connect(self._emit_config)
         strings_layout.addWidget(self._scan_urls_cb)
@@ -76,15 +77,14 @@ class SwiftbeaverConfigWidget(QWidget):
 
         perf_layout.addWidget(PlainLabel("Worker threads:"))
 
-        cpu_count = os.cpu_count() or 4
-        default_workers = max(1, min(cpu_count - 2, 16))
+        default_workers = carver_defaults.thread_count()
 
         self._workers_spin = QSpinBox()
         self._workers_spin.setMinimum(1)
         self._workers_spin.setMaximum(32)
         self._workers_spin.setValue(default_workers)
         self._workers_spin.setToolTip(
-            plain_text(f"Recommended: {default_workers} (CPU cores: {cpu_count})")
+            plain_text(f"Recommended: {default_workers} (CPU cores: {carver_defaults.cpu_count():d})")
         )
         self._workers_spin.valueChanged.connect(self._emit_config)
         perf_layout.addWidget(self._workers_spin)
@@ -101,7 +101,7 @@ class SwiftbeaverConfigWidget(QWidget):
 
         self._min_size_spin = QSpinBox()
         self._min_size_spin.setRange(0, 999999)
-        self._min_size_spin.setValue(4)  # Default 4 KB
+        self._min_size_spin.setValue(defaults.MIN_SIZE_BYTES // 1024)  # The unit is KB at first
         self._min_size_spin.valueChanged.connect(self._emit_config)
         filter_layout.addWidget(self._min_size_spin)
 
@@ -121,7 +121,6 @@ class SwiftbeaverConfigWidget(QWidget):
         self._reuse_button_group = QButtonGroup(self)
 
         self._reuse_radio = QRadioButton("Reuse existing output if available")
-        self._reuse_radio.setChecked(True)
         self._reuse_radio.setToolTip("Skip extraction if output files already exist")
         self._reuse_button_group.addButton(self._reuse_radio, 0)
         reuse_layout.addWidget(self._reuse_radio)
@@ -130,6 +129,8 @@ class SwiftbeaverConfigWidget(QWidget):
         self._overwrite_radio.setToolTip("Delete existing output and run extraction again")
         self._reuse_button_group.addButton(self._overwrite_radio, 1)
         reuse_layout.addWidget(self._overwrite_radio)
+        reuse = carver_defaults.OUTPUT_REUSE_POLICY == "reuse"
+        (self._reuse_radio if reuse else self._overwrite_radio).setChecked(True)
 
         reuse_group.setLayout(reuse_layout)
         layout.addWidget(reuse_group)

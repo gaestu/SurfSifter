@@ -559,3 +559,13 @@ def test_failed_write_of_a_log_leaves_no_file_and_frees_its_name(
     assert copied["copy_status"] == "ok"
     assert Path(copied["extracted_path"]).name.endswith("_v0100001.log")
     assert (output_dir / copied["extracted_path"]).read_bytes() == content("v0100001.log")
+
+
+def test_webcache_is_extract_only():
+    """The files it copies are ingested by the four IE/Edge Legacy extractors that read them."""
+    from extractors.browser.ie_legacy.webcache.extractor import IEWebCacheExtractor
+
+    metadata = IEWebCacheExtractor().metadata
+
+    assert metadata.can_extract is True
+    assert metadata.can_ingest is False

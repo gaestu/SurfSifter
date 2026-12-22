@@ -72,28 +72,18 @@ from core.database.helpers.ingestion_space import (
     error_text,
 )
 from core.database.helpers.transactions import IngestionTransaction, commits_held
+from core.ingestion_status import IngestionStatus
 from core.logging import get_logger
 
 __all__ = [
-    "CANCELLED",
-    "ERROR",
-    "PARTIAL",
-    "SUCCESS",
     "IngestionResult",
     "as_ingestion_result",
+    "earlier_artifact_rows",
     "ingestion_frame",
     "run_framed_ingestion",
 ]
 
 LOGGER = get_logger("extractors._shared.ingestion_frame")
-
-SUCCESS = "success"
-PARTIAL = "partial"
-ERROR = "error"
-CANCELLED = "cancelled"
-
-# The status the statistics know for each status of a result
-_STATISTICS_STATUS = {SUCCESS: "success", PARTIAL: "partial", ERROR: "failed", CANCELLED: "cancelled"}
 
 # Tables an extractor can declare whose rows are notes about the run, not
 # artifacts: they are replaced like the others and not counted as records.
@@ -125,16 +115,16 @@ _LOST_TAGS_LOGGED = 200
 _FRAMED_MARK = "__ingestion_framed__"
 
 
-class IngestionResult(dict):
+class IngestionResult:
     """
     The result of an ingestion: one form for every extractor.
 
-    It is also the dict of counts the extractor's own code returned (empty
-    when that returned a bool), so ``result["cookies"]`` still works. It is
-    true when the ingestion was kept (``success`` or ``partial``).
+    It is true when the ingestion was kept (``success`` or ``partial``).
 
     Attributes:
         status: ``success``, ``partial``, ``error`` or ``cancelled``
+        counts: The dict of counts the extractor's own code returned (empty
+            when that returned a bool)
         records: Artifact rows the ingestion wrote, counted in the database
         written: Rows written per table
         replaced: Rows of earlier ingestions deleted per table (as in the
@@ -150,9 +140,11 @@ class IngestionResult(dict):
             removed pictures (one entry per picture that had any)
     """
 
-    def __init__(self, counts: Optional[Dict[str, Any]] = None, *, status: str = SUCCESS) -> None:
-        super().__init__(counts or {})
-        self.status: str = status
+    def __init__(
+        self, counts: Optional[Dict[str, Any]] = None, *, status: IngestionStatus = IngestionStatus.SUCCESS
+    ) -> None:
+        self.counts: Dict[str, Any] = dict(counts or {})
+        self.status = IngestionStatus(status)
         self.records: int = 0
         self.written: Dict[str, int] = {}
         self.replaced: Dict[str, int] = {}
@@ -166,7 +158,7 @@ class IngestionResult(dict):
     @property
     def ok(self) -> bool:
         """Whether the ingestion was kept (``success`` or ``partial``)."""
-        return self.status in (SUCCESS, PARTIAL)
+        return self.status.kept
 
     def __bool__(self) -> bool:
         return self.ok
@@ -174,9 +166,9 @@ class IngestionResult(dict):
     @property
     def reason(self) -> str:
         """Why the ingestion ended ``error``, or what a ``partial`` one lacks ("" otherwise)."""
-        if self.status == ERROR:
+        if self.status == IngestionStatus.ERROR:
             return self.error
-        if self.status == PARTIAL:
+        if self.status == IngestionStatus.PARTIAL:
             return "; ".join(self.missing)
         return ""
 
@@ -221,7 +213,7 @@ class IngestionResult(dict):
         if self.written:
             return [f"{table}: {count:,}" for table, count in sorted(self.written.items()) if count]
         lines = []
-        for key, value in self.items():
+        for key, value in self.counts.items():
             if isinstance(value, bool):
                 continue
             if isinstance(value, int):
@@ -232,8 +224,8 @@ class IngestionResult(dict):
 
     def __repr__(self) -> str:
         return (
-            f"IngestionResult(status={self.status!r}, records={self.records}, "
-            f"counts={dict(self)!r}, missing={self.missing!r}, error={self.error!r})"
+            f"IngestionResult(status={self.status.value!r}, records={self.records}, "
+            f"counts={self.counts!r}, missing={self.missing!r}, error={self.error!r})"
         )
 
 
@@ -249,7 +241,7 @@ def as_ingestion_result(value: Any) -> IngestionResult:
     if isinstance(value, IngestionResult):
         return value
     if value is None or value is False:
-        result = IngestionResult(status=ERROR)
+        result = IngestionResult(status=IngestionStatus.ERROR)
         result.error = "The ingestion reported a failure without a reason"
         return result
     result = IngestionResult(value if isinstance(value, dict) else None)
@@ -333,6 +325,31 @@ def _declared_tables(extractor, config) -> Sequence[str]:
     return declared
 
 
+def _own_names(extractor) -> Tuple[str, ...]:
+    """The names the extractor's rows carry in ``discovered_by``."""
+    return tuple(getattr(extractor, "ingestion_discovered_by", ()) or ()) or (extractor.metadata.name,)
+
+
+def earlier_artifact_rows(extractor, evidence_conn, evidence_id: int, config: Dict[str, Any]) -> Dict[str, int]:
+    """
+    The artifact rows of the extractor an ingestion with ``config`` would
+    replace, per table (tables without one left out).
+
+    Only rows of this extractor count, not those another one wrote into the
+    same table. Notes about a run and the list of its files are no
+    artifacts: an ingestion that left only these has read nothing.
+    """
+    tables = [
+        table for table in _declared_tables(extractor, config)
+        if table not in _NOT_RECORDS and table not in _FILE_LIST_TABLES
+    ]
+    if not tables:
+        return {}
+    return ExtractorRows(
+        evidence_conn, evidence_id, extractor.metadata.name, tables, _own_names(extractor)
+    ).count_earlier()
+
+
 def _log(callbacks, message: str, level: str = "info") -> None:
     try:
         callbacks.on_log(message, level)
@@ -340,7 +357,7 @@ def _log(callbacks, message: str, level: str = "info") -> None:
         LOGGER.debug("Could not log an ingestion message: %s", exc)
 
 
-def _set_statistics(extractor_name: str, evidence_id: int, status: str, *, rolled_back: bool) -> None:
+def _set_statistics(extractor_name: str, evidence_id: int, status: IngestionStatus, *, rolled_back: bool) -> None:
     """Give the statistics the outcome the frame found."""
     try:
         from core.statistics_collector import StatisticsCollector
@@ -348,7 +365,7 @@ def _set_statistics(extractor_name: str, evidence_id: int, status: str, *, rolle
         collector = StatisticsCollector.get_instance()
         if collector is not None:
             collector.end_ingestion(
-                evidence_id, extractor_name, _STATISTICS_STATUS[status], rolled_back=rolled_back
+                evidence_id, extractor_name, status, rolled_back=rolled_back
             )
     except Exception as exc:  # the statistics must not change the outcome
         LOGGER.warning("Could not record the outcome of the ingestion of %s: %s", extractor_name, exc)
@@ -381,7 +398,7 @@ def run_framed_ingestion(
     """
     name = extractor.metadata.name
     tables: Sequence[str] = _declared_tables(extractor, config)
-    names: Sequence[str] = tuple(getattr(extractor, "ingestion_discovered_by", ()) or ()) or (name,)
+    names: Sequence[str] = _own_names(extractor)
     not_compared = getattr(extractor, "ingestion_not_compared", None)
     recorder = _RecordingCallbacks(callbacks)
 
@@ -396,13 +413,13 @@ def run_framed_ingestion(
                 recorder.on_error("Ingestion did not start", refused.error)
             except Exception as exc:  # as in _report: a callback must not change the outcome
                 LOGGER.debug("Could not report that the ingestion did not start: %s", exc)
-            _set_statistics(name, evidence_id, ERROR, rolled_back=True)
+            _set_statistics(name, evidence_id, IngestionStatus.ERROR, rolled_back=True)
             return refused
 
     try:
         transaction.begin()
     except sqlite3.Error as exc:
-        result = IngestionResult(status=ERROR)
+        result = IngestionResult(status=IngestionStatus.ERROR)
         if isinstance(exc, sqlite3.ProgrammingError):
             # Not a lock: the connection cannot start one here (inside a unit)
             result.error = f"The ingestion did not start: {exc}"
@@ -413,7 +430,7 @@ def run_framed_ingestion(
             )
         LOGGER.error("Ingestion of %s (evidence %s) did not start: %s", name, evidence_id, exc)
         recorder.on_error("Ingestion did not start", result.error)
-        _set_statistics(name, evidence_id, ERROR, rolled_back=True)
+        _set_statistics(name, evidence_id, IngestionStatus.ERROR, rolled_back=True)
         return result
 
     rows: Optional[ExtractorRows] = None
@@ -456,12 +473,12 @@ def run_framed_ingestion(
 
         failed_files = _failed_count(raw)
         if cancelled:
-            result.status = CANCELLED
+            result.status = IngestionStatus.CANCELLED
         elif failure is not None:
-            result.status = ERROR
+            result.status = IngestionStatus.ERROR
             result.error = failure
         elif raw is None or raw is False:
-            result.status = ERROR
+            result.status = IngestionStatus.ERROR
             result.error = "; ".join(recorder.reported()) or "The ingestion reported a failure without a reason"
         elif recorder.error_count or failed_files:
             reported = recorder.reported()
@@ -474,13 +491,13 @@ def run_framed_ingestion(
             ) if rows is not None else result.records
             if result.records == 0 or (read == 0 and sum(result.replaced.values()) > 0):
                 # Nothing could be read: the earlier rows are not replaced
-                result.status = ERROR
+                result.status = IngestionStatus.ERROR
                 result.error = "; ".join(reported)
             else:
-                result.status = PARTIAL
+                result.status = IngestionStatus.PARTIAL
                 result.missing = reported
         else:
-            result.status = SUCCESS
+            result.status = IngestionStatus.SUCCESS
 
         if result.ok:
             if rows is not None:
@@ -501,7 +518,7 @@ def run_framed_ingestion(
                 transaction.rollback()
             except Exception as rollback_error:
                 LOGGER.error("Rollback of the ingestion of %s failed: %s", name, rollback_error)
-        result = IngestionResult(raw if isinstance(raw, dict) else None, status=ERROR)
+        result = IngestionResult(raw if isinstance(raw, dict) else None, status=IngestionStatus.ERROR)
         result.error = f"{type(exc).__name__}: {exc}"
     except BaseException:
         if transaction.open:
@@ -599,7 +616,7 @@ def _check_space(conn, name: str, evidence_id: int, tables: Sequence[str], names
         _log(callbacks, message, "warning")
     if check.outcome != TOO_LITTLE:
         return None
-    result = IngestionResult(status=ERROR)
+    result = IngestionResult(status=IngestionStatus.ERROR)
     result.error = check.refusal()
     LOGGER.error("Ingestion of %s (evidence %s) did not start: %s", name, evidence_id, result.error)
     return result
@@ -643,11 +660,11 @@ def _cut_back_wal(conn, name: str, evidence_id: int,
 
 def _report(name: str, evidence_id: int, result: IngestionResult, recorder, callbacks) -> None:
     """Say the outcome in the log of the run."""
-    if result.status == CANCELLED:
+    if result.status == IngestionStatus.CANCELLED:
         _log(callbacks, "Ingestion cancelled: the database was not changed, the rows of an earlier "
                         "ingestion stay", "warning")
         return
-    if result.status == ERROR:
+    if result.status == IngestionStatus.ERROR:
         # Errors the extractor reported itself are in the log already, also
         # the one it reported and then raised ("ValueError: text" here,
         # "text" in its report)
@@ -665,7 +682,7 @@ def _report(name: str, evidence_id: int, result: IngestionResult, recorder, call
     replaced = sum(result.replaced.values())
     if replaced:
         _log(callbacks, f"Replaced {replaced:,} row(s) of earlier ingestions of this extractor")
-    if result.status == PARTIAL:
+    if result.status == IngestionStatus.PARTIAL:
         _log(callbacks, "Ingestion partial; missing: " + "; ".join(result.missing), "warning")
     if result.tags_carried:
         _log(callbacks, f"Carried {result.tags_carried:,} tag(s) over to the new rows")

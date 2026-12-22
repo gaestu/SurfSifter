@@ -496,15 +496,22 @@ class TestDeleteExtractedFiles:
             [{"dest_rel_path": f"k{i}.txt", "dest_filename": f"k{i}.txt"} for i in range(2)]
         )
 
-        # Delete one run
-        deleted = delete_extracted_files_by_run(evidence_db, 1, "run_to_delete")
+        # The same run ID, written by another extractor
+        insert_extracted_files_batch(
+            evidence_db, 1, "other", "run_to_delete",
+            [{"dest_rel_path": "o.txt", "dest_filename": "o.txt"}]
+        )
+
+        # Delete one run of one extractor
+        deleted = delete_extracted_files_by_run(evidence_db, 1, "run_to_delete", extractor_name="test")
 
         assert deleted == 3
 
         # Verify only kept run remains
         remaining = get_extracted_files(evidence_db, 1)
-        assert len(remaining) == 2
-        assert all(f["run_id"] == "run_to_keep" for f in remaining)
+        assert sorted((f["extractor_name"], f["run_id"]) for f in remaining) == [
+            ("other", "run_to_delete"), ("test", "run_to_keep"), ("test", "run_to_keep"),
+        ]
 
     def test_delete_by_extractor(self, evidence_db):
         """Delete all records for an extractor."""
@@ -608,12 +615,6 @@ class TestSchemaValidity:
 
         assert "extracted_files" in TABLE_SCHEMAS
         assert TABLE_SCHEMAS["extracted_files"] is EXTRACTED_FILES_SCHEMA
-
-    def test_schema_supports_run_delete(self):
-        """Verify schema marked as supporting run deletion."""
-        from core.database.schema import EXTRACTED_FILES_SCHEMA
-
-        assert EXTRACTED_FILES_SCHEMA.supports_run_delete is True
 
     def test_schema_conflict_action(self):
         """Verify schema uses FAIL conflict action (audit table)."""

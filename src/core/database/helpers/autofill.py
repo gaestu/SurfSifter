@@ -12,7 +12,7 @@ import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, TABLE_SCHEMAS
-from .generic import delete_by_run, get_distinct_values, get_rows, insert_row, insert_rows
+from .generic import get_distinct_values, get_rows, insert_row, insert_rows
 
 __all__ = [
     # Autofill form data
@@ -21,22 +21,18 @@ __all__ = [
     "insert_autofill",  # legacy alias
     "get_autofill_entries",
     "get_autofill",  # legacy alias
-    "delete_autofill_by_run",
     # Autofill profiles
     "insert_autofill_profile",
     "insert_autofill_profiles",
     "get_autofill_profiles",
-    "delete_autofill_profiles_by_run",
     # Credentials
     "insert_credential",
     "insert_credentials",
     "get_credentials",
-    "delete_credentials_by_run",
     # Credit cards
     "insert_credit_card",
     "insert_credit_cards",
     "get_credit_cards",
-    "delete_credit_cards_by_run",
 ]
 
 
@@ -130,11 +126,6 @@ def get_autofill_entries(
     )
 
 
-def delete_autofill_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete autofill entries from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["autofill"], evidence_id, run_id)
-
-
 # ============================================================================
 # Autofill Profiles
 # ============================================================================
@@ -219,11 +210,6 @@ def get_autofill_profiles(
         filters=filters or None,
         limit=limit,
     )
-
-
-def delete_autofill_profiles_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete autofill profiles from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["autofill_profiles"], evidence_id, run_id)
 
 
 # ============================================================================
@@ -322,11 +308,6 @@ def get_credentials(
     )
 
 
-def delete_credentials_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete credentials from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["credentials"], evidence_id, run_id)
-
-
 # ============================================================================
 # Credit Cards
 # ============================================================================
@@ -406,11 +387,6 @@ def get_credit_cards(
         filters=filters or None,
         limit=limit,
     )
-
-
-def delete_credit_cards_by_run(conn: sqlite3.Connection, evidence_id: int, run_id: str) -> int:
-    """Delete credit cards from a specific run."""
-    return delete_by_run(conn, TABLE_SCHEMAS["credit_cards"], evidence_id, run_id)
 
 
 # ============================================================================

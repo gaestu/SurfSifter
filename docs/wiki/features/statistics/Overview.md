@@ -24,7 +24,7 @@ Summary cards showing extractor run statistics.
 ## Counts on a card
 Extraction and ingestion of an extractor share one card.
 - **Discovered**: what the extraction found.
-- **Ingested**: what the last ingestion of the extractor wrote. An ingestion replaces the earlier rows of the extractor and its counts; the counts are not added up. A failed or cancelled ingestion changed nothing: the card shows no ingested counts and the status `failed` (where `process_log` says `error`) or `cancelled`, and the rows of the earlier ingestion stay in the tables (see Extraction → What an ingestion does with the earlier rows).
+- **Ingested**: what the last ingestion of the extractor wrote. An ingestion replaces the earlier rows of the extractor and its counts; the counts are not added up. A failed or cancelled ingestion changed nothing: the card shows no ingested counts and the status `FAILED` (stored as `error`, as in `process_log`; as `failed` by earlier versions) or `CANCELLED`, and the rows of the earlier ingestion stay in the tables (see Extraction → What an ingestion does with the earlier rows).
 - **Failed** and **Skipped**: those of the extraction plus those of the last ingestion.
 - Cards written by an earlier version: a card that shows the sum of several ingestions is corrected the next time its run is ingested. If the run had already been ingested, failed counts of earlier ingestions stay under **Failed** until the extractor is extracted again.
 
