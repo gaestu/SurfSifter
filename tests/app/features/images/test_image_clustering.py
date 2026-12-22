@@ -647,3 +647,70 @@ def test_no_images_give_no_cluster(case_with_clusterable_images: tuple[CaseDataA
 )
 def test_cluster_count_line(compared: int, without_phash: int, not_valid: int, line: str) -> None:
     assert cluster_count_line(compared, without_phash, not_valid) == line
+
+
+# ---------------------------------------------------------------------------
+# #235: images with the same hash, whatever the order in which they were stored
+# ---------------------------------------------------------------------------
+
+# File name, hash and SHA-256. Three images share a hash (one spells it in
+# upper case), two have no SHA-256
+SAME_HASH_235 = [
+    ("a.jpg", "00000000000000ff", "3" * 64),
+    ("b.jpg", "00000000000000FF", "1" * 64),
+    ("c.jpg", "00000000000000ff", "2" * 64),
+    ("d.jpg", "ffffffffffffff00", None),
+    ("e.jpg", "FFFFFFFFFFFFFF00", None),
+    ("f.jpg", "00000000000000fe", "9" * 64),
+    ("g.jpg", "0000ffff0000ffff", "5" * 64),
+]
+
+
+def _clusters_and_csv_235(tmp_path: Path, name: str, rows) -> tuple:
+    from app.features.images.models import ImageClustersModel
+
+    folder = tmp_path / name
+    manager = DatabaseManager(folder, case_db_path=folder / "test_surfsifter.sqlite")
+    case_conn = manager.get_case_conn()
+    with case_conn:
+        case_conn.execute(
+            "INSERT INTO cases(case_id, title, created_at_utc) VALUES ('C', 'T', '2024-01-01T00:00:00')"
+        )
+        case_conn.execute(
+            "INSERT INTO evidences(case_id, label, source_path, added_at_utc) "
+            "VALUES (1, 'EV-CLUSTER', 'test.e01', '2024-01-01T00:00:00')"
+        )
+    conn = manager.get_evidence_conn(1, "EV-CLUSTER")
+    insert_images(conn, 1, [
+        {"rel_path": f"images/{filename}", "filename": filename, "phash": phash, "sha256": sha256,
+         "discovered_by": "test"}
+        for filename, phash, sha256 in rows
+    ])
+    conn.commit()
+    data = CaseDataAccess(folder)
+    try:
+        shape = _shape(cluster_images(data, 1, threshold=2))
+        model = ImageClustersModel(data, case_folder=folder, threshold=2)
+        model.set_evidence(1)
+        model.export_to_csv(folder / "clusters.csv")
+        return shape, (folder / "clusters.csv").read_bytes()
+    finally:
+        data.close()
+        manager.close_all()
+
+
+@pytest.mark.skipif(not IMAGEHASH_AVAILABLE, reason="imagehash not available")
+@pytest.mark.parametrize("order", ["reversed", "rotated"])
+def test_the_order_of_storing_does_not_change_the_clusters(tmp_path: Path, order: str) -> None:
+    other = SAME_HASH_235[::-1] if order == "reversed" else SAME_HASH_235[2:] + SAME_HASH_235[:2]
+
+    first = _clusters_and_csv_235(tmp_path, "first", SAME_HASH_235)
+    second = _clusters_and_csv_235(tmp_path, "second", other)
+
+    assert first == second
+    # By the value of the hash (f before the others), then by the SHA-256
+    assert first[0] == [
+        (1, "f.jpg", [("f.jpg", 0), ("b.jpg", 1), ("c.jpg", 1), ("a.jpg", 1)]),
+        (3, "d.jpg", [("d.jpg", 0), ("e.jpg", 0)]),
+        (2, "g.jpg", [("g.jpg", 0)]),
+    ]

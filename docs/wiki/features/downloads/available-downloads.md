@@ -21,6 +21,6 @@ Available Downloads subtab - browse and select URLs for download.
 ## Outputs
 
 - Download requests queued for the Downloads workflow.
-- Download status recorded in the case database.
+- Download status recorded in the case database. The **Status** column shows `completed` if a download of the URL is completed, otherwise the status of its newest download (`pending` or `failed`), and `—` for a URL that was never put into a download dialog.
 
 ## Notes

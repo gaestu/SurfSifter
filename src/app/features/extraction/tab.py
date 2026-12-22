@@ -1619,7 +1619,7 @@ class ExtractionTab(QWidget):
                 for title, details in state["errors"]
             )
             if not error and state["exception"]:
-                error = state["exception"].splitlines()[0]
+                error = state["exception"]
             return failed(error or f"{display_name} failed. The log of the evidence has the details.")
         finally:
             state["waiting"] = False
@@ -2030,7 +2030,10 @@ class ExtractionTab(QWidget):
         QMessageBox.critical(
             self,
             "Extraction Failed",
-            plain_text(f"{extractor.metadata.display_name} failed:\n\n{error}")
+            plain_text(
+                f"{extractor.metadata.display_name} failed:\n\n{_shortened(error)}\n\n"
+                "processing.log has the details."
+            )
         )
 
     def _on_ingestion_finished(
@@ -2074,11 +2077,15 @@ class ExtractionTab(QWidget):
             return
 
         if result.status == IngestionStatus.ERROR:
-            self.log_message.emit(self.evidence_id, f"{name} ingestion failed: {result.error}")
+            # The error of an exception on one line, here where it is shown:
+            # result.error is also the reason stored in process_log (#235)
+            error = " ".join(result.error.split()) if result.raised else result.error
+            self.log_message.emit(self.evidence_id, f"{name} ingestion failed: {error}")
+            details = "\n\nprocessing.log has the details." if result.raised else ""
             QMessageBox.critical(
                 self,
                 "Ingestion Failed",
-                plain_text(f"{name} failed:\n\n{_shortened(result.error)}\n\n{unchanged}")
+                plain_text(f"{name} failed:\n\n{_shortened(error)}\n\n{unchanged}{details}")
             )
             return
 
@@ -2133,7 +2140,10 @@ class ExtractionTab(QWidget):
         QMessageBox.critical(
             self,
             "Ingestion Failed",
-            plain_text(f"{extractor.metadata.display_name} failed:\n\n{error}")
+            plain_text(
+                f"{extractor.metadata.display_name} failed:\n\n{_shortened(error)}\n\n"
+                "processing.log has the details."
+            )
         )
 
     def _import_bulk_extractor_data(self, extractor: BaseExtractor):

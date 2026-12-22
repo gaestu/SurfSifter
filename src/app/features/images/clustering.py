@@ -33,6 +33,27 @@ class ClusterLoad(NamedTuple):
     not_valid: int
 
 
+def _cluster_order(image: Dict[str, Any]) -> Tuple[Any, ...]:
+    """
+    Sort key of the images for the clustering (#235).
+
+    The value of the perceptual hash first (not its text: upper and lower
+    case are one value). Many images share a hash, and the first of them is
+    the representative of the cluster, so what follows must not depend on the
+    order in which the images were stored: the SHA-256 (unique in an
+    evidence), for an image without one the MD5 and the path of the copy. The
+    id, which follows the order of storing, decides only between images that
+    are equal in all of these.
+    """
+    return (
+        phash_to_int(image["phash"]),
+        image["sha256"] or "",
+        image["md5"] or "",
+        image["rel_path"] or "",
+        image["id"],
+    )
+
+
 def cluster_images(
     case_data: "CaseDataAccess",
     evidence_id: int,
@@ -53,7 +74,8 @@ def load_clusters(
     Uses a greedy clustering algorithm:
     1. Fetch all images with phash from database
     2. Leave out the images whose hash is not 16 hex digits (#192)
-    3. Sort the others by phash for deterministic order
+    3. Sort the others by the value of the hash, and those with the same
+       value by their content (``_cluster_order``, #235)
     4. For each unassigned image, create a cluster with it as representative
     5. Add all unassigned images within threshold Hamming distance
 
@@ -118,8 +140,7 @@ def load_clusters(
 
     # 3. Greedy clustering
     clusters: List[Dict[str, Any]] = []
-    # Sort by phash to have deterministic order
-    images.sort(key=lambda x: x['phash'])
+    images.sort(key=_cluster_order)
 
     assigned_ids = set()
 

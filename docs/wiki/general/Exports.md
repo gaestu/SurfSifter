@@ -50,20 +50,20 @@ If the destination folder already holds a case with that id, the dialog asks wha
 ---
 
 ## CSV Export
-Most table-based views offer **Export CSV** via the toolbar or context menu. The export includes:
+The views listed below offer a CSV export. The export includes:
 - All visible columns in the current table view.
 - Applied filters are respected — only filtered/visible rows are exported.
 - Column headers match the displayed names.
-- UTF-8 encoding with BOM for Excel compatibility.
+- The files are UTF-8 without a byte order mark. Excel can show characters such as `ä` or `é` wrongly when such a file is opened with a double click. Open it from Excel instead: **Data → From Text/CSV**, choose the file, and set **File origin** to `65001: Unicode (UTF-8)`.
 
 Tabs with CSV export:
 - **URLs** — full URL list with domain, source, tags, and match status.
 - **File List** — file system entries with path, size, timestamps, and tags.
 - **Timeline** — fused event records with timestamps and sources.
-- **Browser Inventory** subtabs — history, cookies, bookmarks, downloads, and other artifact tables.
-- **OS Artifacts** subtabs — registry findings, jump lists, installed applications.
-- **Images → Table** — image metadata in tabular format.
+- **OS Artifacts** subtabs — registry findings, jump lists, installed applications, application execution, user activity, Shellbags, AppCompatCache.
 - **Images → Clusters** — cluster membership and similarity data.
+
+The **Browser Inventory** subtabs and **Images → Table** have no CSV export.
 
 ## PDF Reports
 The **Reports** tab generates PDF documents from Jinja2 templates.

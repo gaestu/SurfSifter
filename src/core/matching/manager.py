@@ -31,11 +31,18 @@ __all__ = [
     "ConflictPolicy",
     "ImportResult",
     "install_predefined_lists",
+    "LIST_FILE_ENCODING",
     "MAX_HASHLIST_SIZE",
     "MAX_URLLIST_SIZE",
 ]
 
 logger = get_logger(__name__)
+
+# Every reader of a list file uses this encoding (#235): UTF-8, and a byte
+# order mark at the start of the file is ignored. ``strip()`` does not remove
+# the mark, so the first line would keep it: a pattern or hash that matches
+# nothing, a comment or metadata line that is taken for a pattern.
+LIST_FILE_ENCODING = "utf-8-sig"
 
 # Maximum file size for hash list import (100 MB)
 MAX_HASHLIST_SIZE = 100 * 1024 * 1024
@@ -121,7 +128,8 @@ class ReferenceListManager:
             name: Hash list name (without .txt extension)
 
         Returns:
-            Tuple of normalized hash set and SHA-256 of the file bytes.
+            Tuple of normalized hash set and SHA-256 of the file bytes (with
+            a byte order mark, if the file has one).
 
         Raises:
             FileNotFoundError: If hash list doesn't exist
@@ -135,7 +143,7 @@ class ReferenceListManager:
         version = hashlib.sha256(contents).hexdigest()
 
         hashes = set()
-        for line in contents.decode("utf-8").splitlines():
+        for line in contents.decode(LIST_FILE_ENCODING).splitlines():
             line = line.strip()
             # Skip comments and empty lines
             if not line or line.startswith("#"):
@@ -315,11 +323,11 @@ class ReferenceListManager:
         """Read a stored reference list with validation and no-follow checks."""
         list_path = self._get_list_path(list_type, name)
         if list_type == "hashlist":
-            return self._read_hashlist_bytes(list_path).decode("utf-8")
+            return self._read_hashlist_bytes(list_path).decode(LIST_FILE_ENCODING)
         if list_type == "filelist":
-            return self._read_filelist_bytes(list_path).decode("utf-8")
+            return self._read_filelist_bytes(list_path).decode(LIST_FILE_ENCODING)
         if list_type == "urllist":
-            return self._read_urllist_bytes(list_path).decode("utf-8")
+            return self._read_urllist_bytes(list_path).decode(LIST_FILE_ENCODING)
         raise ValueError(f"Invalid list_type: {list_type}")
 
     def create_list(
@@ -845,7 +853,7 @@ class ReferenceListManager:
         """Open a URL-list source as a regular UTF-8 file without following symlinks."""
         fd = self._open_urllist_binary_fd(path)
         try:
-            return os.fdopen(fd, "r", encoding="utf-8")
+            return os.fdopen(fd, "r", encoding=LIST_FILE_ENCODING)
         except Exception:
             os.close(fd)
             raise
@@ -854,7 +862,7 @@ class ReferenceListManager:
         """Open a hash-list source as a regular UTF-8 file without following symlinks."""
         fd = self._open_hashlist_binary_fd(path)
         try:
-            return os.fdopen(fd, "r", encoding="utf-8")
+            return os.fdopen(fd, "r", encoding=LIST_FILE_ENCODING)
         except Exception:
             os.close(fd)
             raise

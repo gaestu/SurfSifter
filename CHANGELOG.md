@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- **List files that start with a byte order mark are read correctly** (#235). Notepad ("UTF-8 with BOM"), Excel ("CSV UTF-8") and Windows PowerShell write such files. The mark was read as part of the first line: a pattern or hash there matched nothing, a comment became a pattern, and in a file put into the list folder by hand, metadata such as `# REGEX: true` was not seen.
+  - **File lists and URL lists** imported from such a file by an earlier version: import them again. The import had written the mark into the list.
+  - **Hash lists** do not have to be imported again; the stored copy is read correctly now, and its version stays the same.
+  - In both cases run the matching or the hash check again: matches of the first line can be missing. Matches that are there stay.
+
+- **Downloads → Available shows `completed` for a URL whose download is completed** (#235). Before, any `pending` or `failed` row of the URL hid it; closing the download dialog without a download leaves a `pending` row. Without a completed download, the column shows the status of the newest one. The number in the Sources column, as in `cache (×2)`, no longer counts the downloads of a URL.
+
+- **Images → Clusters names the same representative whatever the order of the ingestion** (#235). Images with the same perceptual hash are ordered by their SHA-256 now; before, two databases of the same evidence could give different representatives and another order in the cluster CSV. In an existing case, the representative of a cluster can change once.
+
+- **An extractor that raises an error shows the error without a Python traceback** (#235), in the message box and in the log of the Extraction tab, and so does the matching of URL lists. The traceback is in `processing.log`, where the traceback of an extraction was missing before.
+
+- **OS Artifacts → Application Execution shows a focus time of 0 as `0s`** (#235), as the reports do: the program ran and never had the focus. Before, it showed nothing, as for a missing value.
+
 - **Deduplicate URLs keeps the details of a cache entry and deletes the tags of the removed rows** (#234).
   - The row that stays lost the details of its Chromium cache entry: **Browser → Cache → Entries** showed it without header size, body size and content encoding. Now they stay as they are.
   - After a Deduplicate of Firefox Cache rows, **Browser → Cache → Entries** could be empty with a count of 0, although the entries were in the database. They are shown again, also in a case deduplicated before.

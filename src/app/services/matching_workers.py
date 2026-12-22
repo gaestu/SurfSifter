@@ -12,6 +12,7 @@ from PySide6.QtCore import QThread, Signal
 from core.database import create_process_log, finalize_process_log, insert_hash_matches
 from core.logging import get_logger
 from core.matching import ReferenceListManager
+from extractors._shared.run_check import error_text
 from extractors._shared.run_id import new_run_id
 
 if TYPE_CHECKING:
@@ -529,10 +530,9 @@ class UrlMatchWorker(QThread):
             logger.info("UrlMatchWorker interrupted")
             return
         except Exception as e:
-            import traceback
+            # The traceback goes to processing.log, not into the message (#235)
             logger.exception("UrlMatchWorker error")
-            error_detail = f"{str(e)}\n{traceback.format_exc()}"
-            self.error.emit(error_detail)
+            self.error.emit(error_text(e))
 
     def _get_evidence_label(self) -> str:
         """Get evidence label from case database."""

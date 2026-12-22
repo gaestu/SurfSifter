@@ -11,44 +11,11 @@ the same text for the same row.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional, Tuple
+from typing import Any, Mapping, Tuple
+
+from core.focus_time import format_focus_time
 
 from .dates import format_datetime
-
-
-def _milliseconds_or_none(value: Any) -> Optional[int]:
-    """Return ``value`` as an int; None if it is None, "" or cannot be
-    converted by ``int()`` (for example "1500.0", infinity, NaN)."""
-    if value in (None, ""):
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
-def format_focus_time(milliseconds: Optional[int]) -> str:
-    """Return a focus time in milliseconds as "45s", "2m 5s" or "1h 3m".
-
-    The text is cut to whole seconds (whole minutes from one hour on). 0 gives
-    "0s": a program that ran and never had the focus. None and a negative
-    number give "".
-    """
-    if milliseconds is None or milliseconds < 0:
-        return ""
-
-    seconds = milliseconds // 1000
-    if seconds < 60:
-        return f"{seconds}s"
-
-    minutes = seconds // 60
-    remaining_seconds = seconds % 60
-    if minutes < 60:
-        return f"{minutes}m {remaining_seconds}s"
-
-    hours = minutes // 60
-    remaining_minutes = minutes % 60
-    return f"{hours}h {remaining_minutes}m"
 
 
 def user_assist_times(extra: Any, date_format: str = "eu") -> Tuple[str, str]:
@@ -59,9 +26,10 @@ def user_assist_times(extra: Any, date_format: str = "eu") -> Tuple[str, str]:
     missing, could not be read, or (focus time) is negative; the report
     templates show "—" for it. A focus time of 0 is "0s".
 
-    - Focus time: ``focus_time_ms`` as formatted by ``format_focus_time``. When
-      that gives no text, the value of the older key ``focus_time`` is shown
-      as its text (``str()``, surrounding spaces removed).
+    - Focus time: ``focus_time_ms`` as formatted by
+      ``core.focus_time.format_focus_time``, which the OS Artifacts tab uses
+      too. When that gives no text, the value of the older key ``focus_time``
+      is shown as its text (``str()``, surrounding spaces removed).
     - Last run: ``last_run_utc``, or the older key ``last_run`` when it is
       empty, formatted in ``date_format`` with the time to the minute and
       without a time zone conversion. A text that cannot be read as a time is
@@ -74,7 +42,7 @@ def user_assist_times(extra: Any, date_format: str = "eu") -> Tuple[str, str]:
     if not isinstance(extra, Mapping):
         return "", ""
 
-    focus_time = format_focus_time(_milliseconds_or_none(extra.get("focus_time_ms")))
+    focus_time = format_focus_time(extra.get("focus_time_ms"))
     if not focus_time:
         legacy_focus_time = extra.get("focus_time")
         if legacy_focus_time is not None:

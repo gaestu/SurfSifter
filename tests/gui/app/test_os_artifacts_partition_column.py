@@ -372,3 +372,34 @@ def test_dialog_without_partition_key_shows_placeholder(qtbot, dialog_class):
         assert form_value(dialog, "Partition:").text() == "N/A"
     else:
         assert "Partition: N/A" in text_boxes(dialog).splitlines()
+
+
+# ---------------------------------------------------------------------------
+# Focus time of 0 (#235)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("extra", "shown"),
+    [({"focus_time_ms": 0}, "0s"), ({"focus_time_ms": 125000}, "2m 5s"), ({"run_count": 3}, "")],
+    ids=["zero", "two-minutes", "missing"],
+)
+def test_focus_time_is_shown_as_in_the_reports(env, qtbot, extra, shown):
+    """0 is ``0s`` (the program ran and never had the focus); only a missing value shows nothing."""
+    from reports.user_assist import user_assist_times
+
+    add_indicator(env, "execution:user_assist", "program.exe", 1, **extra)
+    model = build_model(env, AppExecutionModel)
+    model.reload()
+    index = model.index(0, AppExecutionModel.COL_FOCUS_TIME)
+
+    assert model.data(index, Qt.DisplayRole) == shown == user_assist_times(extra)[0]
+    tooltip = model.data(index, Qt.ToolTipRole)
+    assert (f"Focus Time: {shown}" in tooltip) if shown else ("Focus Time" not in tooltip)
+
+    dialog = AppExecutionDetailsDialog(model.get_row_data(0))
+    qtbot.addWidget(dialog)
+    if shown:
+        assert form_value(dialog, "Focus Time:").text() == shown
+    else:
+        assert "Focus Time:" not in [label.text() for label in dialog.findChildren(QLabel)]

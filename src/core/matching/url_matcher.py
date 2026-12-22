@@ -18,6 +18,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from core.logging import get_logger
 
+from .manager import LIST_FILE_ENCODING
+
 __all__ = ["URLMatcher"]
 
 logger = get_logger(__name__)
@@ -62,7 +64,7 @@ class URLMatcher:
         patterns = []
         is_regex = False
 
-        with open(list_path, "r", encoding="utf-8") as f:
+        with open(list_path, "r", encoding=LIST_FILE_ENCODING) as f:
             for line in f:
                 line = line.strip()
 

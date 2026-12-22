@@ -20,25 +20,10 @@ from PySide6.QtGui import QBrush, QColor
 from app.common.gui_text import plain_tooltips
 
 from core.database import DatabaseManager
+from core.focus_time import format_focus_time
 from core.logging import get_logger
 
 logger = get_logger(__name__)
-
-
-def _format_focus_time(ms: Optional[int]) -> str:
-    """Format focus time from milliseconds to human-readable string."""
-    if ms is None or ms == 0:
-        return ""
-    seconds = ms // 1000
-    if seconds < 60:
-        return f"{seconds}s"
-    minutes = seconds // 60
-    remaining_seconds = seconds % 60
-    if minutes < 60:
-        return f"{minutes}m {remaining_seconds}s"
-    hours = minutes // 60
-    remaining_minutes = minutes % 60
-    return f"{hours}h {remaining_minutes}m"
 
 
 class AppExecutionModel(QAbstractTableModel):
@@ -253,7 +238,7 @@ class AppExecutionModel(QAbstractTableModel):
             elif col == self.COL_LAST_RUN:
                 return row.get("last_run_utc", "").replace("T", " ").split("+")[0] if row.get("last_run_utc") else ""
             elif col == self.COL_FOCUS_TIME:
-                return _format_focus_time(row.get("focus_time_ms"))
+                return format_focus_time(row.get("focus_time_ms"))
             elif col == self.COL_FOCUS_COUNT:
                 count = row.get("focus_count")
                 return str(count) if count is not None else ""
@@ -285,8 +270,9 @@ class AppExecutionModel(QAbstractTableModel):
                 tips.append(f"Run Count: {row['run_count']}")
             if row.get("focus_count") is not None:
                 tips.append(f"Focus Count: {row['focus_count']}")
-            if row.get("focus_time_ms") is not None:
-                tips.append(f"Focus Time: {_format_focus_time(row['focus_time_ms'])}")
+            focus_time = format_focus_time(row.get("focus_time_ms"))
+            if focus_time:
+                tips.append(f"Focus Time: {focus_time}")
             if row.get("last_run_utc"):
                 tips.append(f"Last Run: {row['last_run_utc']}")
             if row.get("forensic_category"):

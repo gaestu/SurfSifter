@@ -207,3 +207,27 @@ def test_a_failure_of_the_worker_itself_is_the_error_signal(case_context, tmp_pa
     assert finished == []
     assert len(errors) == 1 and "evidence database not reachable" in errors[0]
     assert ingest_row(case_context) == ("error", 1, 0, "OSError: evidence database not reachable")
+
+
+@pytest.mark.parametrize("text", ["cannot read 'a  b.db'", "bad header\nin Cookies"], ids=["two-spaces", "two-lines"])
+def test_an_error_reported_and_raised_is_reported_once_and_stored_as_it_is(
+    case_context, tmp_path, evidence_logger, earlier_row, text
+):
+    """The result keeps the exact text (#235): it is compared with what was reported, and stored."""
+    def body(conn, evidence_id, callbacks):
+        callbacks.on_error("Cookies failed", text)
+        raise ValueError(text)
+
+    worker = IngestionWorker(
+        _Extractor(body), tmp_path, case_context.manager,
+        case_context.evidence_id, case_context.evidence_label, {}, evidence_logger=evidence_logger,
+    )
+    reported: list = []
+    finished: list = []
+    worker.callbacks.error.connect(lambda error, details: reported.append((error, details)))
+    worker.finished.connect(lambda ok, result: finished.append(result))
+    worker.run()
+
+    assert reported == [("Cookies failed", text)]
+    assert (finished[0].error, finished[0].raised) == (f"ValueError: {text}", True)
+    assert ingest_row(case_context) == ("error", 1, 0, f"ValueError: {text}")

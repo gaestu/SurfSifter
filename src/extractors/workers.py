@@ -6,7 +6,6 @@ from PySide6.QtCore import QObject, Signal, QThread
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, Any, Optional, Tuple, TYPE_CHECKING
-import traceback
 import inspect
 import time
 
@@ -19,6 +18,7 @@ from ._shared.ingestion_frame import as_ingestion_result
 # replaces it there)
 from ._shared import output_reuse
 from ._shared.output_reuse import last_run_status
+from ._shared.run_check import error_text
 from ._shared.run_id import new_run_id
 
 if TYPE_CHECKING:
@@ -329,7 +329,8 @@ class ExtractionWorker(QThread):
 
     Signals:
         finished(bool): success; False for a run that Cancel reached
-        error(str): error message (not for an error after a cancel)
+        error(str): ``<Type>: <text>`` on one line (not for an error after a
+            cancel); the traceback is in processing.log
 
     A run that Cancel reached is recorded as cancelled, whatever the
     extractor returned (#190), as **Run All** does: the process_log row says
@@ -531,7 +532,10 @@ class ExtractionWorker(QThread):
                 )
                 return
 
-            error_msg = f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
+            logger.error(
+                "Extraction of %s (evidence %s) failed",
+                self.extractor.metadata.name, self.evidence_id, exc_info=True,
+            )
 
             # Log extraction failure
             if self._evidence_logger:
@@ -551,7 +555,7 @@ class ExtractionWorker(QThread):
                 except Exception as log_e:
                     logger.warning(f"Failed to log extraction error: {log_e}")
 
-            self.error.emit(error_msg)
+            self.error.emit(error_text(e))
             self.finished.emit(False)
 
     def _end_cancelled(
@@ -620,8 +624,9 @@ class IngestionWorker(QThread):
         finished(bool, object): whether the ingestion was kept, and its
             ``IngestionResult`` (status, records, reason, and in
             ``counts`` the extractor's own counts)
-        error(str): the worker itself failed (no result); ``finished`` is
-            not emitted then
+        error(str): the worker itself failed (no result), as ``<Type>:
+            <text>`` on one line; the traceback is in processing.log.
+            ``finished`` is not emitted then
 
     Usage:
         worker = IngestionWorker(extractor, output_dir, db_manager, evidence_id, evidence_label, config)
@@ -740,7 +745,10 @@ class IngestionWorker(QThread):
         except Exception as e:
             # A failure of the worker itself (no connection, for example);
             # an error of the extractor ends in the result above.
-            error_msg = f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
+            logger.error(
+                "Ingestion of %s (evidence %s) failed in its worker",
+                self.extractor.metadata.name, self.evidence_id, exc_info=True,
+            )
 
             elapsed = time.time() - start_time
             if self._evidence_logger:
@@ -758,7 +766,7 @@ class IngestionWorker(QThread):
                 except Exception as log_e:
                     logger.warning(f"Failed to log ingestion error: {log_e}")
 
-            self.error.emit(error_msg)
+            self.error.emit(error_text(e))
 
     def cancel(self):
         """Request cancellation."""

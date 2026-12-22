@@ -75,6 +75,8 @@ Each list type supports:
 - **Delete** — remove a list.
 - **Install Predefined Lists** — load built-in reference lists from the `reference_lists/` directory.
 
+A list file is UTF-8 text. A byte order mark at its start (Notepad "UTF-8 with BOM", Excel "CSV UTF-8") is ignored. Up to 0.5.1-beta it was read as part of the first line: a file list or URL list imported from such a file has to be imported again; a hash list does not.
+
 Hash Lists and URL Lists also support **Import Folder**:
 - The selected folder is scanned for `.txt` files directly inside that folder only; nested folders are not imported.
 - Each `.txt` file is imported as a separate list using the file stem as the list name.

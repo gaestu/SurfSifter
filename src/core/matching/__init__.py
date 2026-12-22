@@ -17,6 +17,7 @@ from .manager import (
     ConflictPolicy,
     ImportResult,
     install_predefined_lists,
+    LIST_FILE_ENCODING,
     MAX_HASHLIST_SIZE,
 )
 
@@ -30,6 +31,7 @@ __all__ = [
     "ConflictPolicy",
     "ImportResult",
     "install_predefined_lists",
+    "LIST_FILE_ENCODING",
     "MAX_HASHLIST_SIZE",
     # Matchers
     "ReferenceListMatcher",

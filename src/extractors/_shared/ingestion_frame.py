@@ -132,6 +132,8 @@ class IngestionResult:
         missing: What a ``partial`` result lacks (the errors the extractor
             reported)
         error: Why the ingestion ended ``error`` ("" otherwise)
+        raised: Whether ``error`` is that of an exception, whose traceback is
+            in processing.log (#235)
         tags_carried: Tags moved from replaced rows to the equal new rows
         tags_lost: Tags removed because their row has no equal new row
         images_removed: Pictures removed because no extractor finds them
@@ -150,6 +152,7 @@ class IngestionResult:
         self.replaced: Dict[str, int] = {}
         self.missing: List[str] = []
         self.error: str = ""
+        self.raised: bool = False
         self.tags_carried: int = 0
         self.tags_lost: List[LostTag] = []
         self.images_removed: int = 0
@@ -477,6 +480,7 @@ def run_framed_ingestion(
         elif failure is not None:
             result.status = IngestionStatus.ERROR
             result.error = failure
+            result.raised = True
         elif raw is None or raw is False:
             result.status = IngestionStatus.ERROR
             result.error = "; ".join(recorder.reported()) or "The ingestion reported a failure without a reason"
@@ -520,6 +524,7 @@ def run_framed_ingestion(
                 LOGGER.error("Rollback of the ingestion of %s failed: %s", name, rollback_error)
         result = IngestionResult(raw if isinstance(raw, dict) else None, status=IngestionStatus.ERROR)
         result.error = f"{type(exc).__name__}: {exc}"
+        result.raised = True
     except BaseException:
         if transaction.open:
             try:

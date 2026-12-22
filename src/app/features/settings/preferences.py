@@ -927,6 +927,7 @@ class PreferencesDialog(QDialog):
         """Add a new file list from file with metadata configuration."""
         from datetime import datetime
         from app.common.dialogs.add_filelist import AddFileListDialog
+        from core.matching import LIST_FILE_ENCODING
 
         # Step 1: Select file
         file_path, _ = QFileDialog.getOpenFileName(
@@ -942,7 +943,7 @@ class PreferencesDialog(QDialog):
         # Step 2: Read and process patterns
         try:
             patterns = []
-            with open(file_path, "r", encoding="utf-8") as f:
+            with open(file_path, "r", encoding=LIST_FILE_ENCODING) as f:
                 for line in f:
                     line = line.strip()
                     # Skip empty lines and comments
@@ -1169,6 +1170,7 @@ class PreferencesDialog(QDialog):
         """Add a new URL list from file."""
         from datetime import datetime
         from app.common.dialogs.add_urllist import AddUrlListDialog
+        from core.matching import LIST_FILE_ENCODING
 
         # Step 1: Select file
         file_path, _ = QFileDialog.getOpenFileName(
@@ -1184,7 +1186,7 @@ class PreferencesDialog(QDialog):
         # Step 2: Read and process patterns
         try:
             patterns = []
-            with open(file_path, "r", encoding="utf-8") as f:
+            with open(file_path, "r", encoding=LIST_FILE_ENCODING) as f:
                 for line in f:
                     line = line.strip()
                     # Skip empty lines and comments

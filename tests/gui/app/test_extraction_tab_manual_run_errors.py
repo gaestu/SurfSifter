@@ -12,13 +12,17 @@ same was true for "File list required"). Now:
 - a run that Cancel reached says so in the log panel and shows no message
   box, whatever the extractor returned (#190);
 - a run that raises shows one message box, also when it reported a reason
-  before.
+  before;
+- the message box and the log line of an extractor or a worker that raises
+  hold ``<Type>: <text>`` on one line and no traceback; the traceback is in
+  processing.log (#235).
 
 The extractor runs through the real ``ExtractionWorker``; its
 ``run_extraction`` is replaced.
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,6 +33,8 @@ from app.data import CaseDataAccess, discard_case_stats_cache
 from app.features.extraction import ExtractionTab
 from core.audit_logging import AuditLogger
 from core.evidence_fs import PyEwfTskFS
+from core.logging import LOG_FILE_NAME, configure_logging
+from extractors._shared.ingestion_frame import ingestion_frame
 
 pytestmark = pytest.mark.gui_offscreen
 
@@ -197,3 +203,117 @@ def test_run_that_raises_shows_one_message_box(tab, env, qtbot, monkeypatch, rep
     assert boxes[0][1] == "Extraction Failed"
     assert boxes[0][2].startswith("Chromium Cookies failed:\n\nKeyError: 'browser'")
     assert (f"[{EXTRACTOR}] {TITLE}: {REASON}" in log) is reported
+
+
+# ---------------------------------------------------------------------------
+# No traceback in a message (#235)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def application_log(tmp_path):
+    """configure_logging() into a folder of its own; the "surfsifter" logger is restored afterwards."""
+    base = logging.getLogger("surfsifter")
+    saved = (list(base.handlers), base.level, base.propagate)
+    log_dir = tmp_path / "logs"
+    configure_logging(log_dir)
+
+    def read() -> str:
+        for handler in base.handlers:
+            handler.flush()
+        return (log_dir / LOG_FILE_NAME).read_text(encoding="utf-8")
+
+    yield read
+    for handler in base.handlers:
+        if handler not in saved[0]:
+            handler.close()
+    base.handlers[:] = saved[0]
+    base.setLevel(saved[1])
+    base.propagate = saved[2]
+
+
+def ingest_manually(tab, qtbot) -> list[str]:
+    """Ingest Results of the extractor; the log panel."""
+    extractor = tab.registry.get(EXTRACTOR)
+    log: list[str] = []
+    tab.log_message.connect(lambda _evidence_id, message: log.append(message))
+    tab._run_ingestion(extractor)
+    worker = tab._active_workers[EXTRACTOR]
+    qtbot.waitUntil(lambda: not tab._active_workers and worker.isFinished(), timeout=TIMEOUT_MS)
+    worker.wait()
+    qtbot.wait(50)
+    return log
+
+
+def test_an_extraction_that_raises_shows_no_traceback(tab, env, qtbot, monkeypatch, application_log):
+    def run_extraction(self, evidence_fs, output_dir, config, callbacks):  # noqa: ARG001
+        raise ValueError("bad header\nin Cookies")
+
+    log = run_manually(tab, qtbot, monkeypatch, run_extraction)
+
+    error = "ValueError: bad header in Cookies"
+    assert critical_boxes(env) == [(
+        "critical", "Extraction Failed",
+        f"Chromium Cookies failed:\n\n{error}\n\nprocessing.log has the details.",
+    )]
+    assert f"Chromium Cookies extraction failed: {error}" in log
+    assert not [line for line in log if "Traceback" in line]
+    text = application_log()
+    assert f"Extraction of {EXTRACTOR} (evidence {env.ctx.evidence_id}) failed" in text
+    assert "Traceback (most recent call last)" in text and "in run_extraction" in text
+
+
+def test_an_ingestion_that_raises_shows_no_traceback(tab, env, qtbot, monkeypatch, application_log):
+    """The ingestion frame catches the error of an extractor: it is in the result."""
+    def run_ingestion(self, output_dir, evidence_conn, evidence_id, config, callbacks):  # noqa: ARG001
+        raise ValueError("bad header\nin Cookies")
+
+    extractor_class = type(tab.registry.get(EXTRACTOR))
+    monkeypatch.setattr(extractor_class, "can_run_ingestion", lambda self, output_dir: (True, ""))
+    monkeypatch.setattr(extractor_class, "run_ingestion", ingestion_frame(run_ingestion))
+
+    log = ingest_manually(tab, qtbot)
+
+    assert critical_boxes(env) == [(
+        "critical", "Ingestion Failed",
+        "Chromium Cookies failed:\n\nValueError: bad header in Cookies\n\n"
+        "The database was not changed; the rows of an earlier ingestion stay.\n\n"
+        "processing.log has the details.",
+    )]
+    assert "Chromium Cookies ingestion failed: ValueError: bad header in Cookies" in log
+    assert not [line for line in log if "Traceback" in line]
+    assert "Traceback (most recent call last)" in application_log()
+
+
+def test_an_ingestion_worker_that_fails_itself_shows_no_traceback(tab, env, qtbot, monkeypatch, application_log):
+    """No result here: the error signal of ``IngestionWorker``."""
+    def run_ingestion(self, output_dir, evidence_conn, evidence_id, config, callbacks):  # noqa: ARG001
+        raise OSError("no connection")
+
+    extractor_class = type(tab.registry.get(EXTRACTOR))
+    monkeypatch.setattr(extractor_class, "can_run_ingestion", lambda self, output_dir: (True, ""))
+    # Without the frame, the error reaches the worker
+    monkeypatch.setattr(extractor_class, "run_ingestion", run_ingestion)
+
+    log = ingest_manually(tab, qtbot)
+
+    assert critical_boxes(env) == [(
+        "critical", "Ingestion Failed",
+        "Chromium Cookies failed:\n\nOSError: no connection\n\nprocessing.log has the details.",
+    )]
+    assert "Chromium Cookies ingestion failed: OSError: no connection" in log
+    text = application_log()
+    assert f"Ingestion of {EXTRACTOR} (evidence {env.ctx.evidence_id}) failed in its worker" in text
+    assert "Traceback (most recent call last)" in text
+
+
+def test_a_url_matching_that_raises_sends_no_traceback(env, tmp_path, application_log):
+    from app.services.matching_workers import UrlMatchWorker
+
+    worker = UrlMatchWorker(env.ctx.manager, env.ctx.evidence_id, [("gone", str(tmp_path / "gone.txt"))])
+    errors: list[str] = []
+    worker.error.connect(errors.append)
+    worker.run()
+
+    assert errors == [f"FileNotFoundError: URL list not found: {tmp_path / 'gone.txt'}"]
+    assert "Traceback (most recent call last)" in application_log()

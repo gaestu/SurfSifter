@@ -229,7 +229,10 @@ class DownloadQueryMixin(BaseDataAccess):
             offset: Pagination offset
 
         Returns:
-            List of URL dicts with download status
+            List of URL dicts with download status: ``download_status`` is
+            ``completed`` if a download of the URL is completed, else the
+            status of its newest download row, and ``download_id`` the id of
+            that row (both None without a download row)
 
         Optimized to use indexed file_type column when available.
         """
@@ -304,7 +307,10 @@ class DownloadQueryMixin(BaseDataAccess):
         where_clause = " AND ".join(conditions)
 
         # Group by URL to deduplicate - same URL from multiple sources shown once
-        # Use MIN(id) for representative ID, GROUP_CONCAT for sources
+        # Use MIN(id) for representative ID, GROUP_CONCAT for sources.
+        # One download row per URL (#235): the newest completed one, else the
+        # newest. Status and id are those of that row, and source_count counts
+        # the rows of the URL, not its download rows.
         sql = f"""
             SELECT
                 MIN(u.id) as id,
@@ -313,16 +319,24 @@ class DownloadQueryMixin(BaseDataAccess):
                 GROUP_CONCAT(DISTINCT u.discovered_by) as discovered_by,
                 COUNT(*) as source_count,
                 MIN(u.first_seen_utc) as first_seen_utc,
-                MAX(d.id) as download_id,
-                MAX(d.status) as download_status
+                d.id as download_id,
+                d.status as download_status
             FROM urls u
-            LEFT JOIN downloads d ON u.url = d.url AND d.evidence_id = u.evidence_id
+            LEFT JOIN (
+                SELECT url, id, status,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY url ORDER BY (status = 'completed') DESC, id DESC
+                       ) AS choice
+                FROM downloads
+                WHERE evidence_id = ?
+            ) d ON d.url = u.url AND d.choice = 1
             WHERE {where_clause}
             GROUP BY u.url, u.domain
             ORDER BY u.domain, u.url
             LIMIT ? OFFSET ?
         """
-        params.extend([limit, offset])
+        # The evidence id of the download rows comes first in the statement
+        params = [evidence_id, *params, limit, offset]
 
         with self._use_evidence_conn(evidence_id):
             with self._connect() as conn:

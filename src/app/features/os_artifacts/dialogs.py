@@ -20,6 +20,7 @@ from app.common.gui_text import PlainLabel, RichLabel, markup, shown_text
 from app.common.screen_fit import limit_to_screen
 from app.common.web_links import open_web_url, web_url
 from app.common.widgets import add_dialog_body
+from core.focus_time import format_focus_time
 
 
 def _partition_text(row_data: Dict[str, Any]) -> str:
@@ -367,10 +368,9 @@ class AppExecutionDetailsDialog(QDialog):
         focus_count = self.row_data.get("focus_count")
         form.addRow("Focus Count:", PlainLabel(str(focus_count) if focus_count is not None else "N/A"))
 
-        focus_time_ms = self.row_data.get("focus_time_ms")
-        if focus_time_ms is not None:
-            from app.features.os_artifacts.models.app_execution_model import _format_focus_time
-            form.addRow("Focus Time:", PlainLabel(_format_focus_time(focus_time_ms)))
+        focus_time = format_focus_time(self.row_data.get("focus_time_ms"))
+        if focus_time:
+            form.addRow("Focus Time:", PlainLabel(focus_time))
 
         last_run = self.row_data.get("last_run_utc") or "N/A"
         if last_run != "N/A":

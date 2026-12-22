@@ -2208,7 +2208,7 @@ class UrlsTab(QWidget):
         QMessageBox.critical(
             self,
             "Match Error",
-            plain_text(f"Matching failed: {error_msg}"),
+            plain_text(f"Matching failed: {error_msg}\n\nprocessing.log has the details."),
         )
 
     def shutdown(self) -> None:
