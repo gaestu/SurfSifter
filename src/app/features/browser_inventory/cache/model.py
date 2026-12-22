@@ -16,46 +16,38 @@ from app.common.gui_text import plain_tooltips
 
 from core.database import DatabaseManager
 from core.logging import get_logger
+from extractors.browser.chromium import detect_cache_browser_from_path
 from extractors.browser.firefox import detect_browser_from_path
 
 logger = get_logger(__name__)
 
-# Text of a path -> browser, for the caches without a browser of their own in
-# the row; the first one found counts
-_BROWSER_IN_PATH = ("chrome", "edge", "opera", "brave", "firefox", "safari")
-# Start of discovered_by -> browser where the path names none
-_BROWSER_OF_EXTRACTOR = (
-    ("cache_simple", "chromium"),
-    ("cache_blockfile", "chromium"),
-    ("safari_cache", "safari"),
-)
-
 
 @lru_cache(maxsize=4096)
-def _firefox_family_browser(folder: str) -> str:
-    """The browser of a ``cache2`` folder; a folder holds thousands of files."""
-    return detect_browser_from_path(folder)
+def _browser_of_folder(folder: str, firefox_family: bool) -> str:
+    """The browser of a cache folder; a folder holds thousands of files."""
+    if firefox_family:
+        return detect_browser_from_path(folder)
+    return detect_cache_browser_from_path(folder) or "chromium"
 
 
 def cache_browser(source_path: Optional[str], discovered_by: Optional[str]) -> str:
     """
     The browser of a cache row (a row of ``urls`` has no browser column).
 
-    A row of Firefox Cache gets the browser its extractor gives the path of the
-    cache file (Firefox, Tor Browser, a Firefox fork; #3). For the other caches
-    a browser name in the path counts, then the extractor.
+    The extractor gives the family. Firefox Cache and the Chromium caches get
+    the browser from the folder of the cache file, with the path lookup of
+    their extractors (#3, #247): a release channel is a browser of its own, and
+    a Chromium cache in no known folder (an embedded browser) is ``chromium``.
     """
     discovered_by = discovered_by or ""
     source_path = source_path or ""
+    folder = source_path[:source_path.rfind("/") + 1]
     if discovered_by.startswith("cache_firefox"):
-        return _firefox_family_browser(source_path[:source_path.rfind("/") + 1])
-    path_lower = source_path.lower()
-    for browser in _BROWSER_IN_PATH:
-        if browser in path_lower:
-            return browser
-    for prefix, browser in _BROWSER_OF_EXTRACTOR:
-        if discovered_by.startswith(prefix):
-            return browser
+        return _browser_of_folder(folder, True)
+    if discovered_by.startswith(("cache_simple", "cache_blockfile")):
+        return _browser_of_folder(folder, False)
+    if discovered_by.startswith("safari_cache"):
+        return "safari"
     return "unknown"
 
 

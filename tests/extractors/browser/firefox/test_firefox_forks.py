@@ -190,7 +190,7 @@ CACHES = [
     ("Users/a/AppData/Local/LibreWolf/Profiles/lw.default/cache2", "librewolf", "lw.default"),
     ("home/a/.cache/zen/ze.default/cache2", "zen", "ze.default"),
     ("home/a/.cache/moonchild productions/pale moon/pm.default/cache2", "pale_moon", "pm.default"),
-    ("home/a/tor-browser/Browser/TorBrowser/Data/Browser/profile.default/cache2", "tor", None),
+    ("home/a/tor-browser/Browser/TorBrowser/Data/Browser/profile.default/cache2", "tor", "profile.default"),
     ("home/a/.cache/mozilla/firefox/ff.default/cache2", "firefox", "ff.default"),
     # No browser of the family: as before
     ("Users/a/AppData/Local/Thunderbird/Profiles/tb.default/cache2", "firefox", "tb.default"),
@@ -200,6 +200,52 @@ CACHES = [
 @pytest.mark.parametrize("folder,browser,profile", CACHES)
 def test_cache_profile(folder: str, browser: str, profile) -> None:
     assert cache_profile(f"{folder}/entries/AB") == profile
+
+
+@pytest.mark.parametrize("above", ["", "/srv/profiles/alice/", "/srv/Profiles/alice/", "/srv/PROFILES/alice/"])
+@pytest.mark.parametrize("below,profile", [
+    (".cache/mozilla/firefox/x.default", "x.default"),
+    ("snap/firefox/common/.cache/mozilla/firefox/x.default", "x.default"),
+    (".var/app/org.mozilla.firefox/cache/mozilla/firefox/x.default", "x.default"),
+    (".mozilla/firefox/x.default", "x.default"),
+    ("AppData/Local/Mozilla/Firefox/Profiles/x.default", "x.default"),
+    ("APPDATA/LOCAL/MOZILLA/FIREFOX/PROFILES/x.default", "x.default"),
+    ("Library/Caches/Firefox/Profiles/x.default", "x.default"),
+    (".cache/librewolf/x.default", "x.default"),
+    # Tor Browser: before, empty or the folder below "profiles"
+    ("tor-browser/Browser/TorBrowser/Data/Browser/profile.default", "profile.default"),
+    ("Tor Browser/Browser/TorBrowser/Data/Browser/Caches/profile.default", "profile.default"),
+    ("Tor Browser/Data/Browser/profile.default", "profile.default"),
+    # No known browser: the folder directly above cache2
+    ("AppData/Local/Thunderbird/Profiles/x.default", "x.default"),
+    ("APPDATA/LOCAL/THUNDERBIRD/PROFILES/x.default", "x.default"),
+    ("backup/mozilla/firefox/x.default", "x.default"),
+    # No profile in the path: empty, not "Default" and not the folder above
+    (".cache/thunderbird/x.default", None),
+    ("FirefoxPortable/Data/profile", None),
+    ("Mozilla/Firefox/Profiles", None),
+    (".librewolf", None),
+    ("AppData/Local/LibreWolf/Profiles", None),
+    ("AppData/Local/LibreWolf/Profiles/Default", "Default"),
+    ("Documents", None),
+])
+def test_cache_profile_below_a_folder_profiles(above: str, below: str, profile) -> None:
+    """``/srv/profiles/alice/.cache/mozilla/firefox/x.default`` gave ``alice`` (#247)."""
+    for part in ("entries/AB", "index", "index.log", "doomed/1", "trash/1/AB", "entries/AB:Zone.Identifier"):
+        assert cache_profile(f"{above}{below}/cache2/{part}") == profile, part
+
+
+@pytest.mark.parametrize("path", ["cache2/entries/AB", "/cache2/index", "", "/home/profile.x/cache/cache2/index"])
+def test_cache_without_a_profile_folder(path: str) -> None:
+    assert cache_profile(path) is None
+
+
+@pytest.mark.parametrize("folder", [
+    "/home/a/.cache/mozilla/firefox/x.default", "/Users/a/AppData/Local/Mozilla/Firefox/Profiles/x.default",
+    "/home/a/tor-browser/Browser/TorBrowser/Data/Browser/profile.default", "/home/a/.zen/x.default",
+])
+def test_cache_and_the_other_extractors_name_a_profile_alike(folder: str) -> None:
+    assert cache_profile(f"{folder}/cache2/index") == extract_profile_from_path(f"{folder}/places.sqlite")
 
 
 @pytest.mark.parametrize("folder,browser,profile", CACHES)

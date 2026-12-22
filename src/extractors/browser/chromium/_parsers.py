@@ -22,6 +22,7 @@ Usage:
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
@@ -216,6 +217,60 @@ def detect_browser_from_path(
             return "chromium_embedded"
 
     return None
+
+
+# The folders of Edge on macOS, lower case
+_EDGE_MACOS_FOLDERS = {
+    "microsoft edge": "edge",
+    "microsoft edge beta": "edge_beta",
+    "microsoft edge dev": "edge_dev",
+    "microsoft edge canary": "edge_canary",
+}
+# Profile and cache roots that detect_browser_from_path does not know, lower
+# case. The extractors that store its result name the files below them
+# otherwise, so it is not changed for the cache only.
+_CACHE_FOLDERS_NOT_DETECTED = tuple(
+    (f"/{parent}/{folder}/", browser)
+    for parent, folders in (
+        ("application support", _EDGE_MACOS_FOLDERS),
+        ("library/caches", _EDGE_MACOS_FOLDERS),
+        (".cache", {"opera": "opera", "opera-gx": "opera_gx"}),
+        # Opera as Flatpak: no root of the table, found as an embedded root
+        ("com.opera.opera/config", {"opera": "opera"}),
+        ("com.opera.opera/cache", {"opera": "opera"}),
+    )
+    for folder, browser in folders.items()
+)
+# What says nothing about the browser: the image name in front of a forensic
+# path (a blockfile row has it as "E01:/", with one "/"), and the folder of a
+# user (not a dot folder: a home folder that was copied without the user)
+_IMAGE_PREFIX = re.compile(r"/e01://?[^/]*/[^/]*/")
+_USER_FOLDER = re.compile(r"(?<=/)(users|home|documents and settings)/[^/.][^/]*/")
+
+
+def detect_cache_browser_from_path(path) -> Optional[str]:
+    """
+    Detect the Chromium browser of a cache file or folder by its path (#247).
+
+    As ``detect_browser_from_path``, but every root of ``CHROMIUM_BROWSERS``
+    gives its browser, also Edge on macOS and the cache folder of Opera and
+    Opera GX on Linux. Chromium Cache takes the browser from the pattern that
+    found the folder; this is for a row that has the path only. The name of the
+    user and of the image do not count.
+
+    Args:
+        path: Path of the file, or of its folder with a ``/`` at the end; with
+            or without a leading ``/``, or a forensic path (``E01://…``)
+
+    Returns:
+        Browser key, or None if the path names no browser
+    """
+    path_lower = f"/{path}".lower().replace("\\", "/")
+    path_lower = _USER_FOLDER.sub(r"\1/user/", _IMAGE_PREFIX.sub("/", path_lower, count=1))
+    for folder, browser in _CACHE_FOLDERS_NOT_DETECTED:
+        if folder in path_lower:
+            return browser
+    return detect_browser_from_path(path_lower)
 
 
 def extract_profile_from_path(path: str) -> Optional[str]:

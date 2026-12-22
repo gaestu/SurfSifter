@@ -768,6 +768,29 @@ def get_all_browsers() -> List[str]:
     return list(FIREFOX_BROWSERS.keys())
 
 
+# The profile below a folder of Firefox or Tor Browser, the leftmost one
+_BROWSER_PROFILE = re.compile(
+    r"(?i:(?:^|/)Firefox/Profiles|(?:\.|config/|cache/)mozilla/firefox(?:/Profiles)?"
+    r"|TorBrowser[/-]Data/Browser(?:/Caches)?)/([^/]+)/"  # "-": TorBrowser-Data on macOS
+)
+
+
+def browser_profile_from_path(path: str) -> Optional[str]:
+    """
+    The profile folder of a path in a profile or cache folder of Firefox, Tor
+    Browser or a Firefox fork.
+
+    Returns:
+        The name as written in the path ("Default" for a file in the root of a
+        fork itself), None when the path is in none of these folders
+    """
+    fork_profile = fork_profile_from_path(path)
+    if fork_profile is not None:
+        return fork_profile
+    match = _BROWSER_PROFILE.search(path)
+    return match.group(1) if match else None
+
+
 def extract_profile_from_path(path: str) -> str:
     """
     Extract Firefox profile name from a path.
@@ -789,15 +812,13 @@ def extract_profile_from_path(path: str) -> str:
         ... )
         'abc123.default-release'
     """
-    fork_profile = fork_profile_from_path(path)
-    if fork_profile is not None:
-        return fork_profile
+    # The folders of the browsers first: another folder "Profiles" can lie
+    # above them (profiles/alice/.mozilla/firefox/…)
+    browser_profile = browser_profile_from_path(path)
+    if browser_profile is not None:
+        return browser_profile
 
-    # The folders of Firefox and Tor Browser first, the leftmost one: another
-    # folder "Profiles" can lie above them (profiles/alice/.mozilla/firefox/…)
     patterns = [
-        r"(?i:(?:^|/)Firefox/Profiles|(?:\.|config/)mozilla/firefox(?:/Profiles)?"
-        r"|TorBrowser[/-]Data/Browser)/([^/]+)/",  # "-": TorBrowser-Data on macOS
         r"Profiles/([^/]+)/",
         r"(profile\.[^/]+)",  # Tor Browser profile.* (default, default-release, etc.)
     ]

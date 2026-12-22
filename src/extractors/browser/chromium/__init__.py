@@ -44,6 +44,7 @@ from .sessions import ChromiumSessionsExtractor
 from .storage import ChromiumBrowserStorageExtractor
 from .site_engagement import ChromiumSiteEngagementExtractor
 from .config import ChromiumConfigExtractor
+from ._parsers import detect_cache_browser_from_path
 
 __all__ = [
     "ChromiumHistoryExtractor",
@@ -64,4 +65,5 @@ __all__ = [
     "ChromiumBrowserStorageExtractor",
     "ChromiumSiteEngagementExtractor",
     "ChromiumConfigExtractor",
+    "detect_cache_browser_from_path",
 ]

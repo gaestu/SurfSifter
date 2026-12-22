@@ -14,6 +14,7 @@ import pytest
 from extractors.browser.chromium._embedded_discovery import _match_known_browser_root
 from extractors.browser.chromium._parsers import (
     detect_browser_from_path,
+    detect_cache_browser_from_path,
     extract_profile_from_path,
 )
 from extractors.browser.chromium._patterns import (
@@ -269,6 +270,38 @@ class TestDetection:
             plain = root.lstrip("/")
             want = expected.get(plain, expected[None])
             assert detect_browser_from_path(f"{_concrete(root)}/Default/History") == want, root
+
+    @pytest.mark.parametrize("key", sorted(CHROMIUM_BROWSERS))
+    @pytest.mark.parametrize("user", ["operator", "google-chrome-beta", "microsoft-edge", "Opera GX", "brave-browser"])
+    def test_cache_lookup_knows_every_root(self, key, user):
+        """Also Edge on macOS and the Linux cache of Opera, which
+        ``detect_browser_from_path`` does not know (OLD_DETECTION; #247)."""
+        info = CHROMIUM_BROWSERS[key]
+        for root in info["profile_roots"] + info.get("cache_roots", []):
+            folder = f"{_concrete(root, user)}/Default/Cache/Cache_Data/"
+            for path in (folder, folder.lstrip("/"), folder.upper(), folder.replace("/", "\\"), f"{folder}f_1",
+                         f"E01://google-chrome.E01/ntfs/{folder}", f"E01:/google-chrome.E01/ntfs/{folder.lstrip('/')}"):
+                assert detect_cache_browser_from_path(path) == key, path
+
+    @pytest.mark.parametrize("path", [
+        "", "Users/operator/AppData/Local/SomeApp/User Data/Default/Cache/",
+        "Users/a/Library/Caches/Microsoft Edge Helper/Default/Cache/", "home/opera/.cache/other/Cache/",
+        "Users/operagx/AppData/Local/SomeApp/EBWebView/Default/Cache/",
+        "/Documents and Settings/google-chrome/SomeApp/Cache/", "E01://microsoft-edge.E01/ntfs/SomeApp/Cache/",
+        "E01:/microsoft-edge.E01/ntfs/SomeApp/Cache/",
+    ])
+    def test_cache_lookup_without_a_known_folder(self, path):
+        assert detect_cache_browser_from_path(path) is None
+
+    @pytest.mark.parametrize("path, key", [
+        ("home/a/.var/app/com.opera.Opera/config/opera/Default/Service Worker/CacheStorage/", "opera"),
+        ("home/a/.var/app/com.opera.Opera/cache/opera/Default/Cache/", "opera"),
+        # A home folder copied without the user
+        ("home/.config/google-chrome/Default/Cache/", "chrome"),
+        ("Google/Chrome/User Data/Default/Cache/", "chrome"),
+    ])
+    def test_cache_lookup_of_other_folders(self, path, key):
+        assert detect_cache_browser_from_path(path) == key
 
     @pytest.mark.parametrize(
         "path, expected",

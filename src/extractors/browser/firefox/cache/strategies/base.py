@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 from core.logging import get_logger
 from core.output_paths import name_key, safe_name
 
-from ..._patterns import fork_profile_from_path
+from ..._patterns import browser_profile_from_path
 
 LOGGER = get_logger("extractors.cache_firefox.strategies")
 
@@ -387,40 +387,43 @@ def compute_file_hashes(file_path: Path) -> Tuple[str, str]:
     return md5.hexdigest(), sha256.hexdigest()
 
 
+# The folder of a cache: everything up to the last "cache2" folder
+_CACHE_FOLDER = re.compile(r"(.*/)cache2/", re.IGNORECASE | re.DOTALL)
+# A profile directly above "cache2" in a folder of no known browser:
+# Thunderbird/Profiles/<profile>, a copied mozilla/firefox/<profile>, and
+# profile.default of a Tor Browser bundle with an older layout
+_OTHER_PROFILE = re.compile(
+    r"(?:Profiles|mozilla/firefox(?!/Profiles/))/([^/]+)/$|(?:^|/)(profile\.[^/]+)/$", re.IGNORECASE
+)
+
+
 def extract_profile_from_path(path: str) -> Optional[str]:
     """
-    Extract Firefox profile name from cache path.
+    The profile name of a cache file, None if its path names no profile.
 
-    Path patterns (cross-platform):
-    - Windows: .../Mozilla/Firefox/Profiles/xxxxxxxx.profile_name/cache2/entries/...
-    - Linux:   .../.mozilla/firefox/xxxxxxxx.profile_name/cache2/entries/...
-    - macOS:   .../Library/Caches/Firefox/Profiles/xxxxxxxx.profile_name/cache2/...
+    The lookup of the other Firefox extractors decides (Firefox, Tor Browser,
+    the forks), so that a cache and the history of a profile have the same name
+    (#247). The search takes every ``cache2`` folder, also that of another
+    program: there the profile is the folder directly above ``cache2``, not a
+    folder below any ``Profiles`` higher up.
 
     Args:
-        path: Full path to cache file
+        path: Full path of a file in a ``cache2`` folder
 
     Returns:
-        Profile identifier or None
+        Profile name as written in the path, or None
     """
-    import re
-
-    # A Firefox fork: the folder below its profile or cache root (#3)
-    fork_profile = fork_profile_from_path(path)
-    if fork_profile is not None:
-        return fork_profile
-
-    # Pattern 1: Windows-style Profiles/<profile_folder>/
-    match = re.search(r'Profiles[/\\]([^/\\]+)[/\\]', path, re.IGNORECASE)
-    if match:
-        return match.group(1)
-
-    # Pattern 2: Linux-style .mozilla/firefox/<profile_folder>/cache2
-    # or mozilla/firefox/<profile_folder>/cache2
-    match = re.search(r'\.?mozilla[/\\]firefox[/\\]([^/\\]+)[/\\]cache2', path, re.IGNORECASE)
-    if match:
-        return match.group(1)
-
-    return None
+    match = _CACHE_FOLDER.match(path)
+    if match is None:
+        return None
+    folder = match.group(1)
+    # With "cache2" as the file, so that no part of the cache is the profile
+    profile = browser_profile_from_path(f"{folder}cache2")
+    # Not the "Default" of a file in the root of a fork, which is no folder
+    if profile is not None and f"/{profile}/" in f"/{folder}":
+        return profile
+    match = _OTHER_PROFILE.search(folder)
+    return (match.group(1) or match.group(2)) if match else None
 
 
 # What the extractor writes itself into the folder of a run. A copy of an

@@ -1,4 +1,4 @@
-"""Browser → Cache → Entries: the browser of a row and the Browser filter (#3).
+"""Browser → Cache → Entries: the browser of a row and the Browser filter (#3, #247).
 
 The filter was filled before the first load, so it had only "All"; and it was
 applied to the rows of the page, not to all rows.
@@ -22,6 +22,9 @@ from tests.fixtures.url_fixtures import build_url_fixture_case
 pytestmark = pytest.mark.gui_offscreen
 
 LIBREWOLF = "Users/a/AppData/Local/LibreWolf/Profiles/x.default/cache2/entries/"
+BRAVE = "AppData/Local/BraveSoftware/Brave-Browser/User Data/Default/Cache/"
+VIVALDI = "AppData/Local/Vivaldi/User Data/Default/Cache/"
+EMBEDDED = "AppData/Local/TeamViewer/EdgeBrowserControl/Persistent/EBWebView/Default/Code Cache/js/"
 FIREFOX = "Users/edgar/AppData/Local/Mozilla/Firefox/Profiles/x.default/cache2/entries/"
 
 
@@ -59,10 +62,24 @@ def add(env, folder: str, count: int, day: int, discovered_by: str = "cache_fire
     ("home/a/tor-browser/Browser/TorBrowser/Data/Browser/profile.default/cache2/entries/AB", "cache_firefox:1:r", "tor"),
     ("Users/a/AppData/Local/Thunderbird/Profiles/x/cache2/entries/AB", "cache_firefox", "firefox"),
     (None, "cache_firefox:1:r", "firefox"),
-    # The other caches: as before
+    # The Chromium caches: the folder of the browser (#247). The user names
+    # "operator" and "hedgehog" gave Opera and Edge, and Vivaldi was "chromium"
     ("Users/a/AppData/Local/Google/Chrome/User Data/Default/Cache/f_1", "cache_simple:1:r", "chrome"),
-    ("Users/a/AppData/Local/Vivaldi/User Data/Default/Cache/f_1", "cache_blockfile:1:r", "chromium"),
+    ("/Users/operator/" + BRAVE + "f_1", "cache_simple:1:r", "brave"),
+    ("E01://a.E01/ntfs/Users/hedgehog/" + BRAVE + "f_1", "cache_blockfile:1:r", "brave"),
+    ("Users/a/" + VIVALDI + "f_1", "cache_blockfile:1:r", "vivaldi"),
+    ("Google/Chrome/User Data/Default/Cache/f_1", "cache_simple", "chrome"),
+    ("Users/a/Library/Caches/Microsoft Edge/Default/Cache/Cache_Data/f_1", "cache_simple:1:r", "edge"),
+    ("home/a/.cache/opera/Default/Cache/Cache_Data/f_1", "cache_simple:1:r", "opera"),
+    # A release channel is a browser of its own
+    ("Users/a/AppData/Local/Google/Chrome Beta/User Data/Default/Cache/f_1", "cache_simple:1:r", "chrome_beta"),
+    ("home/a/.cache/microsoft-edge-dev/Default/Cache/Cache_Data/f_1", "cache_simple:1:r", "edge_dev"),
+    # An embedded browser, also with the name of a browser in its folders
+    ("Users/operator/" + EMBEDDED + "f_1", "cache_simple:1:r", "chromium"),
+    (None, "cache_blockfile:1:r", "chromium"),
+    # Safari: the extractor says it
     ("Users/a/Library/Caches/x/Cache.db", "safari_cache", "safari"),
+    ("Users/hedgehog/Library/Caches/com.apple.Safari/Cache.db", "safari_cache:1:r", "safari"),
     ("", None, "unknown"),
 ])
 def test_browser_of_a_cache_row(path, discovered_by, browser) -> None:
@@ -93,6 +110,24 @@ def test_filter_lists_the_browsers_and_covers_all_pages(qtbot, env) -> None:
     assert [combo.itemData(i) for i in range(combo.count())] == ["", "firefox", "librewolf", "zen"]
     assert combo.currentData() == "librewolf"
     assert tab._model.total_count() == 3
+
+
+def test_filter_of_the_chromium_caches_covers_all_pages(qtbot, env) -> None:
+    """The rows of the embedded browser fill the first page (#247)."""
+    add(env, "Users/operator/" + EMBEDDED, 600, day=20, discovered_by="cache_simple:1:run")
+    add(env, "Users/operator/" + BRAVE, 3, day=3, discovered_by="cache_simple:1:run")
+    add(env, "Users/hedgehog/" + BRAVE, 2, day=2, discovered_by="cache_blockfile:1:run")
+    add(env, "Users/hedgehog/" + VIVALDI, 4, day=1, discovered_by="cache_blockfile:1:run")
+    tab = CacheSubtab(env.ctx)
+    qtbot.addWidget(tab)
+    tab.load()
+    combo = tab.browser_filter
+    assert [combo.itemData(i) for i in range(combo.count())] == ["", "brave", "chromium", "vivaldi"]
+    for browser, count in (("brave", 5), ("vivaldi", 4), ("chromium", 600)):
+        combo.setCurrentIndex(combo.findData(browser))
+        tab._apply_filters()
+        assert tab._model.total_count() == count
+        assert {tab._model.get_row_data(i)["browser"] for i in range(tab._model.rowCount())} == {browser}
 
 
 def test_filter_with_the_other_filters_and_pages(env) -> None:
