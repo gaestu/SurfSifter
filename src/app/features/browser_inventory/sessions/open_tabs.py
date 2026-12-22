@@ -40,11 +40,13 @@ class OpenTabsSubtab(BaseArtifactSubtab):
         t.setColumnWidth(1, 200)   # Title
         t.setColumnWidth(2, 80)    # Browser
         t.setColumnWidth(3, 80)    # Profile
-        t.setColumnWidth(4, 80)    # Window
-        t.setColumnWidth(5, 60)    # Tab
-        t.setColumnWidth(6, 50)    # Pinned
-        t.setColumnWidth(7, 120)   # Last Accessed
-        t.setColumnWidth(8, 140)   # Tags
+        t.setColumnWidth(4, 100)   # Container
+        t.setColumnWidth(5, 80)    # Window
+        t.setColumnWidth(6, 60)    # Tab
+        t.setColumnWidth(7, 50)    # Pinned
+        t.setColumnWidth(8, 60)    # History
+        t.setColumnWidth(9, 120)   # Last Accessed
+        t.setColumnWidth(10, 140)  # Tags
 
     def _populate_filter_options(self):
         self._add_browser_options(self.browser_filter, self._model.get_available_browsers())

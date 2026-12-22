@@ -75,6 +75,8 @@ class StorageKeyDetailsDialog(QDialog):
 
         profile = self.row_data.get("profile") or "Default"
         form.addRow("Profile:", PlainLabel(profile))
+        if self.row_data.get("user_context_id") is not None:
+            form.addRow("Container:", PlainLabel(self.row_data.get("container") or "None"))
 
         form.addRow("", PlainLabel(""))  # Spacer
 

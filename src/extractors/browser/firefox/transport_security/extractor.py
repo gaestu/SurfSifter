@@ -69,12 +69,9 @@ from ...._shared.listed_file_read import listed_row, open_listed_file, stat_list
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
     FIREFOX_BROWSERS,
-    detect_browser_from_path,
-    extract_profile_from_path,
-    get_profile_root_like_patterns,
-    profile_root_check,
     get_browser_display_name,
 )
+from .._profile_search import ProfileSearch, find_profiles
 from extractors._shared.file_unit import file_unit
 from ._schemas import (
     KNOWN_ENTRY_TYPES,
@@ -252,12 +249,16 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
             open_partition = 0
 
         try:
+            profiles = find_profiles(
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks, manifest_data
+            )
             files_by_partition, rows_without_partition = self._discover_files(
                 evidence_conn,
                 evidence_id,
                 browsers_to_search,
                 open_partition,
                 callbacks,
+                profiles=profiles,
             )
         except FileListError as exc:
             return abort_on_file_list_error(
@@ -295,7 +296,9 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
 
         if total_files == 0:
             note = f"No {HSTS_FILENAME} files found in the file list"
-            manifest_data["status"] = "skipped"
+            # "partial" stays: a profiles.ini could not be read, so profiles may be missing
+            if manifest_data["status"] == "ok":
+                manifest_data["status"] = "skipped"
             manifest_data["notes"].append(note)
             callbacks.on_log(note, "info")
             LOGGER.info("No Firefox SiteSecurityServiceState.txt files found")
@@ -565,6 +568,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
         browsers: List[str],
         open_partition: int,
         callbacks: ExtractorCallbacks,
+        profiles: Optional[ProfileSearch] = None,
     ) -> tuple[Dict[int, List[Dict]], int]:
         """Find SiteSecurityServiceState.txt on all partitions through the file list.
 
@@ -584,14 +588,16 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 means the query ran and matched nothing.
         """
         # The file at any depth below the profile roots of every browser of
-        # the family, the root at the start of a folder name (#195)
+        # the family, the root at the start of a folder name (#195), and of
+        # the folders a profiles.ini names (#6)
+        profiles = profiles or ProfileSearch(FIREFOX_BROWSERS)
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
             filename_patterns=[HSTS_FILENAME],
-            path_patterns=get_profile_root_like_patterns(FIREFOX_BROWSERS),
+            path_patterns=profiles.like_patterns(),
             path_patterns_are_like=True,
-            path_check=profile_root_check(FIREFOX_BROWSERS),
+            match_check=profiles.check,
         )
 
         files_by_partition: Dict[int, List[Dict]] = {}
@@ -616,7 +622,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
             for match in matches:
                 # ESR and regular Firefox share their profile roots, so the
                 # browser comes from the path, not from the pattern.
-                browser = detect_browser_from_path(match.file_path)
+                browser = profiles.browser_of(match.file_path, match.partition_index)
                 if browser not in browsers:
                     continue
 
@@ -629,7 +635,8 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 if not has_number:
                     rows_without_partition += 1
 
-                user, profile = self._extract_user_profile_from_path(match.file_path)
+                user = self._extract_user_from_path(match.file_path)
+                profile = profiles.profile_of(match.file_path, match.partition_index)
 
                 files_by_partition.setdefault(partition_index, []).append({
                     "logical_path": match.file_path,
@@ -661,12 +668,8 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
 
         return files_by_partition, rows_without_partition
 
-    def _extract_user_profile_from_path(self, path: str) -> tuple[str, str]:
-        """Extract user and profile from Firefox path.
-
-        Returns:
-            Tuple of (user, profile) - defaults to ("unknown", "Default") if not found
-        """
+    def _extract_user_from_path(self, path: str) -> str:
+        """The user folder in a path, "unknown" if it has none."""
         import re
 
         user = "unknown"
@@ -677,7 +680,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
         if user_match:
             user = user_match.group(1)
 
-        return user, extract_profile_from_path(path)
+        return user
 
     # ─────────────────────────────────────────────────────────────────
     # File Extraction

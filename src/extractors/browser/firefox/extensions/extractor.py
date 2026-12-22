@@ -62,11 +62,8 @@ from ...._shared.extracted_paths import (
 )
 from .._patterns import (
     FIREFOX_BROWSERS,
-    detect_browser_from_path,
-    extract_profile_from_path,
-    get_profile_root_like_patterns,
-    profile_root_check,
 )
+from .._profile_search import ProfileSearch, find_profiles
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
@@ -217,8 +214,12 @@ class FirefoxExtensionsExtractor(BaseExtractor):
 
         # Find the files through the file list (all partitions)
         try:
+            profiles = find_profiles(
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks, manifest_data
+            )
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_conn, evidence_id, browsers_to_search, callbacks,
+                profiles=profiles,
             )
         except Exception as exc:
             return abort_on_discovery_error(
@@ -246,7 +247,9 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             stats.report_discovered(evidence_id, self.metadata.name, files=total_files)
 
         if total_files == 0:
-            manifest_data["status"] = "skipped"
+            # "partial" stays: a profiles.ini could not be read, so profiles may be missing
+            if manifest_data["status"] == "ok":
+                manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Firefox extension files found")
             LOGGER.info("No Firefox extension files found")
         else:
@@ -537,7 +540,8 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        profiles: Optional[ProfileSearch] = None,
     ) -> Dict[int, Dict[str, List[Dict]]]:
         """
         Discover Firefox extension files across all partitions via file_list.
@@ -564,14 +568,12 @@ class FirefoxExtensionsExtractor(BaseExtractor):
 
         # Path patterns from the profile roots of the browsers searched,
         # every browser of the family (#136, #162)
-        path_patterns = get_profile_root_like_patterns(browsers)
+        profiles = profiles or ProfileSearch(browsers)
+        path_patterns = profiles.like_patterns()
         if not path_patterns:
             # Never reached with the browsers of the family; an empty list
             # would mean no path filter at all
             return {}
-
-        # The root at the start of a folder name (#195)
-        root_check = profile_root_check(browsers)
 
         # Query file_list for extension JSON files
         json_result = discover_from_file_list(
@@ -580,7 +582,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             filename_patterns=["extensions.json", "addons.json"],
             path_patterns=path_patterns,
             path_patterns_are_like=True,
-            path_check=root_check,
+            match_check=profiles.check,
         )
 
         # Query file_list for XPI files
@@ -590,7 +592,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             path_patterns=path_patterns,
             extension_filter=[".xpi"],
             path_patterns_are_like=True,
-            path_check=root_check,
+            match_check=profiles.check,
         )
 
         if json_result.is_empty and xpi_result.is_empty:
@@ -616,11 +618,11 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             # Process JSON files
             for match in json_result.matches_by_partition.get(partition_index, []):
                 # Detect browser from path
-                browser = detect_browser_from_path(match.file_path)
+                browser = profiles.browser_of(match.file_path, match.partition_index)
                 if browser and browser not in browsers:
                     continue
 
-                profile = extract_profile_from_path(match.file_path)
+                profile = profiles.profile_of(match.file_path, match.partition_index)
 
                 json_files.append({
                     "logical_path": match.file_path,
@@ -642,11 +644,11 @@ class FirefoxExtensionsExtractor(BaseExtractor):
 
             # Process XPI files
             for match in xpi_result.matches_by_partition.get(partition_index, []):
-                browser = detect_browser_from_path(match.file_path)
+                browser = profiles.browser_of(match.file_path, match.partition_index)
                 if browser and browser not in browsers:
                     continue
 
-                profile = extract_profile_from_path(match.file_path)
+                profile = profiles.profile_of(match.file_path, match.partition_index)
                 ext_id = match.file_name.rsplit('.', 1)[0]
 
                 xpi_files.append({

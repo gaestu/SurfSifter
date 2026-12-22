@@ -67,11 +67,8 @@ from ...._shared.file_list_discovery import (
 from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import (
     FIREFOX_BROWSERS,
-    detect_browser_from_path,
-    extract_profile_from_path,
-    get_profile_root_like_patterns,
-    profile_root_check,
 )
+from .._profile_search import ProfileSearch, find_profiles
 from extractors._shared.file_unit import file_unit
 from ._parsers import (
     decompress_session_file,
@@ -207,8 +204,12 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
         # Find the session files through the file list (all partitions)
         try:
+            profiles = find_profiles(
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks, manifest_data
+            )
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_conn, evidence_id, browsers_to_search, callbacks,
+                profiles=profiles,
             )
         except Exception as exc:
             return abort_on_discovery_error(
@@ -517,6 +518,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        profiles: Optional[ProfileSearch] = None,
     ) -> Dict[int, List[Dict]]:
         """
         Discover Firefox session files across ALL partitions using file_list.
@@ -544,7 +546,8 @@ class FirefoxSessionsExtractor(BaseExtractor):
         # Path patterns from the profile roots of the browsers searched,
         # every browser of the family; Firefox ESR has the roots of Firefox
         # (#136, #162)
-        path_patterns = get_profile_root_like_patterns(browsers)
+        profiles = profiles or ProfileSearch(browsers)
+        path_patterns = profiles.like_patterns()
         if not path_patterns:
             # Never reached with the browsers of the family; an empty list
             # would mean no path filter at all
@@ -567,7 +570,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
             filename_patterns=filename_patterns,
             path_patterns=path_patterns,
             path_patterns_are_like=True,
-            path_check=profile_root_check(browsers),
+            match_check=profiles.check,
         )
 
         if result.is_empty:
@@ -584,11 +587,11 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
             for match in matches:
                 # Determine browser from path
-                browser = detect_browser_from_path(match.file_path)
+                browser = profiles.browser_of(match.file_path, match.partition_index)
                 if browser not in browsers:
                     continue
 
-                profile = extract_profile_from_path(match.file_path)
+                profile = profiles.profile_of(match.file_path, match.partition_index)
                 file_type = self._classify_session_file(match.file_path)
 
                 files_by_partition[partition_idx].append({

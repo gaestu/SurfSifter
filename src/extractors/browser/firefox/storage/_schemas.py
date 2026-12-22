@@ -34,6 +34,8 @@ KNOWN_WEBAPPSSTORE_COLUMNS: Set[str] = {
     "value",
     "secure",
     "owner",
+    "originAttributes",
+    "originKey",
 }
 
 # Table name patterns for filtering relevant unknown tables

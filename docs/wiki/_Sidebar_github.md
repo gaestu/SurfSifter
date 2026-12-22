@@ -26,6 +26,7 @@
     - [[Media|features-browser_inventory-media]]
     - [[Site Engagement|features-browser_inventory-site-engagement]]
     - [[Extensions|features-browser_inventory-extensions]]
+    - [[Profiles|features-browser_inventory-profiles]]
     - [[Web Storage|features-browser_inventory-web-storage]]
     - [[Cache|features-browser_inventory-cache]]
     - [[Form Data|features-browser_inventory-form-data]]

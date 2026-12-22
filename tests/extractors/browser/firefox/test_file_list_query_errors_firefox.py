@@ -155,7 +155,7 @@ class TestSyncData:
         assert opened == {}
         callbacks.on_error.assert_not_called()
 
-    @pytest.mark.parametrize("failing", ["discover_from_file_list", "extract_profile_from_path"])
+    @pytest.mark.parametrize("failing", ["discover_from_file_list", "listed_row"])
     def test_unexpected_discovery_error_ends_with_error(
         self, failing, partition, tmp_path, evidence_db, case_context, collector, monkeypatch
     ):
@@ -164,7 +164,7 @@ class TestSyncData:
         Before, it was logged as a warning and the run went on with the files
         found so far, ending with ``ok`` (or ``skipped`` with none):
         ``discover_from_file_list`` fails before any file is found,
-        ``extract_profile_from_path`` at the second of two files.
+        ``listed_row`` at the second of two files.
         """
         from extractors.browser.firefox.sync_data import extractor as sync_data_module
         from extractors._shared.output_reuse import unusable_run_status
@@ -309,8 +309,9 @@ class TestTorState:
 class TestSecondOfTwoQueries:
     """The first query finds a file, the second query fails: nothing is copied."""
 
-    # Position of the second discovery query, after the check of the file list
-    SECOND_DISCOVERY_QUERY = 3
+    # Position of the second discovery query, after the search for profiles.ini
+    # (#6) and the check of the file list
+    SECOND_DISCOVERY_QUERY = 4
 
     # The listed file is one that the first discovery query finds
     CASES = pytest.mark.parametrize(

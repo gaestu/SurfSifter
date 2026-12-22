@@ -45,7 +45,7 @@ KNOWN_FILE_LIST_EXTRACTORS = {
     # Firefox and Tor
     "firefox_autofill", "firefox_bookmarks", "cache_firefox", "firefox_config",
     "firefox_cookies", "firefox_downloads", "firefox_extensions", "firefox_favicons",
-    "firefox_history", "firefox_permissions", "firefox_sessions", "firefox_browser_storage",
+    "firefox_history", "firefox_permissions", "firefox_profiles", "firefox_sessions", "firefox_browser_storage",
     "firefox_sync_data", "tor_state", "firefox_transport_security",
     # IE / Edge Legacy
     "ie_classic_history", "ie_dom_storage", "edge_legacy_container", "ie_favorites",

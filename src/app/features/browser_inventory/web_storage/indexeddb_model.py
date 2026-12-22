@@ -14,7 +14,7 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor, QFont
 from app.common.gui_text import plain_tooltips
 
-from core.database import get_indexeddb_databases, get_indexeddb_entries
+from core.database import add_container_texts, get_indexeddb_databases, get_indexeddb_entries
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -37,6 +37,7 @@ class IndexedDBTableModel(QAbstractTableModel):
         "source",
         "browser",
         "profile",
+        "container",
         "value_size",
         "partition_index",
     ]
@@ -50,6 +51,7 @@ class IndexedDBTableModel(QAbstractTableModel):
         "Source",
         "Browser",
         "Profile",
+        "Container",
         "Size",
         "Partition",
     ]
@@ -63,8 +65,9 @@ class IndexedDBTableModel(QAbstractTableModel):
     COL_SOURCE = 5
     COL_BROWSER = 6
     COL_PROFILE = 7
-    COL_VALUE_SIZE = 8
-    COL_PARTITION = 9
+    COL_CONTAINER = 8
+    COL_VALUE_SIZE = 9
+    COL_PARTITION = 10
 
     ARTIFACT_TYPE = "indexeddb_entry"
 
@@ -162,6 +165,7 @@ class IndexedDBTableModel(QAbstractTableModel):
                     filtered_db_ids.append(db_id)
 
             self._database_count = len(filtered_db_ids)
+            add_container_texts(conn, self.evidence_id, self._databases.values())
 
             # Load entries for each database
             combined_rows = []
@@ -181,6 +185,8 @@ class IndexedDBTableModel(QAbstractTableModel):
                     entry["database_name"] = db_info.get("database_name", "")
                     entry["browser"] = db_info.get("browser", "")
                     entry["profile"] = db_info.get("profile", "")
+                    entry["container"] = db_info["container"]
+                    entry["user_context_id"] = db_info.get("user_context_id")
                     combined_rows.append(entry)
 
             # Sort by origin, database, object store, key

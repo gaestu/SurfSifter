@@ -103,6 +103,8 @@ ARTIFACT_PATHS = [
     f"{_FIREFOX}/extensions.json",
     f"{_FIREFOX}/addons.json",
     f"{_FIREFOX}/prefs.js",
+    f"{_FIREFOX}/compatibility.ini",
+    f"{_FIREFOX}/containers.json",
     f"{_FIREFOX}/signedInUser.json",
     f"{_FIREFOX}/SiteSecurityServiceState.txt",
     f"{_FIREFOX}/webappsstore.sqlite",

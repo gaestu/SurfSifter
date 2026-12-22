@@ -20,12 +20,14 @@ Initial implementation with schema warning support
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
 from extractors._shared.sqlite_helpers import open_copy_readonly
+from .._parsers import _parse_origin_attributes
 from ._schemas import (
     KNOWN_WEBAPPSSTORE_TABLES,
     KNOWN_WEBAPPSSTORE_COLUMNS,
@@ -52,8 +54,12 @@ except ImportError:
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
+from core.database.helpers.firefox_profiles import user_context_id_or_none
 from core.database.helpers.sql_utils import bindable_record
 from core.logging import get_logger
+
+# The origin folder of modern Local Storage and of IndexedDB
+_ORIGIN_FOLDER = re.compile(r"storage/default/([^/]+)/(?:ls|idb)/")
 
 LOGGER = get_logger("extractors.browser.firefox.storage._parsers")
 
@@ -197,6 +203,30 @@ def decode_firefox_scope(scope: str) -> str:
     return scope
 
 
+def container_of_attributes(attributes: Any) -> int:
+    """
+    The number of the Firefox container in an origin attributes suffix
+    (``^userContextId=2&firstPartyDomain=…``, #4); 0 without one: the data
+    belongs to no container.
+    """
+    if not isinstance(attributes, str) or not attributes:
+        return 0
+    return user_context_id_or_none(_parse_origin_attributes(attributes)["user_context_id"]) or 0
+
+
+def container_of_storage_path(path: str) -> Optional[int]:
+    """
+    The number of the Firefox container of a file below ``storage/default``,
+    from the name of the origin folder (``https+++example.org^userContextId=2``);
+    0 for a folder without a container, None for a path without such a folder.
+    """
+    match = _ORIGIN_FOLDER.search(path)
+    if match is None:
+        return None
+    _, caret, attributes = match.group(1).partition("^")
+    return container_of_attributes(caret + attributes)
+
+
 def decompress_modern_ls_value(
     raw_value: bytes | str | None,
     compression_type: int,
@@ -337,7 +367,12 @@ def parse_webappsstore(
             source_file, "local_storage", warning_collector
         )
 
-        cursor.execute("SELECT scope, key, value FROM webappsstore2")
+        # The container of the origin (#4); old versions have no such column
+        has_attributes = "originAttributes" in get_table_columns(conn, "webappsstore2")
+        cursor.execute(
+            f"SELECT scope, key, value, {'originAttributes' if has_attributes else 'NULL'} AS attributes "
+            "FROM webappsstore2"
+        )
         for row in cursor:
             scope = row["scope"] or ""
             origin = decode_firefox_scope(scope)
@@ -355,6 +390,7 @@ def parse_webappsstore(
                 "source_path": source_file,
                 "partition_index": partition_index,
                 "last_access_utc": None,  # Legacy format doesn't have this
+                "user_context_id": container_of_attributes(row["attributes"]) if has_attributes else None,
                 "notes": None,
             })
 
@@ -416,6 +452,8 @@ def parse_modern_localstorage(
     origin = loc.get("origin", "")
     source_file = loc.get("logical_path", str(sqlite_path))
     partition_index = loc.get("partition_index")
+
+    user_context_id = container_of_storage_path(source_file)
 
     # Track found compression/conversion types for warnings
     found_compression_types: Set[int] = set()
@@ -502,6 +540,7 @@ def parse_modern_localstorage(
                 "source_path": source_file,
                 "partition_index": partition_index,
                 "last_access_utc": last_access_utc,
+                "user_context_id": user_context_id,
                 "notes": f"compression={compression_type}" if compression_type else None,
             })
 
@@ -666,6 +705,7 @@ def parse_indexeddb_sqlite(
             "total_entries": 0,
             "source_path": source_file,
             "partition_index": partition_index,
+            "user_context_id": container_of_storage_path(source_file),
             "fs_type": loc.get("fs_type"),
             "logical_path": loc.get("logical_path"),
             "forensic_path": loc.get("forensic_path"),

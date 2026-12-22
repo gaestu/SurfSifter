@@ -45,6 +45,20 @@ def test_chromium_config_grouped_with_chromium_browsers():
     assert grouped["Other"] == []
 
 
+def test_every_firefox_extractor_is_in_the_firefox_section():
+    """Firefox Config and Firefox Profiles were shown under Other (#6)."""
+    from extractors.browser.firefox import __path__ as firefox_path
+    from extractors.extractor_registry import ExtractorRegistry
+
+    names = {
+        extractor.metadata.name for extractor in ExtractorRegistry().get_all()
+        if type(extractor).__module__.startswith("extractors.browser.firefox.")
+    }
+    assert firefox_path and "firefox_profiles" in names
+    grouped = group_extractors_by_section([_fake_extractor(name) for name in sorted(names)])
+    assert {extractor.metadata.name for extractor in grouped["Firefox Browser"]} == names
+
+
 def test_carvers_grouped_once_with_all_carver_extractors():
     """Regression test for duplicated Carvers UI sections."""
     carvers = [

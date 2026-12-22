@@ -36,6 +36,7 @@ Exports:
 - Sync Data: insert_sync_data*, get_sync_data*
 - Favicons: insert_favicon*, get_favicons*, favicon_mappings, top_sites
 - Browser Inventory: insert_browser_inventory, get_browser_inventory, delete_browser_inventory_by_run
+- Firefox Profiles: insert_firefox_*, get_firefox_*, get_container_labels
 - Browser Config: insert_browser_config*, get_browser_config*, delete_browser_config_by_run
 - Batch Operations: get_evidence_table_counts, purge_evidence_data
 - OS Indicators: insert_os_indicator*, get_os_indicators*, platform_detections
@@ -598,6 +599,21 @@ from .browser_config import (
     delete_tor_state_by_run,
 )
 
+# Firefox profiles, installations and containers
+from .firefox_profiles import (
+    insert_firefox_profiles,
+    insert_firefox_installs,
+    insert_firefox_containers,
+    get_firefox_profiles,
+    get_firefox_installs,
+    get_firefox_containers,
+    get_container_labels,
+    ContainerLabels,
+    add_container_texts,
+    container_name,
+    user_context_id_or_none,
+)
+
 # Firefox Cache Index
 from .firefox_cache_index import (
     insert_firefox_cache_index_entry,
@@ -709,7 +725,11 @@ from .extraction_warnings import (
     WARNING_TYPE_JSON_PARSE_ERROR,
     WARNING_TYPE_JSON_UNKNOWN_KEY,
     WARNING_TYPE_FILE_CORRUPT,
+    WARNING_TYPE_INI_UNKNOWN_KEY,
+    WARNING_TYPE_PROFILE_ENCRYPTED,
+    WARNING_TYPE_PROFILE_NOT_FOUND,
     CATEGORY_DATABASE,
+    CATEGORY_INI,
     CATEGORY_JSON,
     CATEGORY_LEVELDB,
     CATEGORY_BINARY,
@@ -1269,7 +1289,11 @@ __all__ = [
     "WARNING_TYPE_JSON_PARSE_ERROR",
     "WARNING_TYPE_JSON_UNKNOWN_KEY",
     "WARNING_TYPE_FILE_CORRUPT",
+    "WARNING_TYPE_INI_UNKNOWN_KEY",
+    "WARNING_TYPE_PROFILE_ENCRYPTED",
+    "WARNING_TYPE_PROFILE_NOT_FOUND",
     "CATEGORY_DATABASE",
+    "CATEGORY_INI",
     "CATEGORY_JSON",
     "CATEGORY_LEVELDB",
     "CATEGORY_BINARY",
@@ -1296,6 +1320,18 @@ __all__ = [
     "insert_tor_states",
     "get_tor_states",
     "delete_tor_state_by_run",
+    # Firefox profiles, installations and containers
+    "insert_firefox_profiles",
+    "insert_firefox_installs",
+    "insert_firefox_containers",
+    "get_firefox_profiles",
+    "get_firefox_installs",
+    "get_firefox_containers",
+    "get_container_labels",
+    "ContainerLabels",
+    "add_container_texts",
+    "container_name",
+    "user_context_id_or_none",
     # Firefox Cache Index
     "insert_firefox_cache_index_entry",
     "insert_firefox_cache_index_entries",

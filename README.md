@@ -131,6 +131,7 @@ surfsifter
 - Sync data (account metadata from signedInUser.json, synced devices)
 - Transport security (HSTS with cleartext domains)
 - Tor state (Tor Browser-specific circuit/guard data)
+- Profiles (profiles.ini, also in custom folders; installations, last version used, containers)
 
 **Internet Explorer / Legacy Edge**:
 

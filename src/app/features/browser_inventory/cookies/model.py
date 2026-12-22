@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from app.common.gui_text import plain_tooltips
 
-from core.database import get_cookies, get_distinct_cookie_browsers, get_cookie_domains
+from core.database import add_container_texts, get_cookies, get_distinct_cookie_browsers, get_cookie_domains
 from core.database import DatabaseManager
 from core.logging import get_logger
 
@@ -34,6 +34,7 @@ class CookiesTableModel(QAbstractTableModel):
         "decrypted_value",
         "browser",
         "profile",
+        "container",
         "is_secure",
         "is_httponly",
         "samesite",
@@ -50,6 +51,7 @@ class CookiesTableModel(QAbstractTableModel):
         "Decrypted Value",
         "Browser",
         "Profile",
+        "Container",
         "Secure",
         "HttpOnly",
         "SameSite",
@@ -66,13 +68,14 @@ class CookiesTableModel(QAbstractTableModel):
     COL_DECRYPTED = 3
     COL_BROWSER = 4
     COL_PROFILE = 5
-    COL_SECURE = 6
-    COL_HTTPONLY = 7
-    COL_SAMESITE = 8
-    COL_EXPIRES = 9
-    COL_ENCRYPTED = 10
-    COL_DECRYPT = 11
-    COL_TAGS = 12
+    COL_CONTAINER = 6
+    COL_SECURE = 7
+    COL_HTTPONLY = 8
+    COL_SAMESITE = 9
+    COL_EXPIRES = 10
+    COL_ENCRYPTED = 11
+    COL_DECRYPT = 12
+    COL_TAGS = 13
 
     ARTIFACT_TYPE = "cookie"
 
@@ -133,6 +136,7 @@ class CookiesTableModel(QAbstractTableModel):
                     domain=domain_filter or None,
                     limit=5000,
                 )
+                add_container_texts(conn, self.evidence_id, self._rows)
                 self._refresh_tags()
 
             logger.debug(f"Loaded {len(self._rows)} cookies")
@@ -227,6 +231,8 @@ class CookiesTableModel(QAbstractTableModel):
                 return row_data.get("browser", "").capitalize()
             elif col == self.COL_PROFILE:
                 return row_data.get("profile") or ""
+            elif col == self.COL_CONTAINER:
+                return row_data.get("container") or ""
             elif col == self.COL_SECURE:
                 return "Yes" if row_data.get("is_secure") else "No"
             elif col == self.COL_HTTPONLY:

@@ -60,13 +60,10 @@ from ...._shared.file_list_discovery import (
 from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import (
     FIREFOX_BROWSERS,
-    extract_profile_from_path,
-    detect_browser_from_path,
     get_browser_display_name,
     get_all_browsers,
-    get_profile_root_like_patterns,
-    profile_root_check,
 )
+from .._profile_search import ProfileSearch, find_profiles
 from extractors._shared.file_unit import file_unit
 from ._schemas import classify_autofill_file
 from ._parsers import (
@@ -221,8 +218,12 @@ class FirefoxAutofillExtractor(BaseExtractor):
         callbacks.on_step("Scanning for Firefox autofill databases")
 
         try:
+            profiles = find_profiles(
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks, manifest_data
+            )
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_conn, evidence_id, browsers_to_search, callbacks,
+                profiles=profiles,
             )
         except Exception as exc:
             return abort_on_discovery_error(
@@ -243,7 +244,9 @@ class FirefoxAutofillExtractor(BaseExtractor):
             stats.report_discovered(evidence_id, self.metadata.name, files=total_files)
 
         if total_files == 0:
-            manifest_data["status"] = "skipped"
+            # "partial" stays: a profiles.ini could not be read, so profiles may be missing
+            if manifest_data["status"] == "ok":
+                manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Firefox autofill files found")
             LOGGER.info("No Firefox autofill files found")
         else:
@@ -539,7 +542,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        profiles: Optional[ProfileSearch] = None,
     ) -> Dict[int, List[Dict]]:
         """
         Discover Firefox autofill files across all partitions via file_list.
@@ -566,7 +570,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
 
         # Path patterns from the profile roots of the browsers searched,
         # every browser of the family (#136, #162)
-        path_patterns = get_profile_root_like_patterns(browsers)
+        profiles = profiles or ProfileSearch(browsers)
+        path_patterns = profiles.like_patterns()
         if not path_patterns:
             # Never reached with the browsers of the family; an empty list
             # would mean no path filter at all
@@ -585,7 +590,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
             ],
             path_patterns=path_patterns,
             path_patterns_are_like=True,
-            path_check=profile_root_check(browsers),
+            match_check=profiles.check,
         )
 
         if result.is_empty:
@@ -605,12 +610,12 @@ class FirefoxAutofillExtractor(BaseExtractor):
             files_list = []
             for match in matches:
                 # Detect browser from path
-                browser = detect_browser_from_path(match.file_path)
+                browser = profiles.browser_of(match.file_path, match.partition_index)
                 if browser and browser not in browsers:
                     continue  # Skip if browser not in selection
 
                 file_type = classify_autofill_file(match.file_path)
-                profile = extract_profile_from_path(match.file_path)
+                profile = profiles.profile_of(match.file_path, match.partition_index)
 
                 files_list.append({
                     "logical_path": match.file_path,

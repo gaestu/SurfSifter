@@ -60,7 +60,11 @@ LOGGER = get_logger("extractors.cache_firefox.ingestion")
 def _browser_of(file_entry: Dict[str, Any]) -> str:
     """The browser of a manifest entry, from the folder of the file in the
     evidence (#3), as the Cache sub-tab does: the name of a cache file says
-    nothing. A ``cache2`` folder of no known browser gives ``firefox``."""
+    nothing. A ``cache2`` folder of no known browser gives ``firefox``. The
+    entry of a profile that a ``profiles.ini`` places outside the default
+    folders names its browser (#6)."""
+    if file_entry.get("browser"):
+        return file_entry["browser"]
     path = file_entry.get("logical_path") or file_entry.get("source_path") or ""
     return detect_browser_from_path(path[:path.rfind("/") + 1])
 

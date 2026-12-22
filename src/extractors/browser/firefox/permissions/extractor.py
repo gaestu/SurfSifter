@@ -55,11 +55,8 @@ from ...._shared.file_list_discovery import (
 from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import (
     FIREFOX_BROWSERS,
-    extract_profile_from_path,
-    detect_browser_from_path,
-    get_profile_root_like_patterns,
-    profile_root_check,
 )
+from .._profile_search import ProfileSearch, find_profiles
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
@@ -206,8 +203,12 @@ class FirefoxPermissionsExtractor(BaseExtractor):
 
         # The file list is the only source (all partitions)
         try:
+            profiles = find_profiles(
+                evidence_fs, evidence_conn, evidence_id, browsers, callbacks, manifest_data
+            )
             files_by_partition = self._discover_files_multi_partition(
-                evidence_fs, evidence_conn, evidence_id, browsers, callbacks
+                evidence_fs, evidence_conn, evidence_id, browsers, callbacks,
+                profiles=profiles,
             )
         except Exception as exc:
             return abort_on_discovery_error(
@@ -589,6 +590,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        profiles: Optional[ProfileSearch] = None,
     ) -> Dict[int, List[Dict]]:
         """
         Discover Firefox permission files across ALL partitions using file_list.
@@ -619,7 +621,8 @@ class FirefoxPermissionsExtractor(BaseExtractor):
 
         # Path patterns from the profile roots of the browsers searched,
         # every browser of the family (#136, #162)
-        path_patterns = get_profile_root_like_patterns(browsers)
+        profiles = profiles or ProfileSearch(browsers)
+        path_patterns = profiles.like_patterns()
         if not path_patterns:
             # Never reached with the browsers of the family; an empty list
             # would mean no path filter at all
@@ -632,7 +635,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             filename_patterns=filename_patterns,
             path_patterns=path_patterns,
             path_patterns_are_like=True,
-            path_check=profile_root_check(browsers),
+            match_check=profiles.check,
         )
 
         callbacks.on_log(f"Multi-partition discovery: {result.get_partition_summary()}")
@@ -657,12 +660,12 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                 files_by_partition[partition_index] = []
 
             # Detect browser from path
-            browser = detect_browser_from_path(path_str)
+            browser = profiles.browser_of(path_str, match.partition_index)
             if browser not in browsers:
                 # Skip if browser not in requested list
                 continue
 
-            profile = extract_profile_from_path(path_str)
+            profile = profiles.profile_of(path_str, match.partition_index)
             display_name = FIREFOX_BROWSERS.get(browser, {}).get("display_name", browser)
 
             files_by_partition[partition_index].append({

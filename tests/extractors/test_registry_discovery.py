@@ -18,6 +18,7 @@ from extractors.browser.firefox.config import FirefoxConfigExtractor
 from extractors.browser.firefox.cookies import FirefoxCookiesExtractor
 from extractors.browser.firefox.downloads import FirefoxDownloadsExtractor
 from extractors.browser.firefox.history import FirefoxHistoryExtractor
+from extractors.browser.firefox.profiles import FirefoxProfilesExtractor
 from extractors.browser.safari.bookmarks import SafariBookmarksExtractor
 from extractors.browser.safari.cookies import SafariCookiesExtractor
 from extractors.browser.safari.downloads import SafariDownloadsExtractor
@@ -47,6 +48,7 @@ EXPECTED_FIREFOX = {
     "firefox_cookies",
     "firefox_bookmarks",
     "firefox_downloads",
+    "firefox_profiles",
 }
 
 EXPECTED_SAFARI = {
@@ -70,6 +72,7 @@ REGISTRY_INSTANCES = [
     ("firefox_cookies", FirefoxCookiesExtractor),
     ("firefox_downloads", FirefoxDownloadsExtractor),
     ("firefox_history", FirefoxHistoryExtractor),
+    ("firefox_profiles", FirefoxProfilesExtractor),
     ("safari_bookmarks", SafariBookmarksExtractor),
     ("safari_cookies", SafariCookiesExtractor),
     ("safari_downloads", SafariDownloadsExtractor),

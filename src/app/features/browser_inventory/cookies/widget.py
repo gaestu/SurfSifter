@@ -48,13 +48,14 @@ class CookiesSubtab(BaseArtifactSubtab):
         t.setColumnWidth(3, 120)   # Decrypted Value
         t.setColumnWidth(4, 80)    # Browser
         t.setColumnWidth(5, 80)    # Profile
-        t.setColumnWidth(6, 50)    # Secure
-        t.setColumnWidth(7, 60)    # HttpOnly
-        t.setColumnWidth(8, 70)    # SameSite
-        t.setColumnWidth(9, 80)    # Expires
-        t.setColumnWidth(10, 60)   # Encrypted
-        t.setColumnWidth(11, 100)  # Decrypt
-        t.setColumnWidth(12, 140)  # Tags
+        t.setColumnWidth(6, 100)   # Container
+        t.setColumnWidth(7, 50)    # Secure
+        t.setColumnWidth(8, 60)    # HttpOnly
+        t.setColumnWidth(9, 70)    # SameSite
+        t.setColumnWidth(10, 80)   # Expires
+        t.setColumnWidth(11, 60)   # Encrypted
+        t.setColumnWidth(12, 100)  # Decrypt
+        t.setColumnWidth(13, 140)  # Tags
 
     def _populate_filter_options(self):
         self._add_browser_options(self.browser_filter, self._model.get_available_browsers())

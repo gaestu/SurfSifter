@@ -51,11 +51,8 @@ from ...._shared.extracted_paths import (
 from .._patterns import (
     FIREFOX_BROWSERS,
     FIREFOX_ARTIFACTS,
-    detect_browser_from_path,
-    extract_profile_from_path,
-    get_profile_root_like_patterns,
-    profile_root_check,
 )
+from .._profile_search import ProfileSearch, find_profiles
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
@@ -201,8 +198,12 @@ class FirefoxFaviconsExtractor(BaseExtractor):
 
         # Discover favicon databases through the file list (all partitions)
         try:
+            profiles = find_profiles(
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks, manifest_data
+            )
             files_by_partition = self._discover_via_file_list(
-                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks,
+                profiles=profiles,
             )
         except Exception as exc:
             return abort_on_discovery_error(
@@ -218,7 +219,9 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             collector.report_discovered(evidence_id, self.metadata.name, files=total_files)
 
         if not files_by_partition:
-            manifest_data["status"] = "skipped"
+            # "partial" stays: a profiles.ini could not be read, so profiles may be missing
+            if manifest_data["status"] == "ok":
+                manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Firefox favicon databases found")
             LOGGER.info("No Firefox favicon databases found")
         else:
@@ -452,6 +455,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        profiles: Optional[ProfileSearch] = None,
     ) -> Dict[int, List[Dict]]:
         """
         Discover favicon databases using file_list for multi-partition support.
@@ -470,7 +474,8 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         # Path patterns from the profile roots of the browsers searched,
         # every browser of the family; Firefox ESR has the roots of Firefox
         # (#136, #162)
-        path_patterns = get_profile_root_like_patterns(browsers)
+        profiles = profiles or ProfileSearch(browsers)
+        path_patterns = profiles.like_patterns()
         if not path_patterns:
             # Never reached with the browsers of the family; an empty list
             # would mean no path filter at all
@@ -483,7 +488,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             filename_patterns=["favicons.sqlite"],
             path_patterns=path_patterns,
             path_patterns_are_like=True,
-            path_check=profile_root_check(browsers),
+            match_check=profiles.check,
         )
 
         if result.is_empty:
@@ -506,11 +511,11 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             files_list = []
             for match in matches:
                 # Detect browser from path
-                browser = detect_browser_from_path(match.file_path)
+                browser = profiles.browser_of(match.file_path, match.partition_index)
                 if browser and browser not in browsers:
                     continue  # Skip if browser not in selection
 
-                profile = extract_profile_from_path(match.file_path)
+                profile = profiles.profile_of(match.file_path, match.partition_index)
 
                 files_list.append({
                     "logical_path": match.file_path,

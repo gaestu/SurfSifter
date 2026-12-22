@@ -590,6 +590,8 @@ def _open_evidence_conn(real_path: Path) -> sqlite3.Connection:
         _ensure_browser_extensions_state_source_column(conn)
         # Whether the page of a Sandbox Viewer screenshot had a verified TLS certificate (issue #184)
         _ensure_screenshots_tls_verified_column(conn)
+        # The Firefox container of a tab and of stored site data (issue #4)
+        _ensure_user_context_id_columns(conn)
         # URL search index objects (issue #62); never raises, so missing
         # FTS5 support cannot block opening the case.
         ensure_url_search_index(conn)
@@ -1279,6 +1281,21 @@ def _ensure_browser_extensions_state_source_column(conn: sqlite3.Connection) -> 
         conn.execute("ALTER TABLE browser_extensions ADD COLUMN state_source_path TEXT DEFAULT NULL")
         LOGGER.info("Added state_source_path column to browser_extensions")
         conn.commit()
+
+
+def _ensure_user_context_id_columns(conn: sqlite3.Connection) -> None:
+    """
+    Ensure the tables of tabs and of stored site data have
+    ``user_context_id`` (marker migration 0025, issue #4): the number of the
+    Firefox container. Rows written before the migration keep NULL.
+    """
+    for table in ("session_tabs", "closed_tabs", "local_storage", "indexeddb_databases"):
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        # No columns: the table is not there
+        if existing and "user_context_id" not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN user_context_id INTEGER DEFAULT NULL")
+            LOGGER.info("Added user_context_id column to %s", table)
+            conn.commit()
 
 
 def _ensure_browser_history_context_annotation_columns(conn: sqlite3.Connection) -> None:

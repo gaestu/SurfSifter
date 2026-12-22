@@ -254,16 +254,16 @@ class TestCookiesTableModel:
     """Tests for CookiesTableModel."""
 
     def test_column_count(self):
-        """Should have 13 columns, one header per column."""
+        """Should have 14 columns, one header per column."""
         from app.features.browser_inventory.cookies.model import CookiesTableModel
-        assert len(CookiesTableModel.HEADERS) == 13
-        assert len(CookiesTableModel.COLUMNS) == 13
+        assert len(CookiesTableModel.HEADERS) == 14
+        assert len(CookiesTableModel.COLUMNS) == 14
 
     def test_headers(self):
         """Should have correct header names."""
         from app.features.browser_inventory.cookies.model import CookiesTableModel
         expected_headers = [
-            "Domain", "Name", "Value", "Decrypted Value", "Browser", "Profile",
+            "Domain", "Name", "Value", "Decrypted Value", "Browser", "Profile", "Container",
             "Secure", "HttpOnly", "SameSite", "Expires", "Encrypted", "Decrypt", "Tags"
         ]
         assert CookiesTableModel.HEADERS == expected_headers

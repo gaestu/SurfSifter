@@ -1,0 +1,21 @@
+-- The Firefox container of a tab and of stored site data (issue #4).
+--
+--   session_tabs.user_context_id         the tab was open in this container
+--   closed_tabs.user_context_id          the closed tab was in this container
+--   local_storage.user_context_id        the container the data belongs to
+--   indexeddb_databases.user_context_id  the container the database belongs to
+--
+-- The number of the container in the profile (firefox_containers), 0 = no
+-- container. NULL where the source does not say it, for every other browser,
+-- and for rows written before this migration: ingest the results of Firefox
+-- Sessions and Firefox Browser Storage again to fill it. The cookies have had
+-- the number since the baseline (cookies.user_context_id; NULL there also means
+-- no container).
+--
+-- Marker migration: SQLite has no ADD COLUMN IF NOT EXISTS. The columns are
+-- added by core.database.manager._ensure_user_context_id_columns, which runs
+-- after the migrations whenever an evidence database is opened.
+--
+-- Migration 0025: user_context_id
+
+SELECT 1;

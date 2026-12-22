@@ -4,7 +4,7 @@ This section documents all extractors under `src/extractors/`.
 
 ## Browser Families
 - Chromium (`chromium.md`) — 17 extractors for Chrome, Chromium, Edge, Brave, Opera, Vivaldi, Yandex Browser, Naver Whale, Comodo Dragon, Comet, and embedded CEF/CefSharp
-- Firefox (`firefox.md`) — 14 extractors for Firefox, Firefox ESR, Tor Browser, and the Firefox forks Waterfox, LibreWolf, Floorp, Mullvad Browser, Pale Moon, GNU IceCat and Zen Browser
+- Firefox (`firefox.md`) — 16 extractors for Firefox, Firefox ESR, Tor Browser, and the Firefox forks Waterfox, LibreWolf, Floorp, Mullvad Browser, Pale Moon, GNU IceCat and Zen Browser
 - Safari (`safari.md`) — 9 extractors for macOS Safari (experimental)
 - IE Legacy (`ie-legacy.md`) — 12 extractors for Internet Explorer and Legacy Edge
 

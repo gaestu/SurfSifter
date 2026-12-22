@@ -33,11 +33,8 @@ from ...._shared.extracted_paths import (
 )
 from .._patterns import (
     FIREFOX_BROWSERS,
-    detect_browser_from_path,
-    extract_profile_from_path,
-    get_profile_root_like_patterns,
-    profile_root_check,
 )
+from .._profile_search import ProfileSearch, find_profiles
 from ._parser import parse_firefox_pref_file
 from core.database import (
     insert_browser_inventory,
@@ -140,11 +137,15 @@ class FirefoxConfigExtractor(BaseExtractor):
         # The file list is the only source for discovery (all partitions)
         callbacks.on_step("Scanning for Firefox config files")
         try:
+            profiles = find_profiles(
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks, manifest_data
+            )
             files_by_partition = self._discover_files_multi_partition(
                 evidence_conn,
                 evidence_id,
                 browsers_to_search,
                 callbacks,
+                profiles=profiles,
             )
         except Exception as exc:
             return abort_on_discovery_error(
@@ -417,6 +418,7 @@ class FirefoxConfigExtractor(BaseExtractor):
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        profiles: Optional[ProfileSearch] = None,
     ) -> Dict[Optional[int], List[Dict[str, Any]]]:
         count = require_file_list(evidence_conn, evidence_id)
 
@@ -426,7 +428,8 @@ class FirefoxConfigExtractor(BaseExtractor):
 
         # prefs.js and user.js at any depth below the profile roots of the
         # browsers searched, the root at the start of a folder name (#195)
-        path_patterns = get_profile_root_like_patterns(browsers)
+        profiles = profiles or ProfileSearch(browsers)
+        path_patterns = profiles.like_patterns()
         if not path_patterns:
             # Never reached with the browsers of the family; an empty list
             # would mean no path filter at all
@@ -438,7 +441,7 @@ class FirefoxConfigExtractor(BaseExtractor):
             filename_patterns=["prefs.js", "user.js"],
             path_patterns=path_patterns,
             path_patterns_are_like=True,
-            path_check=profile_root_check(browsers),
+            match_check=profiles.check,
         )
 
         callbacks.on_log(
@@ -462,12 +465,12 @@ class FirefoxConfigExtractor(BaseExtractor):
                 if file_type is None:
                     continue
 
-                browser = detect_browser_from_path(match.file_path)
+                browser = profiles.browser_of(match.file_path, match.partition_index)
                 if browser and browser not in browsers:
                     continue
 
                 browser = browser or "firefox"
-                profile = extract_profile_from_path(match.file_path)
+                profile = profiles.profile_of(match.file_path, match.partition_index)
                 display_name = FIREFOX_BROWSERS.get(browser, {}).get("display_name", "Mozilla Firefox")
 
                 files_by_partition.setdefault(partition, []).append({

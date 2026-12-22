@@ -93,6 +93,8 @@ EXTRACTOR_SECTIONS: List[ExtractorSection] = [
             "firefox_browser_storage",
             "firefox_sync_data",
             "firefox_transport_security",
+            "firefox_config",
+            "firefox_profiles",
             # Firefox-specific (cache)
             "cache_firefox",
             # Tor

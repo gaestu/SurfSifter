@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 from urllib.parse import urlparse
 
+from core.database.helpers.firefox_profiles import user_context_id_or_none
 from core.logging import get_logger
 
 if TYPE_CHECKING:
@@ -454,7 +455,7 @@ def parse_session_data(
                 "group_id": tab.get("groupId"),
                 "last_accessed_utc": tab_last_accessed,
                 "created_at_utc": tab_created_at,
-                "user_context_id": tab.get("userContextId"),  # Container ID
+                "user_context_id": user_context_id_or_none(tab.get("userContextId")),  # Container
                 "run_id": run_id,
                 "source_path": file_entry.get("logical_path", ""),
                 "discovered_by": discovered_by,
@@ -550,6 +551,7 @@ def _make_closed_tab_record(
         "closed_at_utc": closed_at_utc,
         "original_window_id": None,
         "original_tab_index": tab_data.get("index"),
+        "user_context_id": user_context_id_or_none(tab_data.get("userContextId")),  # Container
         "run_id": run_id,
         "source_path": file_entry.get("logical_path", ""),
         "discovered_by": discovered_by,

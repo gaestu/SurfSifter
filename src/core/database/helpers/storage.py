@@ -83,6 +83,7 @@ def insert_local_storage(
         "key": key,
         "value": kwargs.get("value"),
         "value_type": kwargs.get("value_type"),
+        "user_context_id": kwargs.get("user_context_id"),
         "run_id": kwargs.get("run_id"),
         "source_path": kwargs.get("source_path"),
         "discovered_by": kwargs.get("discovered_by"),
@@ -227,6 +228,7 @@ def insert_indexeddb_database(
         "database_version": kwargs.get("version"),
         "object_stores": kwargs.get("object_stores"),  # JSON array
         "total_entries": kwargs.get("total_entries", 0),
+        "user_context_id": kwargs.get("user_context_id"),
         "run_id": kwargs.get("run_id"),
         "source_path": kwargs.get("source_path"),
         "discovered_by": kwargs.get("discovered_by"),

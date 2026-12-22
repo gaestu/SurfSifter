@@ -360,24 +360,33 @@ def _discovery_calls(tree: ast.AST):
 
 
 def test_every_search_with_the_root_patterns_passes_the_check() -> None:
-    """The root patterns find more than the roots (``MyUsers/…``): a module
-    that uses them must pass ``path_check`` to every search with LIKE patterns."""
+    """The root patterns find more than the roots (``MyUsers/…``): they are
+    built in one place (``_profile_search.py``, #6), and a module that uses
+    them from there must pass ``ProfileSearch.check`` to every search with
+    LIKE patterns."""
+    own_patterns = []
     users = []
     missing = []
     for source in sorted(FIREFOX_SOURCE.rglob("*.py")):
-        if source.name == "_patterns.py":
+        name = source.relative_to(FIREFOX_SOURCE).as_posix()
+        if name in ("_patterns.py", "_profile_search.py"):
             continue
         tree = ast.parse(source.read_text(encoding="utf-8"))
         imported = {
             alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names
         }
-        if not imported & ROOT_PATTERN_HELPERS:
+        if imported & ROOT_PATTERN_HELPERS:
+            own_patterns.append(name)
+        if "ProfileSearch" not in imported:
             continue
-        users.append(source.relative_to(FIREFOX_SOURCE).as_posix())
+        users.append(name)
         for call in _discovery_calls(tree):
             keywords = {keyword.arg: keyword.value for keyword in call.keywords}
             like = keywords.get("path_patterns_are_like")
-            if isinstance(like, ast.Constant) and like.value is True and "path_check" not in keywords:
-                missing.append(f"{source.relative_to(FIREFOX_SOURCE).as_posix()}:{call.lineno}")
-    assert len(users) == 13, users
+            if isinstance(like, ast.Constant) and like.value is True and (
+                ast.unparse(keywords.get("match_check", ast.Constant(None))) != "profiles.check"
+            ):
+                missing.append(f"{name}:{call.lineno}")
+    assert own_patterns == []
+    assert len(users) == 14, users
     assert missing == []

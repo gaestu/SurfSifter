@@ -70,10 +70,11 @@ class StorageKeysSubtab(BaseArtifactSubtab):
         t.setColumnWidth(3, 200)   # Value
         t.setColumnWidth(4, 70)    # Browser
         t.setColumnWidth(5, 70)    # Profile
-        t.setColumnWidth(6, 50)    # Size
-        t.setColumnWidth(7, 90)    # Last Access
-        t.setColumnWidth(8, 60)    # Partition
-        t.setColumnWidth(9, 100)   # Tags
+        t.setColumnWidth(6, 100)   # Container
+        t.setColumnWidth(7, 50)    # Size
+        t.setColumnWidth(8, 90)    # Last Access
+        t.setColumnWidth(9, 60)    # Partition
+        t.setColumnWidth(10, 100)  # Tags
 
     def _populate_filter_options(self):
         self.browser_filter.blockSignals(True)

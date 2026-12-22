@@ -55,6 +55,9 @@ from ...._shared.file_list_discovery import (
     unreadable_partition_reason,
     record_skipped_partition,
 )
+from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
+from .._patterns import get_all_browsers
+from .._profile_search import load_profiles
 
 # New modular imports
 from .parser import parse_cache2_entry, Cache2ParseResult
@@ -219,9 +222,10 @@ class CacheFirefoxExtractor(BaseExtractor):
         manifest_writer.begin()
 
         # Discover files
+        label_notes: List[str] = []
         try:
             discovered_files, discovery_cancelled = self._discover_cache_files(
-                evidence_fs, output_dir, config, callbacks
+                evidence_fs, output_dir, config, callbacks, label_notes
             )
         except Exception as e:
             # No file list, a database error, or another error of the
@@ -303,6 +307,8 @@ class CacheFirefoxExtractor(BaseExtractor):
         # Files that are not read are collected here for the final manifest:
         # a note per partition, the files under skipped_files, status partial.
         skip_record: Dict[str, Any] = {"status": "ok"}
+        if label_notes:
+            skip_record["notes"] = list(label_notes)
 
         # Deleted cache files are read only with icat, which reads a file by
         # its record (#121). The others are listed under skipped_deleted with
@@ -641,12 +647,18 @@ class CacheFirefoxExtractor(BaseExtractor):
         output_dir: Path,
         config: Dict[str, Any],
         callbacks: ExtractorCallbacks,
+        label_notes: Optional[List[str]] = None,
     ) -> tuple[List[DiscoveredFile], bool]:
         """
         Discover Firefox cache files from evidence via file_list database.
 
         The file list is the only source: no filesystem is searched. It also
         provides the inode information needed for parallel icat extraction.
+
+        ``label_notes`` gets a text for each ``profiles.ini`` that could not
+        be read. The files are complete without it: every ``cache2`` folder is
+        searched. Only the browser and profile of a cache in a folder it names
+        may be missing.
 
         Raises:
             FileListMissingError: If the evidence has no file list, or there
@@ -681,6 +693,18 @@ class CacheFirefoxExtractor(BaseExtractor):
                 "Ensure file_list was generated and evidence contains Firefox cache2 data.",
                 level="warning"
             )
+            return files, False
+
+        profiles = load_profiles(evidence_fs, evidence_conn, evidence_id, get_all_browsers())
+        for note in profiles.notes:
+            note = f"{note}. The browser and profile of a cache in a folder it names may be missing."
+            callbacks.on_log(log_safe(note, EVIDENCE_TEXT_LIMIT), level="warning")
+            if label_notes is not None:
+                label_notes.append(note)
+        for file in files:
+            labels = profiles.custom_labels(file.path, file.partition_index)
+            if labels is not None:
+                file.browser, file.profile = labels
 
         return files, False
 

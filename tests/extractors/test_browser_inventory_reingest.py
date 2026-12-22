@@ -98,6 +98,7 @@ MANIFESTS: dict[str, dict] = {
     "chromium.cache": {"run_dir": True, "output_relative": True, "entry": {"artifact_type": "cache_simple"}},
     "firefox.cache": {"run_dir": True, "entry": {"artifact_type": "cache_firefox", "browser": "firefox"}},
     "firefox.permissions": {"absolute": True},
+    "firefox.profiles": {"entry": {"browser": "firefox", "file_type": "containers_json"}},
     "safari.bookmarks": {"entry": {"browser": "safari"}},
     "safari.cookies": {"entry": {"browser": "safari"}},
     "safari.downloads": {"entry": {"browser": "safari"}},

@@ -28,7 +28,7 @@ Forensic Value:
 - Split into _schemas.py and _parsers.py for maintainability
 - Use database helpers instead of raw SQL
 - Partition-aware filenames to prevent overwrites
-- Use shared extract_profile_from_path from _patterns.py
+- Use the shared profile lookup of the family (_profile_search.py)
 """
 
 from __future__ import annotations
@@ -67,11 +67,8 @@ from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .._patterns import (
     FIREFOX_BROWSERS,
-    extract_profile_from_path,
-    detect_browser_from_path,
-    get_profile_root_like_patterns,
-    profile_root_check,
 )
+from .._profile_search import ProfileSearch, find_profiles
 from ._parsers import parse_firefox_sync
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
@@ -196,8 +193,12 @@ class FirefoxSyncDataExtractor(BaseExtractor):
 
         # Find the files through the file list (all partitions)
         try:
+            profiles = find_profiles(
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks, manifest_data
+            )
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers_to_search, callbacks
+                evidence_conn, evidence_id, browsers_to_search, callbacks,
+                profiles=profiles,
             )
         except FileListError as exc:
             return abort_on_file_list_error(
@@ -225,7 +226,9 @@ class FirefoxSyncDataExtractor(BaseExtractor):
             stats.report_discovered(evidence_id, self.metadata.name, files=total_files)
 
         if total_files == 0:
-            manifest_data["status"] = "skipped"
+            # "partial" stays: a profiles.ini could not be read, so profiles may be missing
+            if manifest_data["status"] == "ok":
+                manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No signedInUser.json files found")
             LOGGER.info("No Firefox signedInUser.json files found")
         else:
@@ -667,6 +670,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        profiles: Optional[ProfileSearch] = None,
     ) -> Dict[Optional[int], List[Dict]]:
         """Discover signedInUser.json files across all partitions using discover_from_file_list.
 
@@ -691,7 +695,8 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         # signedInUser.json at any depth below the profile roots of the
         # browsers searched (Firefox ESR, a label only, gets the roots of
         # Firefox, #136), the root at the start of a folder name (#195)
-        path_patterns = get_profile_root_like_patterns(browsers)
+        profiles = profiles or ProfileSearch(browsers)
+        path_patterns = profiles.like_patterns()
 
         if not path_patterns:
             LOGGER.warning("No path patterns built for browsers: %s", browsers)
@@ -704,7 +709,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
             filename_patterns=["signedInUser.json"],
             path_patterns=path_patterns,
             path_patterns_are_like=True,
-            path_check=profile_root_check(browsers),
+            match_check=profiles.check,
         )
 
         if result.is_empty:
@@ -717,13 +722,13 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         for partition_index, matches in result.matches_by_partition.items():
             for match in matches:
                 # Determine browser from path
-                browser_key = detect_browser_from_path(match.file_path)
+                browser_key = profiles.browser_of(match.file_path, match.partition_index)
                 if browser_key not in browsers:
                     LOGGER.debug("Browser %s not in search list for: %s", browser_key, match.file_path)
                     continue
 
                 display_name = FIREFOX_BROWSERS[browser_key]["display_name"]
-                profile = extract_profile_from_path(match.file_path)
+                profile = profiles.profile_of(match.file_path, match.partition_index)
 
                 file_info = {
                     "logical_path": match.file_path,

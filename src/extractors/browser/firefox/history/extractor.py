@@ -56,11 +56,8 @@ from ...._shared.extracted_paths import (
 from .._patterns import (
     get_browser_display_name,
     get_all_browsers,
-    get_profile_root_like_patterns,
-    profile_root_check,
-    extract_profile_from_path,
-    detect_browser_from_path,
 )
+from .._profile_search import ProfileSearch, find_profiles
 from extractors._shared.file_unit import file_unit
 from ._parsers import (
     parse_history_visits,
@@ -221,8 +218,12 @@ class FirefoxHistoryExtractor(BaseExtractor):
         callbacks.on_step("Scanning for Firefox history databases")
 
         try:
+            profiles = find_profiles(
+                evidence_fs, evidence_conn, evidence_id, browsers, callbacks, manifest_data
+            )
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers, callbacks
+                evidence_conn, evidence_id, browsers, callbacks,
+                profiles=profiles,
             )
         except Exception as exc:
             return abort_on_discovery_error(
@@ -249,11 +250,16 @@ class FirefoxHistoryExtractor(BaseExtractor):
         callbacks.on_log(f"Found {len(all_history_files)} history file(s) across {len(files_by_partition)} partition(s)")
 
         if not all_history_files:
-            manifest_data["status"] = "skipped"
+            # "partial" stays: a profiles.ini could not be read, so profiles may be missing
+            if manifest_data["status"] == "ok":
+                manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Firefox history files found")
             LOGGER.info("No history files found")
             if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="success")
+                collector.finish_run(
+                    evidence_id, self.metadata.name,
+                    status="partial" if manifest_data["status"] == "partial" else "success",
+                )
         else:
             callbacks.on_progress(0, len(all_history_files), "Extracting history databases")
 
@@ -568,6 +574,7 @@ class FirefoxHistoryExtractor(BaseExtractor):
         evidence_id: int,
         browsers: List[str],
         callbacks: ExtractorCallbacks,
+        profiles: Optional[ProfileSearch] = None,
     ) -> Dict[int, List[Dict]]:
         """
         Discover Firefox history files across ALL partitions using file_list.
@@ -597,7 +604,8 @@ class FirefoxHistoryExtractor(BaseExtractor):
 
         # Firefox stores history in places.sqlite, below the profile roots
         # of the browsers searched, every browser of the family (#136, #162)
-        path_patterns = get_profile_root_like_patterns(browsers)
+        profiles = profiles or ProfileSearch(browsers)
+        path_patterns = profiles.like_patterns()
         if not path_patterns:
             # Never reached with the browsers of the family; an empty list
             # would mean no path filter at all
@@ -610,7 +618,7 @@ class FirefoxHistoryExtractor(BaseExtractor):
             filename_patterns=["places.sqlite"],
             path_patterns=path_patterns,
             path_patterns_are_like=True,
-            path_check=profile_root_check(browsers),
+            match_check=profiles.check,
         )
 
         if result.is_empty:
@@ -630,11 +638,11 @@ class FirefoxHistoryExtractor(BaseExtractor):
             files_list = []
             for match in matches:
                 # Detect browser from path
-                browser = detect_browser_from_path(match.file_path)
+                browser = profiles.browser_of(match.file_path, match.partition_index)
                 if browser and browser not in browsers:
                     continue  # Skip if browser not in selection
 
-                profile = extract_profile_from_path(match.file_path)
+                profile = profiles.profile_of(match.file_path, match.partition_index)
 
                 files_list.append({
                     "logical_path": match.file_path,

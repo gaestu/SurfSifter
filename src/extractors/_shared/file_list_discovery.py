@@ -456,6 +456,7 @@ def discover_from_file_list(
     partition_filter: Optional[Set[int]] = None,
     path_patterns_are_like: bool = False,
     path_check: Optional[Callable[[str], bool]] = None,
+    match_check: Optional[Callable[[FileListMatch], bool]] = None,
 ) -> FileListDiscoveryResult:
     """
     Query file_list for matching artifacts across ALL partitions.
@@ -483,6 +484,9 @@ def discover_from_file_list(
             a folder name, #195). The result, its counts and its partitions
             hold only the rows kept; the log line gives the number left out,
             the debug log their paths.
+        match_check: Like ``path_check``, for a check that needs the row: a
+            folder that is searched on one partition only (#6). With both, a
+            row must pass both.
 
     Returns:
         FileListDiscoveryResult with matches grouped by partition_index.
@@ -564,8 +568,12 @@ def discover_from_file_list(
         ordered = list(rows_by_rowid.values())
 
     left_out = 0
-    if path_check is not None:
-        kept = [match for match in ordered if path_check(match.file_path)]
+    if path_check is not None or match_check is not None:
+        kept = [
+            match for match in ordered
+            if (path_check is None or path_check(match.file_path))
+            and (match_check is None or match_check(match))
+        ]
         left_out = len(ordered) - len(kept)
         if left_out:
             kept_ids = {id(match) for match in kept}

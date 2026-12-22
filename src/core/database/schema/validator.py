@@ -69,6 +69,7 @@ def _apply_ensure_column_functions(conn: sqlite3.Connection) -> None:
         _ensure_browser_history_context_annotation_columns,
         _ensure_browser_extensions_state_source_column,
         _ensure_screenshots_tls_verified_column,
+        _ensure_user_context_id_columns,
     )
 
     _ensure_file_list_partition_columns(conn)
@@ -89,6 +90,7 @@ def _apply_ensure_column_functions(conn: sqlite3.Connection) -> None:
     _ensure_browser_history_context_annotation_columns(conn)
     _ensure_browser_extensions_state_source_column(conn)
     _ensure_screenshots_tls_verified_column(conn)
+    _ensure_user_context_id_columns(conn)
 
 
 def _baseline_connection() -> sqlite3.Connection:

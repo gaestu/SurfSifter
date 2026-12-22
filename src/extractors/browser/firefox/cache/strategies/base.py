@@ -47,6 +47,9 @@ class ExtractionResult:
     partition_index: Optional[int] = None
     inode: Optional[int] = None
     profile: Optional[str] = None
+    # Only for a profile that a profiles.ini places outside the default
+    # folders (#6); otherwise the ingestion takes the browser from the path
+    browser: Optional[str] = None
     logical_path: Optional[str] = None  # Original path in evidence
     artifact_type: str = "cache_firefox"  # Artifact type for manifest
     # The icat call that read the file: command, offset, exit code, stderr
@@ -94,6 +97,8 @@ class ExtractionResult:
             result["inode"] = self.inode
         if self.profile:
             result["profile"] = self.profile
+        if self.browser:
+            result["browser"] = self.browser
         if self.logical_path:
             result["logical_path"] = self.logical_path
         # Artifact type (cache_firefox, cache_index, cache_journal, cache_doomed, cache_trash)
@@ -155,6 +160,10 @@ class DiscoveredFile:
     # FileListMatch.listed_inode of the row: the inode column as stored,
     # on NTFS "<MFT entry>-<attribute type>-<attribute id>" (see icat_address)
     listed_inode: Optional[str] = None
+    # Browser and profile of a file in a profile that a profiles.ini places
+    # outside the default folders (#6): the path does not tell them
+    browser: Optional[str] = None
+    profile: Optional[str] = None
 
     def __post_init__(self):
         # An inode below 1 is no inode: TSK gives 0 when an entry has no

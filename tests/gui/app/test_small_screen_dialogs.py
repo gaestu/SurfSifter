@@ -200,6 +200,11 @@ DETAILS = {
     "app.features.browser_inventory.inventory.dialog": ["BrowserInventoryDetailsDialog"],
     "app.features.browser_inventory.media.dialog": ["MediaDetailsDialog"],
     "app.features.browser_inventory.permissions.dialog": ["PermissionDetailsDialog"],
+    "app.features.browser_inventory.profiles.dialog": [
+        "ContainerDetailsDialog",
+        "InstallDetailsDialog",
+        "ProfileDetailsDialog",
+    ],
     "app.features.browser_inventory.search_terms.dialog": ["SearchTermsDetailsDialog"],
     "app.features.browser_inventory.sessions.closed_tabs_dialog": ["ClosedTabDetailsDialog"],
     "app.features.browser_inventory.sessions.dialog": ["SessionDetailsDialog"],
@@ -528,7 +533,7 @@ WIDE = {"ImagePreviewDialog", "SandboxBrowserDialog"}
 # Never created by the application.
 UNUSED = {"BulkExtractorReuseDialog", "EnhancedProgressDialog", "PartitionSelectionDialog"}
 # Base class, not a dialog of its own.
-BASE_CLASSES = {"ScreenLimitedDialog"}
+BASE_CLASSES = {"ScreenLimitedDialog", "_FirefoxRowDialog"}
 
 
 @pytest.mark.parametrize("name", sorted(DIALOGS))

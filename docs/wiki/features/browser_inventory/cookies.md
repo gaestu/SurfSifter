@@ -19,4 +19,5 @@ Cookies subtab - parsed cookies with domain and browser context.
 - Detail dialog for a single cookie.
 
 ## Notes
+- **Container** (#4): the Firefox container (Personal, Work, …) a cookie belongs to, with its name and number, `Work (2)`. The name comes from the `containers.json` of the same profile folder and partition ([[./profiles|Profiles]]); where that file was not read or has no such number, the number alone is shown, `Container 7`. The name is the one the file has now, which can be newer than the row. The cell is empty for a cookie outside every container and for the other browsers. The details dialog has the line only for a cookie in a container.
 - Values may be encrypted or partially decoded depending on the source browser.

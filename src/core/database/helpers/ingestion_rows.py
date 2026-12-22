@@ -50,6 +50,9 @@ LOGGER = get_logger("core.database.helpers.ingestion_rows")
 # Tables with one writer: every row of the evidence belongs to that extractor
 SINGLE_WRITER_TABLES: Dict[str, str] = {
     "firefox_cache_index": "cache_firefox",
+    "firefox_profiles": "firefox_profiles",
+    "firefox_installs": "firefox_profiles",
+    "firefox_containers": "firefox_profiles",
     "tor_state": "tor_state",
     "session_storage": "chromium_browser_storage",
     "windows_users": "system_dpapi_decrypt",
@@ -182,6 +185,16 @@ _NOT_COMPARED_BY_TABLE: Dict[str, frozenset] = {
     # new row of the visit
     "browser_history": frozenset({"foreground_duration_ms", "page_end_reason", "page_end_reason_name"}),
 }
+# Columns added later, by table: a row ingested before has them empty, and its
+# tag must reach the new row, which has a value. Two rows that both have a
+# value are compared by it. Here the Firefox container (#4): the same page can
+# be open in two containers.
+_EMPTY_BEFORE_BY_TABLE: Dict[str, Tuple[str, ...]] = {
+    "session_tabs": ("user_context_id",),
+    "closed_tabs": ("user_context_id",),
+    "local_storage": ("user_context_id",),
+    "indexeddb_databases": ("user_context_id",),
+}
 
 # Columns that hold the row id of another row, where the schema does not say
 # so with a foreign key: column -> the table of that row. The id changes
@@ -242,11 +255,12 @@ def _compared_columns(
     Left out: the id, the columns of ``_NEVER_COMPARED`` and
     ``_NOT_COMPARED_BY_TABLE``, ``also_left_out`` (what an extractor fills
     with the time of the ingestion), columns SQLite fills with the time of
-    the insert, and the columns that hold the id of another row.
+    the insert, and the columns that hold the id of another row. The columns
+    of ``_EMPTY_BEFORE_BY_TABLE`` are compared apart, see ``_equal_new_rows``.
     """
     left_out = (
         _NEVER_COMPARED | set(_references(conn, table)) | set(also_left_out)
-        | _NOT_COMPARED_BY_TABLE.get(table, frozenset())
+        | _NOT_COMPARED_BY_TABLE.get(table, frozenset()) | set(_EMPTY_BEFORE_BY_TABLE.get(table, ()))
     )
     names = []
     for _cid, name, _type, _notnull, default, pk in _table_info(conn, table):
@@ -291,7 +305,13 @@ class _TaggedRow:
     old_id: int
     signature: Tuple[Any, ...]
     description: str
+    # The values of the columns of _EMPTY_BEFORE_BY_TABLE
+    later: Tuple[Any, ...] = ()
     kinds: List[str] = field(default_factory=list)
+    # Its place among the old rows that say the same, and their number; 0 if
+    # the place does not count (see ExtractorRows._note_places)
+    place: int = 0
+    equal_rows: int = 0
 
 
 class ExtractorRows:
@@ -590,8 +610,9 @@ class ExtractorRows:
                 continue
             references = self._replaced_references(table)
             condition, params = self._owner_condition(table, alias="t")
+            later = _EMPTY_BEFORE_BY_TABLE.get(table, ())
             select = ", ".join(
-                f"t.{_quote(column)}" for column in [*compared, *(column for column, _p in references)]
+                f"t.{_quote(column)}" for column in [*later, *compared, *(column for column, _p in references)]
             )
             by_id: Dict[int, _TaggedRow] = {}
             for kind in kinds:
@@ -603,19 +624,64 @@ class ExtractorRows:
                     [self.evidence_id, *params, self.evidence_id, kind],
                 ).fetchall()
                 for row in rows:
-                    old_id, values = int(row[0]), tuple(row[1:])
+                    old_id, values = int(row[0]), tuple(row[1 + len(later):])
                     tagged = by_id.get(old_id)
                     if tagged is None:
                         tagged = by_id[old_id] = _TaggedRow(
                             old_id=old_id,
                             signature=self._signature(table, values, len(compared), references),
                             description=_describe(compared, values[:len(compared)]),
+                            later=tuple(row[1:1 + len(later)]),
                         )
                     tagged.kinds.append(kind)
             if by_id:
                 self._tagged[table] = [by_id[old_id] for old_id in sorted(by_id)]
+                self._note_places(table)
                 noted += len(by_id)
         return noted
+
+    def _note_places(self, table: str) -> None:
+        """Note the place of each tagged row from before a column of
+        ``_EMPTY_BEFORE_BY_TABLE`` among the old rows that say the same. The
+        new rows can differ in that column, so it matters which one gets the
+        tag; the equal rows of a file are written in the same order again."""
+        later = _EMPTY_BEFORE_BY_TABLE.get(table, ())
+        empty = (None,) * len(later)
+        tagged_rows = {row.signature: [] for row in self._tagged[table] if row.later == empty} if later else {}
+        if not tagged_rows:
+            return
+        for tagged in self._tagged[table]:
+            if tagged.signature in tagged_rows:
+                tagged_rows[tagged.signature].append(tagged)
+        compared = self._compared(table)
+        references = self._replaced_references(table)
+        own = len(compared)
+        own_values = {signature[:own] for signature in tagged_rows}
+        select = ", ".join(
+            f"t.{_quote(column)}" for column in [*compared, *(column for column, _p in references), *later]
+        )
+        condition, params = self._owner_condition(table, alias="t")
+        candidates = [
+            tuple(row) for row in self.conn.execute(
+                f"SELECT t.id, {select} FROM {_quote(table)} t WHERE t.evidence_id = ?{condition} ORDER BY t.id",
+                [self.evidence_id, *params],
+            ) if tuple(row)[1:own + 1] in own_values
+        ]
+        equal: Dict[Tuple[Any, ...], List[int]] = {}
+        numbered = set()
+        for row in candidates:
+            end = len(row) - len(later)
+            signature = self._signature(table, row[1:end], own, references)
+            if signature in tagged_rows:
+                equal.setdefault(signature, []).append(int(row[0]))
+                if row[end:] != empty:
+                    numbered.add(signature)
+        for signature, ids in equal.items():
+            if signature in numbered:
+                continue
+            places = {old_id: place for place, old_id in enumerate(ids)}
+            for tagged in tagged_rows[signature]:
+                tagged.place, tagged.equal_rows = places[tagged.old_id], len(ids)
 
     def carry_tags(self) -> CarriedTags:
         """Move the tags of the replaced rows to the equal new rows.
@@ -624,7 +690,10 @@ class ExtractorRows:
         same value (NULL equals NULL) and the rows they point at say the
         same. When several old rows are equal to each other, the first takes
         the first equal new row, the second the second, in the order of
-        their ids. A tag whose row has no equal new row is removed and
+        their ids. A column of ``_EMPTY_BEFORE_BY_TABLE`` counts only where
+        the old row has a value in it; without one the row takes the new row
+        at its own place among the equal ones (``_note_places``), if there are
+        as many as before. A tag whose row has no equal new row is removed and
         returned in ``lost``.
 
         The new rows of a table are read once, whatever the number of tags.
@@ -667,12 +736,15 @@ class ExtractorRows:
         compared = self._compared(table)
         references = self._replaced_references(table)
         own = len(compared)
-        # Old rows that wait for a new row, by what they say; lowest id first
-        waiting: Dict[Tuple[Any, ...], List[int]] = {}
+        later = _EMPTY_BEFORE_BY_TABLE.get(table, ())
+        # Old rows that wait for a new row, by what they say and then by the
+        # columns added later; lowest id last
+        waiting: Dict[Tuple[Any, ...], Dict[Tuple[Any, ...], List[int]]] = {}
         for tagged in reversed(tagged_rows):
-            waiting.setdefault(tagged.signature, []).append(tagged.old_id)
+            waiting.setdefault(tagged.signature, {}).setdefault(tagged.later, []).append(tagged.old_id)
+        empty = (None,) * len(later)
         own_values = {signature[:own] for signature in waiting}
-        select = ", ".join(_quote(column) for column in [*compared, *(column for column, _p in references)])
+        select = ", ".join(_quote(column) for column in [*compared, *(column for column, _p in references), *later])
         # Read to the end before anything else runs on the connection
         candidates = [
             tuple(row) for row in self.conn.execute(
@@ -680,18 +752,48 @@ class ExtractorRows:
                 (self.evidence_id, self._marks[table]),
             ) if tuple(row)[1:own + 1] in own_values
         ]
-        found: Dict[int, int] = {}
+        found = self._found_by_place(table, tagged_rows, candidates)
+        for signature in {tagged.signature for tagged in tagged_rows if tagged.old_id in found}:
+            del waiting[signature]
         for row in candidates:
             if not waiting:
                 break
-            signature = self._signature(table, row[1:], own, references)
-            old_ids = waiting.get(signature)
+            end = len(row) - len(later)
+            signature = self._signature(table, row[1:end], own, references)
+            by_later = waiting.get(signature)
+            if by_later is None:
+                continue
+            key = row[end:] if row[end:] in by_later else empty
+            old_ids = by_later.get(key)
             if not old_ids:
                 continue
             found[old_ids.pop()] = int(row[0])
             if not old_ids:
-                del waiting[signature]
+                del by_later[key]
+                if not by_later:
+                    del waiting[signature]
         return found
+
+    def _found_by_place(
+        self, table: str, tagged_rows: List[_TaggedRow], candidates: List[Tuple[Any, ...]]
+    ) -> Dict[int, int]:
+        """The new rows of the tagged rows with a place (``_note_places``)
+        that have as many equal new rows as they had old ones."""
+        placed = [tagged for tagged in tagged_rows if tagged.equal_rows]
+        if not placed:
+            return {}
+        references = self._replaced_references(table)
+        own = len(self._compared(table))
+        end = 1 + own + len(references)
+        new_ids: Dict[Tuple[Any, ...], List[int]] = {tagged.signature: [] for tagged in placed}
+        for row in candidates:
+            ids = new_ids.get(self._signature(table, row[1:end], own, references))
+            if ids is not None:
+                ids.append(int(row[0]))
+        return {
+            tagged.old_id: new_ids[tagged.signature][tagged.place]
+            for tagged in placed if len(new_ids[tagged.signature]) == tagged.equal_rows
+        }
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> List[str]:

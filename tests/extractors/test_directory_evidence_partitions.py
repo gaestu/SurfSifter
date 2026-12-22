@@ -113,6 +113,7 @@ CASES = [
     Case("firefox_favicons", [f"{FIREFOX}/favicons.sqlite"]),
     Case("firefox_history", [f"{FIREFOX}/places.sqlite"]),
     Case("firefox_permissions", [f"{FIREFOX}/permissions.sqlite"]),
+    Case("firefox_profiles", [f"{FIREFOX}/compatibility.ini", f"{FIREFOX}/containers.json"]),
     Case("firefox_sessions", [f"{FIREFOX}/sessionstore.jsonlz4"]),
     Case("firefox_sync_data", [f"{FIREFOX}/signedInUser.json"]),
     Case("cache_firefox", [

@@ -230,6 +230,43 @@ def config(out: Path, mp):
     write_manifest(out, [_entry(path, "config", file_type="prefs_js")])
 
 
+def profiles(out: Path, mp):
+    ini = out / "profiles.ini"
+    ini.write_text(
+        "[Install308046B0AF4A39CB]\nDefault=Profiles/abc.default-release\nLocked=1\n\n"
+        "[Profile1]\nName=old\nIsRelative=1\nPath=Profiles/gone.old\nDefault=1\n\n"
+        "[Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/abc.default-release\n\n"
+        "[General]\nStartWithLastProfile=1\nVersion=2\n"
+    )
+    compatibility = out / "compatibility.ini"
+    compatibility.write_text(
+        "[Compatibility]\nLastVersion=128.0_20240704121409/20240704121409\nLastOSABI=WINNT_x86_64-msvc\n"
+    )
+    containers = out / "containers.json"
+    containers.write_text(json.dumps({"version": 5, "lastUserContextId": 6, "identities": [
+        {"userContextId": 1, "public": True, "icon": "fingerprint", "color": "blue", "l10nId": "user-context-personal"},
+        {"userContextId": 6, "public": True, "icon": "circle", "color": "red", "name": "Case"},
+    ]}))
+    beside = LOGICAL.split("Profiles/")[0]
+    write_manifest(
+        out,
+        [
+            _entry(ini, "profiles", file_type="profiles_ini", profile=None, logical_path=beside + "profiles.ini"),
+            _entry(compatibility, "profiles", file_type="compatibility_ini"),
+            _entry(containers, "profiles", file_type="containers_json"),
+        ],
+        profile_folders=[
+            {"profiles_ini": beside + "profiles.ini", "profiles_ini_partition": 1, "section": section,
+             "browser": "firefox", "state": state, "folder": folder, "partition_index": 1, "note": None}
+            for section, state, folder in (
+                ("Profile0", "default", LOGICAL.rstrip("/")),
+                # Its warning is a row too
+                ("Profile1", "not_found", beside + "Profiles/gone.old"),
+            )
+        ],
+    )
+
+
 def sessions(out: Path, mp):
     import lz4.block
 
@@ -378,6 +415,9 @@ FIXTURES = {
     "firefox_sync_data": ReingestFixture(sync_data, ("sync_data",)),
     "firefox_transport_security": ReingestFixture(transport_security, ("hsts_entries", "extraction_warnings")),
     "firefox_config": ReingestFixture(config, ("browser_config", "extraction_warnings")),
+    "firefox_profiles": ReingestFixture(
+        profiles, ("firefox_profiles", "firefox_installs", "firefox_containers", "extraction_warnings"),
+    ),
     "firefox_sessions": ReingestFixture(sessions, ("session_tabs", "urls")),
     "firefox_browser_storage": ReingestFixture(
         browser_storage,

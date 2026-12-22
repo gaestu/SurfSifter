@@ -169,7 +169,7 @@ class SequentialExtractionStrategy(ExtractionStrategy):
                     partition_index=file.partition_index,
                 )
 
-            profile = extract_profile_from_path(file.path)
+            profile = file.profile or extract_profile_from_path(file.path)
 
             return ExtractionResult(
                 success=True,
@@ -182,6 +182,7 @@ class SequentialExtractionStrategy(ExtractionStrategy):
                 inode=file.inode,
                 logical_path=file.path,
                 profile=profile,
+                browser=file.browser,
                 artifact_type=file.artifact_type,
                 read_record=read_record,
             )

@@ -12,7 +12,7 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor, QFont
 from app.common.gui_text import plain_tooltips
 
-from core.database import get_local_storage, get_session_storage
+from core.database import add_container_texts, get_local_storage, get_session_storage
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -36,6 +36,7 @@ class StorageKeysTableModel(QAbstractTableModel):
         "value",
         "browser",
         "profile",
+        "container",
         "value_size",
         "last_access_utc",
         "partition_index",
@@ -49,6 +50,7 @@ class StorageKeysTableModel(QAbstractTableModel):
         "Value",
         "Browser",
         "Profile",
+        "Container",
         "Size",
         "Last Access",
         "Partition",
@@ -62,10 +64,11 @@ class StorageKeysTableModel(QAbstractTableModel):
     COL_VALUE = 3
     COL_BROWSER = 4
     COL_PROFILE = 5
-    COL_VALUE_SIZE = 6
-    COL_LAST_ACCESS = 7
-    COL_PARTITION = 8
-    COL_TAGS = 9
+    COL_CONTAINER = 6
+    COL_VALUE_SIZE = 7
+    COL_LAST_ACCESS = 8
+    COL_PARTITION = 9
+    COL_TAGS = 10
 
     # Artifact types for tagging (one per storage type)
     ARTIFACT_TYPE_LOCAL = "local_storage"
@@ -195,6 +198,7 @@ class StorageKeysTableModel(QAbstractTableModel):
                 r.get("key", ""),
             ))
 
+            add_container_texts(conn, self.evidence_id, combined_rows)
             self._rows = combined_rows
 
             # Refresh tags for both storage types

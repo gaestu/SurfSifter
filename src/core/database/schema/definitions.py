@@ -72,6 +72,9 @@ __all__ = [
     "LOCAL_STORAGE_SCHEMA",
     "SESSION_STORAGE_SCHEMA",
     "INDEXEDDB_DATABASES_SCHEMA",
+    "FIREFOX_PROFILES_SCHEMA",
+    "FIREFOX_INSTALLS_SCHEMA",
+    "FIREFOX_CONTAINERS_SCHEMA",
     "INDEXEDDB_ENTRIES_SCHEMA",
     "SYNC_DATA_SCHEMA",
     "SYNCED_DEVICES_SCHEMA",
@@ -1161,6 +1164,8 @@ SESSION_TABS_SCHEMA = TableSchema(
         Column("pinned", "INTEGER", default=0),
         Column("group_id", "INTEGER"),
         Column("last_accessed_utc", "TEXT"),
+        # The number of the Firefox container, 0 = none (migration 0025, #4)
+        Column("user_context_id", "INTEGER"),
         Column("run_id", "TEXT", nullable=False),
         Column("source_path", "TEXT", nullable=False),
         Column("discovered_by", "TEXT"),
@@ -1233,6 +1238,8 @@ CLOSED_TABS_SCHEMA = TableSchema(
         Column("closed_at_utc", "TEXT"),
         Column("original_window_id", "INTEGER"),
         Column("original_tab_index", "INTEGER"),
+        # The number of the Firefox container, 0 = none (migration 0025, #4)
+        Column("user_context_id", "INTEGER"),
         Column("run_id", "TEXT", nullable=False),
         Column("source_path", "TEXT", nullable=False),
         Column("discovered_by", "TEXT"),
@@ -1567,6 +1574,8 @@ LOCAL_STORAGE_SCHEMA = TableSchema(
         # The extractor that wrote the row (migration 0016, #155); the
         # ingestion frame fills it where the insert leaves it open
         Column("discovered_by", "TEXT"),
+        # The number of the Firefox container, 0 = none (migration 0025, #4)
+        Column("user_context_id", "INTEGER"),
     ],
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["origin", "key"],
@@ -1636,6 +1645,8 @@ INDEXEDDB_DATABASES_SCHEMA = TableSchema(
         # The extractor that wrote the row (migration 0016, #155); the
         # ingestion frame fills it where the insert leaves it open
         Column("discovered_by", "TEXT"),
+        # The number of the Firefox container, 0 = none (migration 0025, #4)
+        Column("user_context_id", "INTEGER"),
     ],
     conflict_action=ConflictAction.FAIL,
     sortable_columns=["origin", "database_name"],
@@ -2123,6 +2134,124 @@ DECRYPT_AUDIT_SCHEMA = TableSchema(
 )
 
 
+# Profiles, installations and containers of Firefox (migration 0024, #6, #4)
+
+FIREFOX_PROFILES_SCHEMA = TableSchema(
+    name="firefox_profiles",
+    columns=[
+        Column("id", "INTEGER", nullable=False),
+        Column("evidence_id", "INTEGER", nullable=False),
+        Column("run_id", "TEXT", nullable=False),
+        Column("browser", "TEXT", nullable=False),
+        Column("profile", "TEXT"),
+        Column("profile_name", "TEXT"),
+        Column("section", "TEXT"),
+        Column("path_written", "TEXT"),
+        Column("is_relative", "INTEGER"),
+        Column("is_default", "INTEGER"),
+        Column("default_of_installs", "TEXT"),
+        Column("start_with_last", "INTEGER"),
+        Column("store_id", "TEXT"),
+        Column("show_selector", "INTEGER"),
+        Column("in_profiles_ini", "INTEGER"),
+        Column("folder_state", "TEXT", nullable=False),
+        Column("folder_path", "TEXT"),
+        Column("folder_partition", "INTEGER"),
+        Column("last_version", "TEXT"),
+        Column("app_build_id", "TEXT"),
+        Column("platform_build_id", "TEXT"),
+        Column("os_abi", "TEXT"),
+        Column("platform_dir", "TEXT"),
+        Column("app_dir", "TEXT"),
+        Column("encrypted_databases", "INTEGER"),
+        Column("compatibility_path", "TEXT"),
+        Column("source_path", "TEXT", nullable=False),
+        Column("partition_index", "INTEGER"),
+        Column("fs_type", "TEXT"),
+        Column("logical_path", "TEXT"),
+        Column("forensic_path", "TEXT"),
+        Column("notes", "TEXT"),
+        Column("created_at_utc", "TEXT"),
+    ],
+    conflict_action=ConflictAction.FAIL,
+    default_order=[OrderColumn("partition_index", "ASC"), OrderColumn("source_path", "ASC"), OrderColumn("id", "ASC")],
+    sortable_columns=["partition_index", "source_path", "id"],
+    filterable_columns=[
+        FilterColumn("browser", [FilterOp.EQ]),
+    ],
+    supports_run_delete=True,
+)
+
+
+FIREFOX_INSTALLS_SCHEMA = TableSchema(
+    name="firefox_installs",
+    columns=[
+        Column("id", "INTEGER", nullable=False),
+        Column("evidence_id", "INTEGER", nullable=False),
+        Column("run_id", "TEXT", nullable=False),
+        Column("browser", "TEXT", nullable=False),
+        Column("install_hash", "TEXT", nullable=False),
+        Column("default_path", "TEXT"),
+        Column("default_profile", "TEXT"),
+        Column("is_locked", "INTEGER"),
+        Column("file_name", "TEXT", nullable=False),
+        Column("source_path", "TEXT", nullable=False),
+        Column("partition_index", "INTEGER"),
+        Column("fs_type", "TEXT"),
+        Column("logical_path", "TEXT"),
+        Column("forensic_path", "TEXT"),
+        Column("notes", "TEXT"),
+        Column("created_at_utc", "TEXT"),
+    ],
+    conflict_action=ConflictAction.FAIL,
+    default_order=[OrderColumn("partition_index", "ASC"), OrderColumn("source_path", "ASC"), OrderColumn("id", "ASC")],
+    sortable_columns=["partition_index", "source_path", "id"],
+    filterable_columns=[
+        FilterColumn("browser", [FilterOp.EQ]),
+    ],
+    supports_run_delete=True,
+)
+
+
+FIREFOX_CONTAINERS_SCHEMA = TableSchema(
+    name="firefox_containers",
+    columns=[
+        Column("id", "INTEGER", nullable=False),
+        Column("evidence_id", "INTEGER", nullable=False),
+        Column("run_id", "TEXT", nullable=False),
+        Column("browser", "TEXT", nullable=False),
+        Column("profile", "TEXT"),
+        Column("user_context_id", "INTEGER", nullable=False),
+        Column("name", "TEXT"),
+        Column("l10n_id", "TEXT"),
+        Column("icon", "TEXT"),
+        Column("color", "TEXT"),
+        Column("is_public", "INTEGER"),
+        Column("is_policy", "INTEGER"),
+        Column("policy_id", "TEXT"),
+        Column("access_key", "TEXT"),
+        Column("telemetry_id", "INTEGER"),
+        Column("site_associations", "TEXT"),
+        Column("file_version", "INTEGER"),
+        Column("last_user_context_id", "INTEGER"),
+        Column("source_path", "TEXT", nullable=False),
+        Column("partition_index", "INTEGER"),
+        Column("fs_type", "TEXT"),
+        Column("logical_path", "TEXT"),
+        Column("forensic_path", "TEXT"),
+        Column("notes", "TEXT"),
+        Column("created_at_utc", "TEXT"),
+    ],
+    conflict_action=ConflictAction.FAIL,
+    default_order=[OrderColumn("partition_index", "ASC"), OrderColumn("source_path", "ASC"), OrderColumn("user_context_id", "ASC")],
+    sortable_columns=["partition_index", "source_path", "user_context_id"],
+    filterable_columns=[
+        FilterColumn("browser", [FilterOp.EQ]),
+    ],
+    supports_run_delete=True,
+)
+
+
 # The table is in every evidence database (migration 0003). Nothing writes to
 # it or reads it: the helpers for it, with a scan of other tables for traces
 # of the Tor Browser, were never called and are removed. The table and this
@@ -2200,6 +2329,9 @@ TABLE_SCHEMAS: Dict[str, TableSchema] = {
     "local_storage": LOCAL_STORAGE_SCHEMA,
     "session_storage": SESSION_STORAGE_SCHEMA,
     "indexeddb_databases": INDEXEDDB_DATABASES_SCHEMA,
+    "firefox_profiles": FIREFOX_PROFILES_SCHEMA,
+    "firefox_installs": FIREFOX_INSTALLS_SCHEMA,
+    "firefox_containers": FIREFOX_CONTAINERS_SCHEMA,
     "indexeddb_entries": INDEXEDDB_ENTRIES_SCHEMA,
     "sync_data": SYNC_DATA_SCHEMA,
     "synced_devices": SYNCED_DEVICES_SCHEMA,

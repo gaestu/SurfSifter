@@ -31,6 +31,7 @@ from app.features.browser_inventory.browser_config import BrowserConfigSubtab
 from app.features.browser_inventory.autofill import AutofillContainer
 from app.features.browser_inventory.sessions import SessionsContainer
 from app.features.browser_inventory.web_storage import WebStorageContainer
+from app.features.browser_inventory.profiles import ProfilesContainer
 
 # Cache (container with nested tabs: Entries + Index)
 from app.features.browser_inventory.cache import CacheContainer
@@ -61,6 +62,7 @@ class BrowserInventoryTab(QWidget):
     - Site Engagement: Chromium site engagement scores
     - Extensions: Browser extensions with risk analysis
     - Browser Config: Parsed browser configuration key/value records
+    - Profiles: Firefox profiles, installations and containers
     - Web Storage: LocalStorage, SessionStorage, IndexedDB, auth tokens
     - Cache: Browser cache entries with pagination
     """
@@ -127,6 +129,7 @@ class BrowserInventoryTab(QWidget):
         self._site_engagement = SiteEngagementSubtab(self._ctx, parent=self)
         self._extensions = ExtensionsSubtab(self._ctx, parent=self)
         self._browser_config = BrowserConfigSubtab(self._ctx, parent=self)
+        self._profiles = ProfilesContainer(self._ctx, parent=self)
         self._web_storage = WebStorageContainer(self._ctx, parent=self)
         self._cache = CacheContainer(self._ctx, parent=self)
 
@@ -145,8 +148,9 @@ class BrowserInventoryTab(QWidget):
             self._site_engagement, # 10
             self._extensions,      # 11
             self._browser_config,  # 12
-            self._web_storage,     # 13
-            self._cache,           # 14
+            self._profiles,        # 13
+            self._web_storage,     # 14
+            self._cache,           # 15
         ]
 
         # Add tabs
@@ -163,6 +167,7 @@ class BrowserInventoryTab(QWidget):
         self.subtabs.addTab(self._site_engagement, "Site Engagement")
         self.subtabs.addTab(self._extensions, "Extensions")
         self.subtabs.addTab(self._browser_config, "Browser Config")
+        self.subtabs.addTab(self._profiles, "Profiles")
         self.subtabs.addTab(self._web_storage, "Web Storage")
         self.subtabs.addTab(self._cache, "Cache")
         self.subtabs.currentChanged.connect(self._on_subtab_changed)

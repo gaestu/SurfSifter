@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from app.common.gui_text import plain_tooltips
 
-from core.database import get_session_tabs
+from core.database import add_container_texts, get_session_tabs
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -30,6 +30,7 @@ class SessionTabsTableModel(QAbstractTableModel):
         "title",
         "browser",
         "profile",
+        "container",
         "window_id",
         "tab_index",  # DB uses tab_index, not tab_id
         "pinned",
@@ -43,6 +44,7 @@ class SessionTabsTableModel(QAbstractTableModel):
         "Title",
         "Browser",
         "Profile",
+        "Container",
         "Window",
         "Tab",
         "Pinned",
@@ -56,12 +58,13 @@ class SessionTabsTableModel(QAbstractTableModel):
     COL_TITLE = 1
     COL_BROWSER = 2
     COL_PROFILE = 3
-    COL_WINDOW = 4
-    COL_TAB = 5
-    COL_PINNED = 6
-    COL_HISTORY = 7
-    COL_LAST_ACCESSED = 8
-    COL_TAGS = 9
+    COL_CONTAINER = 4
+    COL_WINDOW = 5
+    COL_TAB = 6
+    COL_PINNED = 7
+    COL_HISTORY = 8
+    COL_LAST_ACCESSED = 9
+    COL_TAGS = 10
 
     ARTIFACT_TYPE = "session_tab"
 
@@ -120,6 +123,7 @@ class SessionTabsTableModel(QAbstractTableModel):
                     limit=5000,
                 )
                 self._load_history_counts(conn)
+                add_container_texts(conn, self.evidence_id, self._rows)
                 self._refresh_tags()
 
             logger.debug(f"Loaded {len(self._rows)} session tabs")
@@ -232,6 +236,8 @@ class SessionTabsTableModel(QAbstractTableModel):
                 return row_data.get("browser", "").capitalize()
             elif col == self.COL_PROFILE:
                 return row_data.get("profile") or ""
+            elif col == self.COL_CONTAINER:
+                return row_data.get("container") or ""
             elif col == self.COL_WINDOW:
                 return row_data.get("window_id") or ""
             elif col == self.COL_TAB:

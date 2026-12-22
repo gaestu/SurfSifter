@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from app.common.gui_text import plain_tooltips
 
-from core.database import get_closed_tabs
+from core.database import add_container_texts, get_closed_tabs
 from core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -29,6 +29,7 @@ class ClosedTabsTableModel(QAbstractTableModel):
         "title",
         "browser",
         "profile",
+        "container",
         "closed_at_utc",
         "original_window_id",
         "original_tab_index",
@@ -40,6 +41,7 @@ class ClosedTabsTableModel(QAbstractTableModel):
         "Title",
         "Browser",
         "Profile",
+        "Container",
         "Closed At",
         "Window",
         "Tab",
@@ -50,10 +52,11 @@ class ClosedTabsTableModel(QAbstractTableModel):
     COL_TITLE = 1
     COL_BROWSER = 2
     COL_PROFILE = 3
-    COL_CLOSED_AT = 4
-    COL_WINDOW = 5
-    COL_TAB = 6
-    COL_TAGS = 7
+    COL_CONTAINER = 4
+    COL_CLOSED_AT = 5
+    COL_WINDOW = 6
+    COL_TAB = 7
+    COL_TAGS = 8
 
     ARTIFACT_TYPE = "closed_tab"
 
@@ -93,6 +96,7 @@ class ClosedTabsTableModel(QAbstractTableModel):
                     browser=browser_filter or None,
                     limit=5000,
                 )
+                add_container_texts(conn, self.evidence_id, self._rows)
                 self._refresh_tags()
 
             logger.debug("Loaded %d closed tabs", len(self._rows))
@@ -168,6 +172,8 @@ class ClosedTabsTableModel(QAbstractTableModel):
                 return row_data.get("browser", "").capitalize()
             elif col == self.COL_PROFILE:
                 return row_data.get("profile") or ""
+            elif col == self.COL_CONTAINER:
+                return row_data.get("container") or ""
             elif col == self.COL_CLOSED_AT:
                 ts = row_data.get("closed_at_utc")
                 if ts:

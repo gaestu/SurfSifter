@@ -25,13 +25,8 @@ from ...._shared.extracted_paths import stored_path
 from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.sqlite_companions import copy_sqlite_companions
 
-from .._patterns import (
-    FIREFOX_BROWSERS,
-    get_artifact_like_patterns,
-    profile_root_check,
-    extract_profile_from_path as patterns_extract_profile,
-    detect_browser_from_path as patterns_detect_browser,
-)
+from .._patterns import FIREFOX_BROWSERS
+from .._profile_search import ProfileSearch
 
 if TYPE_CHECKING:
     from extractors.callbacks import ExtractorCallbacks
@@ -41,29 +36,12 @@ if TYPE_CHECKING:
 STORAGE_TYPES = ("local_storage", "indexeddb")
 
 
-def extract_profile_from_path(path: str) -> str:
-    """
-    Extract Firefox profile name from a path.
-
-    Delegates to _patterns.py implementation.
-    """
-    return patterns_extract_profile(path)
-
-
-def detect_browser_from_path(path: str) -> str:
-    """
-    Detect which Firefox-family browser from a file path.
-
-    Delegates to _patterns.py implementation.
-    """
-    return patterns_detect_browser(path)
-
-
 def discover_storage_multi_partition(
     evidence_conn,
     evidence_id: int,
     browsers: List[str],
     callbacks: "ExtractorCallbacks",
+    profiles: Optional[ProfileSearch] = None,
 ) -> Dict[int, List[Dict]]:
     """
     Discover Firefox storage files across ALL partitions.
@@ -76,6 +54,8 @@ def discover_storage_multi_partition(
         evidence_id: Evidence ID
         browsers: List of browser keys to search
         callbacks: Extractor callbacks
+        profiles: The folders to search; the profile roots of ``browsers``
+            if None
 
     Returns:
         Dict mapping partition_index -> list of storage location dicts;
@@ -93,12 +73,11 @@ def discover_storage_multi_partition(
     require_file_list(evidence_conn, evidence_id)
 
     files_by_partition: Dict[int, List[Dict]] = {}
-    # The root at the start of a folder name (#195)
-    root_check = profile_root_check(browsers)
+    profiles = profiles or ProfileSearch(browsers)
 
     for storage_type in STORAGE_TYPES:
         # Build patterns using _patterns.py
-        combined_patterns = _build_storage_path_patterns(browsers, storage_type)
+        combined_patterns = _build_storage_path_patterns(profiles, storage_type)
 
         if not combined_patterns:
             continue
@@ -114,7 +93,7 @@ def discover_storage_multi_partition(
             filename_patterns=filename_patterns,
             path_patterns=combined_patterns,
             path_patterns_are_like=True,
-            path_check=root_check,
+            match_check=profiles.check,
         )
 
         if result.is_empty:
@@ -137,11 +116,11 @@ def discover_storage_multi_partition(
                 seen_files.add(file_path)
 
                 # Detect browser from path
-                browser = detect_browser_from_path(file_path)
+                browser = profiles.browser_of(file_path, match.partition_index)
                 if browser and browser not in browsers:
                     continue  # Skip browsers not in selection
 
-                profile = extract_profile_from_path(file_path)
+                profile = profiles.profile_of(file_path, match.partition_index)
                 display_name = FIREFOX_BROWSERS.get(browser, {}).get("display_name", browser) if browser else "Firefox"
 
                 # Determine storage format based on path
@@ -189,27 +168,28 @@ def discover_storage_multi_partition(
     return files_by_partition
 
 
-def _build_storage_path_patterns(browsers: List[str], storage_type: str) -> List[str]:
+def _build_storage_path_patterns(profiles: ProfileSearch, storage_type: str) -> List[str]:
     """
     Build SQL LIKE patterns for browser storage paths using _patterns.py.
 
-    The artifact paths of ``storage_type`` below the profile roots
-    (``get_artifact_like_patterns``), with a ``%`` at the end so that the
-    ``-wal`` and ``-shm`` files beside a database match too. Pass them with
-    ``path_patterns_are_like=True`` and ``profile_root_check`` (#195). The
+    The artifact paths of ``storage_type`` below the searched folders
+    (``ProfileSearch.artifact_like_patterns``), with a ``%`` at the end so
+    that the ``-wal`` and ``-shm`` files beside a database match too. Pass
+    them with ``path_patterns_are_like=True`` and ``profiles.check`` (#195).
+    The
     pattern and the check need not rely on the same place of the root in a
     path: a path with a look-alike root above the artifact path and a root
     that starts a folder name only below it would be taken. No profile has
     such a layout.
 
     Args:
-        browsers: List of browser keys to build patterns for
+        profiles: The folders to search
         storage_type: Storage type key ("local_storage" or "indexeddb")
 
     Returns:
         List of SQL LIKE patterns for file_list queries
     """
-    return [f"{pattern}%" for pattern in get_artifact_like_patterns(browsers, storage_type)]
+    return [f"{pattern}%" for pattern in profiles.artifact_like_patterns(storage_type)]
 
 
 def _detect_storage_format(path: str, storage_type: str) -> str:

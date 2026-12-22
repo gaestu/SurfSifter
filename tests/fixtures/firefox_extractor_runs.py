@@ -35,6 +35,7 @@ EXTRACTOR_FILES = {
     "firefox_favicons": "favicons.sqlite",
     "firefox_history": "places.sqlite",
     "firefox_permissions": "permissions.sqlite",
+    "firefox_profiles": "compatibility.ini",
     "firefox_sessions": "sessionstore.jsonlz4",
     "firefox_sync_data": "signedInUser.json",
     "firefox_transport_security": "SiteSecurityServiceState.txt",

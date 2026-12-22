@@ -63,8 +63,9 @@ class IndexedDBSubtab(BaseArtifactSubtab):
         t.setColumnWidth(5, 70)    # Source
         t.setColumnWidth(6, 60)    # Browser
         t.setColumnWidth(7, 60)    # Profile
-        t.setColumnWidth(8, 50)    # Size
-        t.setColumnWidth(9, 60)    # Partition
+        t.setColumnWidth(8, 100)   # Container
+        t.setColumnWidth(9, 50)    # Size
+        t.setColumnWidth(10, 60)   # Partition
 
     def _populate_filter_options(self):
         self.store_filter.blockSignals(True)

@@ -55,11 +55,8 @@ from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import (
     get_browser_display_name,
     get_all_browsers,
-    extract_profile_from_path,
-    detect_browser_from_path,
-    get_profile_root_like_patterns,
-    profile_root_check,
 )
+from .._profile_search import ProfileSearch, find_profiles
 from extractors._shared.file_unit import file_unit
 from .._parsers import (
     parse_cookies,
@@ -219,8 +216,12 @@ class FirefoxCookiesExtractor(BaseExtractor):
         try:
             count = require_file_list(evidence_conn, evidence_id)
             callbacks.on_log(f"Using file_list index for discovery ({count:,} files indexed)", "info")
+            profiles = find_profiles(
+                evidence_fs, evidence_conn, evidence_id, browsers, callbacks, manifest_data
+            )
             files_by_partition = self._discover_files_multi_partition(
-                evidence_conn, evidence_id, browsers, callbacks
+                evidence_conn, evidence_id, browsers, callbacks,
+                profiles=profiles,
             )
         except Exception as exc:
             return abort_on_discovery_error(
@@ -243,11 +244,16 @@ class FirefoxCookiesExtractor(BaseExtractor):
             collector.report_discovered(evidence_id, self.metadata.name, files=total_files)
 
         if total_files == 0:
-            manifest_data["status"] = "skipped"
+            # "partial" stays: a profiles.ini could not be read, so profiles may be missing
+            if manifest_data["status"] == "ok":
+                manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Firefox cookies files found")
             LOGGER.info("No cookies files found")
             if collector:
-                collector.finish_run(evidence_id, self.metadata.name, status="success")
+                collector.finish_run(
+                    evidence_id, self.metadata.name,
+                    status="partial" if manifest_data["status"] == "partial" else "success",
+                )
         else:
             callbacks.on_log(f"Found {total_files} cookie database(s) across {len(files_by_partition)} partition(s)")
             callbacks.on_progress(0, total_files, "Extracting cookies databases")
@@ -555,7 +561,8 @@ class FirefoxCookiesExtractor(BaseExtractor):
         evidence_conn,
         evidence_id: int,
         browsers: List[str],
-        callbacks: ExtractorCallbacks
+        callbacks: ExtractorCallbacks,
+        profiles: Optional[ProfileSearch] = None,
     ) -> Dict[int, List[Dict]]:
         """
         Discover Firefox cookies files across all partitions using file_list table.
@@ -565,7 +572,8 @@ class FirefoxCookiesExtractor(BaseExtractor):
         """
         # Path patterns from the profile roots of the browsers searched,
         # every browser of the family (#136, #162)
-        path_patterns = get_profile_root_like_patterns(browsers)
+        profiles = profiles or ProfileSearch(browsers)
+        path_patterns = profiles.like_patterns()
         if not path_patterns:
             # Never reached with the browsers of the family; an empty list
             # would mean no path filter at all
@@ -578,7 +586,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
             filename_patterns=["cookies.sqlite"],
             path_patterns=path_patterns,
             path_patterns_are_like=True,
-            path_check=profile_root_check(browsers),
+            match_check=profiles.check,
         )
 
         if result.is_empty:
@@ -602,11 +610,11 @@ class FirefoxCookiesExtractor(BaseExtractor):
                     continue
 
                 # Detect browser from path
-                browser = detect_browser_from_path(match.file_path)
+                browser = profiles.browser_of(match.file_path, match.partition_index)
                 if browser and browser not in browsers:
                     continue  # Skip if browser not in selection
 
-                profile = extract_profile_from_path(match.file_path)
+                profile = profiles.profile_of(match.file_path, match.partition_index)
 
                 files_list.append({
                     "logical_path": match.file_path,

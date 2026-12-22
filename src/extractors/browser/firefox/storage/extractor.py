@@ -55,6 +55,7 @@ from ...._shared.file_list_discovery import (
     abort_on_discovery_error,
 )
 from .._patterns import FIREFOX_BROWSERS
+from .._profile_search import find_profiles
 from ._discovery import (
     STORAGE_TYPES,
     discover_storage_multi_partition,
@@ -203,11 +204,15 @@ class FirefoxStorageExtractor(BaseExtractor):
 
         # Multi-partition discovery using file_list SQL queries
         try:
+            profiles = find_profiles(
+                evidence_fs, evidence_conn, evidence_id, browsers_to_search, callbacks, manifest_data
+            )
             files_by_partition = discover_storage_multi_partition(
                 evidence_conn=evidence_conn,
                 evidence_id=evidence_id,
                 browsers=browsers_to_search,
                 callbacks=callbacks,
+                profiles=profiles,
             )
         except Exception as exc:
             return abort_on_discovery_error(
@@ -513,6 +518,7 @@ class FirefoxStorageExtractor(BaseExtractor):
                                     run_id=run_id,
                                     source_path=db_record.get("source_path") or "",
                                     partition_index=db_record.get("partition_index"),
+                                    user_context_id=db_record.get("user_context_id"),
                                     fs_type=db_record.get("fs_type"),
                                     logical_path=db_record.get("logical_path"),
                                     forensic_path=db_record.get("forensic_path"),

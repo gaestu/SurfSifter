@@ -43,6 +43,11 @@ WARNING_TYPE_REGISTRY_CORRUPT_KEY = "registry_corrupt_key"
 # A registry hive or an ESE database in a dirty state: its last changes
 # are only in the transaction logs, which are not applied (#176)
 WARNING_TYPE_TRANSACTION_LOG_NOT_APPLIED = "transaction_log_not_applied"
+WARNING_TYPE_INI_UNKNOWN_KEY = "ini_unknown_key"
+# A profile whose folder the evidence does not have, or not where a file says (#6)
+WARNING_TYPE_PROFILE_NOT_FOUND = "profile_folder_not_found"
+# A profile whose databases are encrypted on disk (#6)
+WARNING_TYPE_PROFILE_ENCRYPTED = "profile_encrypted"
 
 # Category constants
 CATEGORY_DATABASE = "database"
@@ -51,6 +56,7 @@ CATEGORY_LEVELDB = "leveldb"
 CATEGORY_BINARY = "binary"
 CATEGORY_PLIST = "plist"
 CATEGORY_REGISTRY = "registry"
+CATEGORY_INI = "ini"
 
 # Severity constants
 SEVERITY_INFO = "info"

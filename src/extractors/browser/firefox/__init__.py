@@ -8,6 +8,8 @@ Firefox uses the Gecko engine with SQLite-based artifact storage:
 - cache2/: HTTP cache (body-first format with metadata at end)
 - formhistory.sqlite: Form autofill data
 - logins.json: Saved passwords (encrypted)
+- profiles.ini, installs.ini, compatibility.ini: Profiles and their folders
+- containers.json: Containers (Personal, Work, ...)
 
 Also supports Tor Browser and the Firefox forks (Waterfox, LibreWolf, Floorp,
 Mullvad Browser, Pale Moon, GNU IceCat, Zen Browser).
@@ -27,6 +29,7 @@ Exports:
     FirefoxSessionsExtractor: Session/tab data from sessionstore.jsonlz4
     FirefoxBrowserStorageExtractor: Local Storage and IndexedDB
     FirefoxTorStateExtractor: Tor Browser config/state files from Tor data directory
+    FirefoxProfilesExtractor: Profiles, installations and containers
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ from .sessions import FirefoxSessionsExtractor
 from .storage import FirefoxBrowserStorageExtractor
 from .tor_state import FirefoxTorStateExtractor
 from .config import FirefoxConfigExtractor
+from .profiles import FirefoxProfilesExtractor
 from ._patterns import detect_browser_from_path
 
 __all__ = [
@@ -65,5 +69,6 @@ __all__ = [
     "FirefoxBrowserStorageExtractor",
     "FirefoxTorStateExtractor",
     "FirefoxConfigExtractor",
+    "FirefoxProfilesExtractor",
     "detect_browser_from_path",
 ]

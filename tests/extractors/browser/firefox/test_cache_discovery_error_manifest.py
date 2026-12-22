@@ -81,7 +81,7 @@ def output_dir(case_context):
 
 @pytest.fixture
 def discovery_raises(monkeypatch):
-    def discover(self, evidence_fs, output_dir, config, callbacks):  # noqa: ARG001
+    def discover(self, evidence_fs, output_dir, config, callbacks, label_notes):  # noqa: ARG001
         raise KeyError("browser")
 
     monkeypatch.setattr(CacheFirefoxExtractor, "_discover_cache_files", discover)
@@ -216,7 +216,7 @@ def test_cancelled_discovery_ends_as_before(partition, output_dir, case_context,
     """Only manifest.partial.json; the earlier finished run stays the last run."""
     monkeypatch.setattr(
         CacheFirefoxExtractor, "_discover_cache_files",
-        lambda self, evidence_fs, output_dir, config, callbacks: ([], True),
+        lambda self, evidence_fs, output_dir, config, callbacks, label_notes: ([], True),
     )
     before = earlier_runs(output_dir)
 

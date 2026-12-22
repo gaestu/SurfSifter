@@ -30,6 +30,7 @@ def _create_evidence_db(db_path: Path, evidence_id: int = 1) -> Path:
             closed_at_utc TEXT,
             original_window_id INTEGER,
             original_tab_index INTEGER,
+            user_context_id INTEGER,
             run_id TEXT NOT NULL,
             source_path TEXT NOT NULL,
             discovered_by TEXT,
@@ -153,7 +154,8 @@ class TestClosedTabsTableModel:
         model = ClosedTabsTableModel(mgr, evidence_id=1, evidence_label="ev1")
 
         assert model.headerData(0, Qt.Horizontal) == "URL"
-        assert model.headerData(4, Qt.Horizontal) == "Closed At"
+        assert model.headerData(4, Qt.Horizontal) == "Container"
+        assert model.headerData(5, Qt.Horizontal) == "Closed At"
 
     def test_empty_db(self, tmp_path):
         """Model handles empty closed_tabs table gracefully."""

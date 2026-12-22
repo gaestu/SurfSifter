@@ -100,6 +100,8 @@ class SessionDetailsDialog(QDialog):
 
         form.addRow("Browser:", PlainLabel(self.row_data.get("browser", "N/A").capitalize()))
         form.addRow("Profile:", PlainLabel(self.row_data.get("profile") or "N/A"))
+        if self.row_data.get("user_context_id") is not None:
+            form.addRow("Container:", PlainLabel(self.row_data.get("container") or "None"))
         form.addRow("", PlainLabel(""))
         window_id = self.row_data.get("window_id")
         tab_index = self.row_data.get("tab_index")

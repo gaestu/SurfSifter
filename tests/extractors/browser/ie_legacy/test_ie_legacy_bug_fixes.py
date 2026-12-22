@@ -14,7 +14,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from core.database import migrate, EVIDENCE_MIGRATIONS_DIR
-from core.database.manager import _ensure_dpapi_decrypt_columns, _ensure_discovered_by_on_shared_tables
+from core.database.manager import (
+    _ensure_discovered_by_on_shared_tables,
+    _ensure_dpapi_decrypt_columns,
+    _ensure_user_context_id_columns,
+)
 
 
 def _make_evidence_db():
@@ -24,6 +28,7 @@ def _make_evidence_db():
     migrate(conn, migrations_dir=EVIDENCE_MIGRATIONS_DIR)
     _ensure_dpapi_decrypt_columns(conn)
     _ensure_discovered_by_on_shared_tables(conn)
+    _ensure_user_context_id_columns(conn)
     return conn
 
 
