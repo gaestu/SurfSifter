@@ -54,6 +54,7 @@ from .._patterns import (
     detect_browser_from_path,
     extract_profile_from_path,
     get_profile_root_like_patterns,
+    profile_root_check,
 )
 from ...._shared.sqlite_companions import companion_stored_paths, copy_sqlite_companions
 from ...._shared.file_list_discovery import (
@@ -482,6 +483,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
             filename_patterns=["favicons.sqlite"],
             path_patterns=path_patterns,
             path_patterns_are_like=True,
+            path_check=profile_root_check(browsers),
         )
 
         if result.is_empty:

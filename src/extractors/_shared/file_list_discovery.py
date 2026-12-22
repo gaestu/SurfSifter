@@ -455,6 +455,7 @@ def discover_from_file_list(
     exclude_deleted: bool = True,
     partition_filter: Optional[Set[int]] = None,
     path_patterns_are_like: bool = False,
+    path_check: Optional[Callable[[str], bool]] = None,
 ) -> FileListDiscoveryResult:
     """
     Query file_list for matching artifacts across ALL partitions.
@@ -477,6 +478,11 @@ def discover_from_file_list(
             only (with ``ESCAPE '\\'``) and never converted from a glob. For
             patterns built from evidence paths with ``escape_like``, in which
             a ``*`` is part of a name (#109).
+        path_check: If given, a row is only kept when its path passes this
+            check: for what a ``LIKE`` pattern cannot say (that a root starts
+            a folder name, #195). The result, its counts and its partitions
+            hold only the rows kept; the log line gives the number left out,
+            the debug log their paths.
 
     Returns:
         FileListDiscoveryResult with matches grouped by partition_index.
@@ -557,6 +563,17 @@ def discover_from_file_list(
         # One query: keep the order SQLite returned
         ordered = list(rows_by_rowid.values())
 
+    left_out = 0
+    if path_check is not None:
+        kept = [match for match in ordered if path_check(match.file_path)]
+        left_out = len(ordered) - len(kept)
+        if left_out:
+            kept_ids = {id(match) for match in kept}
+            for match in ordered:
+                if id(match) not in kept_ids:
+                    LOGGER.debug("file_list discovery: left out by the path check: %s", match.file_path)
+        ordered = kept
+
     matches_by_partition: Dict[int, List[FileListMatch]] = {}
     for match in ordered:
         matches_by_partition.setdefault(match.partition_index, []).append(match)
@@ -572,11 +589,12 @@ def discover_from_file_list(
     )
 
     LOGGER.info(
-        "file_list discovery: %d matches across %d partition(s) (%d quer%s)",
+        "file_list discovery: %d matches across %d partition(s) (%d quer%s)%s",
         len(ordered),
         len(partitions_with_matches),
         query_count,
         "y" if query_count == 1 else "ies",
+        f"; {left_out:d} left out by the path check" if left_out else "",
     )
 
     return result

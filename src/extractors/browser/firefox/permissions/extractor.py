@@ -58,6 +58,7 @@ from .._patterns import (
     extract_profile_from_path,
     detect_browser_from_path,
     get_profile_root_like_patterns,
+    profile_root_check,
 )
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
@@ -631,6 +632,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
             filename_patterns=filename_patterns,
             path_patterns=path_patterns,
             path_patterns_are_like=True,
+            path_check=profile_root_check(browsers),
         )
 
         callbacks.on_log(f"Multi-partition discovery: {result.get_partition_summary()}")

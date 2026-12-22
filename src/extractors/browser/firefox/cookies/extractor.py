@@ -58,6 +58,7 @@ from .._patterns import (
     extract_profile_from_path,
     detect_browser_from_path,
     get_profile_root_like_patterns,
+    profile_root_check,
     is_tor_browser_path,
 )
 from extractors._shared.file_unit import file_unit
@@ -578,6 +579,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
             filename_patterns=["cookies.sqlite"],
             path_patterns=path_patterns,
             path_patterns_are_like=True,
+            path_check=profile_root_check(browsers),
         )
 
         if result.is_empty:

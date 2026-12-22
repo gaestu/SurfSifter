@@ -65,6 +65,7 @@ from .._patterns import (
     get_browser_display_name,
     get_all_browsers,
     get_profile_root_like_patterns,
+    profile_root_check,
 )
 from extractors._shared.file_unit import file_unit
 from ._schemas import classify_autofill_file
@@ -584,6 +585,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
             ],
             path_patterns=path_patterns,
             path_patterns_are_like=True,
+            path_check=profile_root_check(browsers),
         )
 
         if result.is_empty:

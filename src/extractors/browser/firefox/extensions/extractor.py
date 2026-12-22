@@ -64,6 +64,7 @@ from .._patterns import (
     FIREFOX_BROWSERS,
     extract_profile_from_path,
     get_profile_root_like_patterns,
+    profile_root_check,
     is_tor_browser_path,
 )
 from core.logging import get_logger
@@ -567,6 +568,9 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             # would mean no path filter at all
             return {}
 
+        # The root at the start of a folder name (#195)
+        root_check = profile_root_check(browsers)
+
         # Query file_list for extension JSON files
         json_result = discover_from_file_list(
             evidence_conn,
@@ -574,6 +578,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             filename_patterns=["extensions.json", "addons.json"],
             path_patterns=path_patterns,
             path_patterns_are_like=True,
+            path_check=root_check,
         )
 
         # Query file_list for XPI files
@@ -583,6 +588,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             path_patterns=path_patterns,
             extension_filter=[".xpi"],
             path_patterns_are_like=True,
+            path_check=root_check,
         )
 
         if json_result.is_empty and xpi_result.is_empty:

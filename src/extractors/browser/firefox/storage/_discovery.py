@@ -27,16 +27,15 @@ from ...._shared.sqlite_companions import copy_sqlite_companions
 
 from .._patterns import (
     FIREFOX_BROWSERS,
-    get_artifact_patterns,
+    get_artifact_like_patterns,
+    profile_root_check,
     extract_profile_from_path as patterns_extract_profile,
     detect_browser_from_path as patterns_detect_browser,
 )
-from core.logging import get_logger
 
 if TYPE_CHECKING:
     from extractors.callbacks import ExtractorCallbacks
 
-LOGGER = get_logger(__name__)
 
 # The storage types a run searches: always both, a run has no options (#162)
 STORAGE_TYPES = ("local_storage", "indexeddb")
@@ -94,6 +93,8 @@ def discover_storage_multi_partition(
     require_file_list(evidence_conn, evidence_id)
 
     files_by_partition: Dict[int, List[Dict]] = {}
+    # The root at the start of a folder name (#195)
+    root_check = profile_root_check(browsers)
 
     for storage_type in STORAGE_TYPES:
         # Build patterns using _patterns.py
@@ -112,6 +113,8 @@ def discover_storage_multi_partition(
             evidence_id,
             filename_patterns=filename_patterns,
             path_patterns=combined_patterns,
+            path_patterns_are_like=True,
+            path_check=root_check,
         )
 
         if result.is_empty:
@@ -190,6 +193,15 @@ def _build_storage_path_patterns(browsers: List[str], storage_type: str) -> List
     """
     Build SQL LIKE patterns for browser storage paths using _patterns.py.
 
+    The artifact paths of ``storage_type`` below the profile roots
+    (``get_artifact_like_patterns``), with a ``%`` at the end so that the
+    ``-wal`` and ``-shm`` files beside a database match too. Pass them with
+    ``path_patterns_are_like=True`` and ``profile_root_check`` (#195). The
+    pattern and the check need not rely on the same place of the root in a
+    path: a path with a look-alike root above the artifact path and a root
+    that starts a folder name only below it would be taken. No profile has
+    such a layout.
+
     Args:
         browsers: List of browser keys to build patterns for
         storage_type: Storage type key ("local_storage" or "indexeddb")
@@ -197,27 +209,7 @@ def _build_storage_path_patterns(browsers: List[str], storage_type: str) -> List
     Returns:
         List of SQL LIKE patterns for file_list queries
     """
-    patterns = set()
-
-    for browser in browsers:
-        if browser not in FIREFOX_BROWSERS:
-            continue
-
-        try:
-            # Use the canonical patterns from _patterns.py
-            artifact_patterns = get_artifact_patterns(browser, storage_type)
-            for pattern in artifact_patterns:
-                # Convert glob pattern to SQL LIKE pattern:
-                # - Replace * with %
-                # - Wrap with % for partial matching
-                sql_pattern = pattern.replace("*", "%")
-                patterns.add(f"%{sql_pattern}%")
-        except ValueError:
-            # Artifact type not defined for this browser
-            LOGGER.debug("No %s patterns defined for %s", storage_type, browser)
-            continue
-
-    return list(patterns) if patterns else []
+    return [f"{pattern}%" for pattern in get_artifact_like_patterns(browsers, storage_type)]
 
 
 def _detect_storage_format(path: str, storage_type: str) -> str:

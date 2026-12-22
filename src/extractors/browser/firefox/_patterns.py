@@ -45,7 +45,8 @@ Usage:
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Iterable, List
+import string
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from core.database.helpers.sql_utils import escape_like
 
@@ -358,16 +359,125 @@ def root_to_like(root: str) -> str:
     return "%".join(escape_like(part) for part in root.lstrip("/").split("*"))
 
 
+def root_tail(root: str) -> str:
+    """A root without its leading ``/`` and ``*/`` (any folders before it)."""
+    root = root.lstrip("/")
+    return root[2:] if root.startswith("*/") else root
+
+
+# Upper to lower case for the ASCII letters only, as SQLite LIKE compares them
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+# A root for below_root(): the text it starts with (after a "/") and the
+# texts that follow it, one after the other
+RootSegments = List[Tuple[str, List[str]]]
+
+
+def root_segments(roots: Iterable[str], subdir: Optional[str] = None) -> RootSegments:
+    """
+    Prepare roots for ``below_root``.
+
+    Every root becomes the text it starts with (after a ``/``) and the texts
+    that follow it, one after the other, split at each ``*``; the last ends
+    with ``/``, or with ``/<subdir>/`` when ``subdir`` is given. Lower case
+    (ASCII letters). A leading ``/`` or ``*/`` of a root is dropped
+    (``root_tail``): the root may follow any folders.
+    """
+    sub = f"/{subdir.translate(_ASCII_LOWER)}/" if subdir else "/"
+    segments: RootSegments = []
+    for root in dict.fromkeys(map(root_tail, roots)):
+        parts = root.translate(_ASCII_LOWER).split("*")
+        parts[-1] += sub
+        segments.append(("/" + parts[0], parts[1:]))
+    return segments
+
+
+def below_root(path: str, segments: RootSegments) -> bool:
+    """
+    Tell whether a file list path lies below one of the roots.
+
+    A root must start the path or follow a ``/`` (a path with or without a
+    leading ``/``; ``MyUsers/…`` is not below ``Users/…``), and the path must
+    go on below it (``Data/Torrent`` is not below ``Data/Tor``). A ``*`` of a
+    root stands for any text, also across folders and a line break, as ``%``
+    in the ``LIKE`` pattern of the root; ASCII letters in any case, as SQLite
+    ``LIKE`` compares them. So a path found by the ``LIKE`` pattern of a root
+    is kept when the root starts a folder name there.
+
+    The path is searched from left to right without going back (the first
+    place of each text after the one before), so the time grows with the
+    length of the path only.
+
+    Args:
+        path: File list path
+        segments: The roots, from ``root_segments``
+    """
+    text = "/" + path.translate(_ASCII_LOWER)
+    for first, rest in segments:
+        position = text.find(first)
+        if position < 0:
+            continue
+        position += len(first)
+        for segment in rest:
+            position = text.find(segment, position)
+            if position < 0:
+                break
+            position += len(segment)
+        else:
+            return True
+    return False
+
+
+def _search_roots(browsers: Iterable[str]) -> List[str]:
+    """The profile roots of the given browsers (unknown keys ignored), each once."""
+    roots: List[str] = []
+    for browser in browsers:
+        if browser in FIREFOX_BROWSERS:
+            roots.extend(_profile_roots(browser))
+    return list(dict.fromkeys(roots))
+
+
+# The roots of profile_root_check, per list of browsers
+_CHECK_SEGMENTS: Dict[Tuple[str, ...], RootSegments] = {}
+
+
+def profile_root_check(browsers: Iterable[str]) -> Callable[[str], bool]:
+    """
+    The check that a file list path lies below a profile root of the given
+    browsers, with the root at the start of a folder name (``below_root``).
+
+    The ``LIKE`` patterns of ``get_profile_root_like_patterns`` and
+    ``get_artifact_like_patterns`` cannot say that a root starts the path or
+    follows a ``/``, so they find more (``MyUsers/…``). Pass this check as
+    ``path_check`` to ``discover_from_file_list()`` with them (#195).
+
+    Args:
+        browsers: Browser keys, as for ``get_profile_root_like_patterns``
+    """
+    key = tuple(browsers)
+    segments = _CHECK_SEGMENTS.get(key)
+    if segments is None:
+        segments = _CHECK_SEGMENTS[key] = root_segments(_search_roots(key))
+
+    def check(path: str) -> bool:
+        return below_root(path, segments)
+
+    return check
+
+
 def get_profile_root_like_patterns(browsers: Iterable[str]) -> List[str]:
     """
     SQL ``LIKE`` path patterns for the profile roots of the given browsers.
 
     The file list search of the Firefox extractors uses these patterns, so
     that every extractor finds the profiles in every root (#136). One
-    pattern per root: ``%<root>/%`` (see ``root_to_like``). It matches a
-    file below the root, in a path with or without a leading ``/`` and below
-    any other folder (``Windows.old/Users/...``). SQLite ``LIKE`` ignores the
-    case of ASCII letters; the roots are ASCII.
+    pattern per root: ``%<root>/%``, the root without its leading ``/`` and
+    ``*/`` (``root_tail``, ``root_to_like``). It matches a file below the
+    root, in a path with or without a leading ``/`` and below any other
+    folder (``Windows.old/Users/...``). It also matches a path in which the
+    root follows other text in a folder name (``MyUsers/...``): pass
+    ``profile_root_check(browsers)`` as ``path_check`` (#195). SQLite
+    ``LIKE`` ignores the case of ASCII letters; the roots are ASCII.
 
     Pass the patterns with ``path_patterns_are_like=True`` to
     ``discover_from_file_list()``.
@@ -382,13 +492,35 @@ def get_profile_root_like_patterns(browsers: Iterable[str]) -> List[str]:
         file list, because an empty list of path patterns means no path
         filter at all.
     """
-    patterns: List[str] = []
-    for browser in browsers:
-        if browser not in FIREFOX_BROWSERS:
-            continue
-        for root in _profile_roots(browser):
-            patterns.append(f"%{root_to_like(root)}/%")
-    return list(dict.fromkeys(patterns))
+    return list(dict.fromkeys(f"%{root_to_like(root_tail(root))}/%" for root in _search_roots(browsers)))
+
+
+def get_artifact_like_patterns(browsers: Iterable[str], artifact: str) -> List[str]:
+    """
+    SQL ``LIKE`` path patterns for the artifact paths of ``FIREFOX_ARTIFACTS``
+    below the profile roots of the given browsers.
+
+    One pattern per root and artifact path: ``%<root>/<artifact path>``, the
+    root without its leading ``/`` and ``*/`` and the text escaped
+    (``root_to_like``). Like the patterns of
+    ``get_profile_root_like_patterns``, they need ``profile_root_check`` as
+    ``path_check`` (#195). Only the profile roots are used, never the cache
+    roots.
+
+    Returns:
+        The patterns in root order, without duplicates; empty if no browser
+        of the Firefox family is given (see ``get_profile_root_like_patterns``).
+
+    Raises:
+        ValueError: for an artifact that ``FIREFOX_ARTIFACTS`` does not have
+    """
+    if artifact not in FIREFOX_ARTIFACTS:
+        raise ValueError(f"Unknown artifact: {artifact}. Valid: {list(FIREFOX_ARTIFACTS.keys())}")
+    return list(dict.fromkeys(
+        f"%{root_to_like(root_tail(root) + '/' + artifact_path)}"
+        for root in _search_roots(browsers)
+        for artifact_path in FIREFOX_ARTIFACTS[artifact]
+    ))
 
 
 def get_patterns(browser: str, artifact: str) -> List[str]:

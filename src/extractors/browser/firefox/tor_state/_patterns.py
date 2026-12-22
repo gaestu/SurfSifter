@@ -18,12 +18,11 @@ Initial implementation (extracted from extractor.py)
 """
 from __future__ import annotations
 
-import string
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 from core.database.helpers.sql_utils import escape_like
 
-from .._patterns import FIREFOX_BROWSERS, root_to_like
+from .._patterns import FIREFOX_BROWSERS, RootSegments, below_root, root_segments, root_tail, root_to_like
 
 __all__ = [
     "TOR_DATA_ROOTS",
@@ -101,49 +100,24 @@ TOR_DATA_ROOTS: List[str] = list(dict.fromkeys(
 ))
 
 
-def _root_tail(root: str) -> str:
-    """A root without its leading ``*/`` (any folders before it)."""
-    root = root.lstrip("/")
-    return root[2:] if root.startswith("*/") else root
-
-
 def get_tor_data_like_patterns(subdir: Optional[str] = None) -> List[str]:
     """
     SQL ``LIKE`` path patterns (``ESCAPE '\\'``) for the file list search.
 
     One pattern per root: ``%<root>/%``, or ``%<root>/<subdir>/%`` for the
     files in a subfolder (``keys``, ``pt_state``), the root text escaped
-    (``root_to_like``) and without its leading ``*/``. The patterns find more
-    than the Tor data folders (``NotTorBrowser/Data/Tor/…``), because a
-    pattern cannot say that the root starts the path or a folder name: a
-    match must also pass ``in_tor_data_folder``.
+    (``root_to_like``) and without its leading ``*/`` (``root_tail``). The
+    patterns find more than the Tor data folders (``NotTorBrowser/Data/Tor/…``),
+    because a pattern cannot say that the root starts the path or a folder
+    name: a match must also pass ``in_tor_data_folder``.
 
     Pass the patterns with ``path_patterns_are_like=True``.
     """
     suffix = f"/{escape_like(subdir)}/%" if subdir else "/%"
-    return list(dict.fromkeys(f"%{root_to_like(_root_tail(root))}{suffix}" for root in TOR_DATA_ROOTS))
+    return list(dict.fromkeys(f"%{root_to_like(root_tail(root))}{suffix}" for root in TOR_DATA_ROOTS))
 
 
-# Upper to lower case for the ASCII letters only, as SQLite LIKE compares them
-_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
-
-
-def _root_segments(subdir: Optional[str]) -> List[Tuple[str, List[str]]]:
-    """
-    Every root as the text it starts with (after a ``/``) and the texts that
-    follow it, one after the other, split at each ``*``; the last ends with
-    ``/`` or ``/<subdir>/``. Lower case (ASCII letters).
-    """
-    sub = f"/{subdir.translate(_ASCII_LOWER)}/" if subdir else "/"
-    segments: List[Tuple[str, List[str]]] = []
-    for root in TOR_DATA_ROOTS:
-        parts = _root_tail(root).translate(_ASCII_LOWER).split("*")
-        parts[-1] += sub
-        segments.append(("/" + parts[0], parts[1:]))
-    return segments
-
-
-_ROOT_SEGMENTS: Dict[Optional[str], List[Tuple[str, List[str]]]] = {}
+_ROOT_SEGMENTS: Dict[Optional[str], RootSegments] = {}
 
 
 def in_tor_data_folder(path: str, subdir: Optional[str] = None) -> bool:
@@ -155,29 +129,16 @@ def in_tor_data_folder(path: str, subdir: Optional[str] = None) -> bool:
     go on below it (``Data/Torrent`` is no Tor data folder). The file may lie
     in a subfolder of the root at any depth. With ``subdir``, the path must
     go on with that folder right below the root (``Data/Tor/keys/…``).
+
+    The check is the one the Firefox extractors use for the profile roots
+    (``below_root`` in firefox/_patterns.py, #195): a ``*`` stands for any
+    text, ASCII letters in any case, and the path is searched from left to
+    right without going back.
     """
-    # A root starts the path or follows a "/"; "*" stands for any text, a
-    # line break too, as "%" in the LIKE pattern; ASCII letters in any case,
-    # as SQLite LIKE compares them. The path is searched from left to right
-    # without going back (the first place of each text after the one
-    # before), so the time grows with the length of the path only.
     segments = _ROOT_SEGMENTS.get(subdir)
     if segments is None:
-        segments = _ROOT_SEGMENTS[subdir] = _root_segments(subdir)
-    text = "/" + path.translate(_ASCII_LOWER)
-    for first, rest in segments:
-        position = text.find(first)
-        if position < 0:
-            continue
-        position += len(first)
-        for segment in rest:
-            position = text.find(segment, position)
-            if position < 0:
-                break
-            position += len(segment)
-        else:
-            return True
-    return False
+        segments = _ROOT_SEGMENTS[subdir] = root_segments(TOR_DATA_ROOTS, subdir)
+    return below_root(path, segments)
 
 
 # Artifact patterns relative to TOR_DATA_ROOTS

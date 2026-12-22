@@ -73,6 +73,7 @@ from .._patterns import (
     get_browser_display_name,
     get_all_browsers,
     get_profile_root_like_patterns,
+    profile_root_check,
     extract_profile_from_path,
     detect_browser_from_path,
 )
@@ -782,6 +783,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
             filename_patterns=["places.sqlite"],
             path_patterns=path_patterns,
             path_patterns_are_like=True,
+            path_check=profile_root_check(browsers),
         )
 
         # Backup bookmarks: *.jsonlz4 in bookmarkbackups

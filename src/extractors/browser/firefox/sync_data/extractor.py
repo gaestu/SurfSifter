@@ -55,7 +55,6 @@ from ...._shared.file_list_discovery import (
     discover_from_file_list,
     open_listed_partition,
     PartitionUnavailable,
-    glob_to_sql_like,
     record_failed_copy,
     record_skipped_partition,
     require_file_list,
@@ -68,9 +67,10 @@ from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .._patterns import (
     FIREFOX_BROWSERS,
-    get_artifact_patterns,
     extract_profile_from_path,
     detect_browser_from_path,
+    get_profile_root_like_patterns,
+    profile_root_check,
 )
 from ._parsers import parse_firefox_sync
 from core.logging import get_logger
@@ -688,32 +688,10 @@ class FirefoxSyncDataExtractor(BaseExtractor):
 
         files_by_partition: Dict[Optional[int], List[Dict]] = {}
 
-        # Build path patterns from browser definitions using get_artifact_patterns
-        path_patterns = []
-        browser_pattern_map: Dict[str, List[str]] = {}  # pattern -> browser_key
-
-        for browser_key in browsers:
-            if browser_key not in FIREFOX_BROWSERS:
-                continue
-
-            # Get patterns using the shared utility (Firefox ESR, a label
-            # only, gets the patterns of Firefox, #136)
-            patterns = get_artifact_patterns(browser_key, "sync_data")
-            # Filter to only signedInUser.json
-            patterns = [p for p in patterns if "signedInUser.json" in p]
-
-            for pattern in patterns:
-                # Convert glob pattern to SQL LIKE pattern
-                sql_pattern = glob_to_sql_like(pattern)
-                path_patterns.append(sql_pattern)
-
-                # Track which browser this pattern belongs to
-                if sql_pattern not in browser_pattern_map:
-                    browser_pattern_map[sql_pattern] = []
-                browser_pattern_map[sql_pattern].append(browser_key)
-
-        # Firefox and Firefox ESR give the same patterns
-        path_patterns = list(dict.fromkeys(path_patterns))
+        # signedInUser.json at any depth below the profile roots of the
+        # browsers searched (Firefox ESR, a label only, gets the roots of
+        # Firefox, #136), the root at the start of a folder name (#195)
+        path_patterns = get_profile_root_like_patterns(browsers)
 
         if not path_patterns:
             LOGGER.warning("No path patterns built for browsers: %s", browsers)
@@ -725,6 +703,8 @@ class FirefoxSyncDataExtractor(BaseExtractor):
             evidence_id,
             filename_patterns=["signedInUser.json"],
             path_patterns=path_patterns,
+            path_patterns_are_like=True,
+            path_check=profile_root_check(browsers),
         )
 
         if result.is_empty:

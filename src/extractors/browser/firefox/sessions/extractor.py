@@ -70,6 +70,7 @@ from .._patterns import (
     FIREFOX_BROWSERS,
     detect_browser_from_path,
     get_profile_root_like_patterns,
+    profile_root_check,
 )
 from extractors._shared.file_unit import file_unit
 from ._parsers import (
@@ -574,6 +575,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
             filename_patterns=filename_patterns,
             path_patterns=path_patterns,
             path_patterns_are_like=True,
+            path_check=profile_root_check(browsers),
         )
 
         if result.is_empty:

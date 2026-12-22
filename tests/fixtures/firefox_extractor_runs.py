@@ -50,9 +50,11 @@ def run_extractor(
     monkeypatch,
     paths: Sequence[str],
     extra_config: Optional[dict] = None,
+    leading_slash: bool = True,
 ) -> dict:
     """Run one extractor on partition 1 holding ``paths`` (relative, listed
-    with a leading ``/``) and return its manifest.
+    with a leading ``/``, or without one if ``leading_slash`` is False) and
+    return its manifest.
 
     A run searches every browser of the family (#162); the config holds the
     run context only. ``extra_config`` is added to it: only a test that
@@ -62,7 +64,7 @@ def run_extractor(
     patch_open_ewf_partition(monkeypatch, {1: root})
     for path in paths:
         write_file(root, path, b"x" * 64)
-        add_to_file_list(evidence_db, case_context.evidence_id, f"/{path}", 1)
+        add_to_file_list(evidence_db, case_context.evidence_id, f"/{path}" if leading_slash else path, 1)
     output_dir = tmp_path / "output"
     config = {
         **(extra_config or {}),

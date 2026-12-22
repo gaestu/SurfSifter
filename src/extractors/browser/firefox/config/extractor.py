@@ -16,7 +16,6 @@ from ...._shared.file_list_discovery import (
     abort_on_discovery_error,
     PartitionUnavailable,
     discover_from_file_list,
-    glob_to_sql_like,
     open_listed_partition,
     record_failed_copy,
     record_skipped_partition,
@@ -32,7 +31,13 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
-from .._patterns import FIREFOX_BROWSERS, detect_browser_from_path, extract_profile_from_path, get_artifact_patterns
+from .._patterns import (
+    FIREFOX_BROWSERS,
+    detect_browser_from_path,
+    extract_profile_from_path,
+    get_profile_root_like_patterns,
+    profile_root_check,
+)
 from ._parser import parse_firefox_pref_file
 from core.database import (
     insert_browser_inventory,
@@ -419,16 +424,21 @@ class FirefoxConfigExtractor(BaseExtractor):
         files_by_partition: Dict[Optional[int], List[Dict[str, Any]]] = {}
         seen: set[tuple[Optional[int], str]] = set()
 
-        path_patterns: List[str] = []
-        for browser in browsers:
-            for pattern in get_artifact_patterns(browser, "config"):
-                path_patterns.append(glob_to_sql_like(pattern))
+        # prefs.js and user.js at any depth below the profile roots of the
+        # browsers searched, the root at the start of a folder name (#195)
+        path_patterns = get_profile_root_like_patterns(browsers)
+        if not path_patterns:
+            # Never reached with the browsers of the family; an empty list
+            # would mean no path filter at all
+            return files_by_partition
 
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
             filename_patterns=["prefs.js", "user.js"],
-            path_patterns=sorted(set(path_patterns)),
+            path_patterns=path_patterns,
+            path_patterns_are_like=True,
+            path_check=profile_root_check(browsers),
         )
 
         callbacks.on_log(

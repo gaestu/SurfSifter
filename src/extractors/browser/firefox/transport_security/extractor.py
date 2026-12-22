@@ -70,7 +70,8 @@ from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
     FIREFOX_BROWSERS,
     detect_browser_from_path,
-    get_all_patterns,
+    get_profile_root_like_patterns,
+    profile_root_check,
     get_browser_display_name,
 )
 from extractors._shared.file_unit import file_unit
@@ -581,11 +582,15 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
             FileListQueryError: If the file list query failed. An empty dict
                 means the query ran and matched nothing.
         """
+        # The file at any depth below the profile roots of every browser of
+        # the family, the root at the start of a folder name (#195)
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
             filename_patterns=[HSTS_FILENAME],
-            path_patterns=get_all_patterns("transport_security"),
+            path_patterns=get_profile_root_like_patterns(FIREFOX_BROWSERS),
+            path_patterns_are_like=True,
+            path_check=profile_root_check(FIREFOX_BROWSERS),
         )
 
         files_by_partition: Dict[int, List[Dict]] = {}

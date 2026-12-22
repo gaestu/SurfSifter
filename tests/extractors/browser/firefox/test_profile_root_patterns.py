@@ -22,6 +22,7 @@ from extractors.browser.firefox._patterns import (
     detect_browser_from_path,
     get_patterns,
     get_profile_root_like_patterns,
+    root_tail,
     root_to_like,
 )
 from tests.fixtures.file_list_discovery import add_to_file_list
@@ -74,7 +75,7 @@ def test_root_to_like_rejects_other_wildcards(root: str) -> None:
 def test_one_pattern_per_root() -> None:
     patterns = get_profile_root_like_patterns(["firefox", "firefox_esr", "tor"])
     roots = _roots("firefox") + _roots("tor")
-    assert patterns == [f"%{root_to_like(root)}/%" for root in roots]
+    assert patterns == [f"%{root_to_like(root_tail(root))}/%" for root in roots]
     assert len(patterns) == len(set(patterns))
 
 
@@ -106,12 +107,14 @@ def test_every_root_is_plain_ascii(browser: str) -> None:
 
 @pytest.mark.parametrize("browser,root", ROOT_CASES, ids=[f"{b}:{r}" for b, r in ROOT_CASES])
 def test_root_pattern_in_sqlite(browser: str, root: str) -> None:
-    """A file below the root matches, with and without a leading '/' and
-    below another folder; the root folder itself and a folder whose name only
-    starts like the root's last folder do not; '_' is not a wildcard."""
-    (pattern,) = {f"%{root_to_like(root)}/%"} & set(get_profile_root_like_patterns([browser]))
+    """A file below the root matches, with and without a leading '/', below
+    another folder and, for a root that starts with '*/', at the top of the
+    volume (#195); the root folder itself and a folder whose name only starts
+    like the root's last folder do not; '_' is not a wildcard."""
+    (pattern,) = {f"%{root_to_like(root_tail(root))}/%"} & set(get_profile_root_like_patterns([browser]))
     folder = _example(root)
-    for path in (folder, f"/{folder}", f"/Windows.old/{folder}"):
+    top = _example(root_tail(root))
+    for path in (folder, f"/{folder}", f"/Windows.old/{folder}", top, f"/{top}"):
         assert _like(f"{path}/x.default/places.sqlite", pattern), path
         assert _like(f"{path}/places.sqlite", pattern), path
         assert _like(f"{path.upper()}/places.sqlite", pattern), path
