@@ -70,6 +70,7 @@ from ...._shared.extraction_warnings import ExtractionWarningCollector
 from .._patterns import (
     FIREFOX_BROWSERS,
     detect_browser_from_path,
+    extract_profile_from_path,
     get_profile_root_like_patterns,
     profile_root_check,
     get_browser_display_name,
@@ -119,7 +120,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
     Extract HSTS/Transport Security entries from Firefox browsers.
 
     Parses SiteSecurityServiceState.txt containing cleartext domain names.
-    Supports Firefox, Tor Browser.
+    Supports the browsers of FIREFOX_BROWSERS.
 
     HIGH FORENSIC VALUE: Unlike Chromium, Firefox stores domain names
     in cleartext, providing direct evidence of visited secure sites.
@@ -669,7 +670,6 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
         import re
 
         user = "unknown"
-        profile = "Default"
 
         # Windows and macOS: Users/<user>/..., Linux: home/<user>/...
         # File list paths come with or without a leading slash.
@@ -677,20 +677,7 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
         if user_match:
             user = user_match.group(1)
 
-        # Profile extraction - Firefox uses random prefix like "abc123.default"
-        profile_patterns = [
-            r'Profiles/([^/]+)/',
-            r'\.mozilla/firefox/([^/]+)/',
-            r'TorBrowser[/-]Data/Browser/([^/]+)/',  # bundle, and macOS TorBrowser-Data
-        ]
-
-        for pattern in profile_patterns:
-            match = re.search(pattern, path, re.IGNORECASE)
-            if match:
-                profile = match.group(1)
-                break
-
-        return user, profile
+        return user, extract_profile_from_path(path)
 
     # ─────────────────────────────────────────────────────────────────
     # File Extraction

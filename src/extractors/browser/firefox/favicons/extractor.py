@@ -1,7 +1,7 @@
 """
 Firefox Favicons Extractor
 
-Extracts favicon icons from Firefox and Tor Browser.
+Extracts favicon icons from Firefox, Tor Browser and the Firefox forks.
 
 Features:
 - Firefox favicons.sqlite parsing (moz_icons, moz_pages_w_icons, moz_icons_to_pages)
@@ -95,7 +95,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
     """
     Extract Firefox browser favicon icons from evidence images.
 
-    Supports: Firefox, Firefox ESR, Tor Browser.
+    Supports: Firefox, Firefox ESR, Tor Browser and the Firefox forks.
 
     Features:
     - Favicon icons with page mappings
@@ -122,7 +122,7 @@ class FirefoxFaviconsExtractor(BaseExtractor):
         return ExtractorMetadata(
             name="firefox_favicons",
             display_name="Firefox Favicons",
-            description="Extract favicon icons from Firefox browsers (Firefox, Firefox ESR, Tor)",
+            description="Extract favicon icons from Firefox browsers (Firefox, Firefox ESR, Tor Browser, Firefox forks)",
             category="browser",
             requires_tools=[],
             can_extract=True,

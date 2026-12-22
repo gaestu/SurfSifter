@@ -79,7 +79,7 @@ class FirefoxDownloadsExtractor(BaseExtractor):
     """
     Extract browser downloads from Firefox-based browsers.
 
-    Supports: Firefox, Firefox ESR, Tor Browser
+    Supports: Firefox, Firefox ESR, Tor Browser and the Firefox forks
 
     Dual-phase workflow:
     - Extraction: Finds places.sqlite files through the file list, copies them to workspace
@@ -111,7 +111,7 @@ class FirefoxDownloadsExtractor(BaseExtractor):
         return ExtractorMetadata(
             name="firefox_downloads",
             display_name="Firefox Downloads",
-            description="Extract browser downloads from Firefox, Firefox ESR, Tor Browser",
+            description="Extract browser downloads from Firefox, Firefox ESR, Tor Browser and Firefox forks",
             category="browser",
             requires_tools=[],  # Pure Python, no external tools
             can_extract=True,

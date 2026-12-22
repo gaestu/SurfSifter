@@ -1,6 +1,6 @@
 """Firefox Bookmarks Extractor
 
-Extracts browser bookmarks from all Firefox-based browsers (Firefox, Firefox ESR, Tor Browser).
+Extracts browser bookmarks from all Firefox-based browsers (Firefox, Firefox ESR, Tor Browser, Firefox forks).
 Uses shared patterns and parsers from the firefox family module.
 
 Features:
@@ -104,7 +104,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
     """
     Extract browser bookmarks from Firefox-based browsers.
 
-    Supports: Firefox, Firefox ESR, Tor Browser
+    Supports: Firefox, Firefox ESR, Tor Browser and the Firefox forks
 
     Dual-phase workflow:
     - Extraction: Finds places.sqlite AND bookmarkbackups/*.jsonlz4 through the file list, copies them
@@ -210,7 +210,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         return ExtractorMetadata(
             name="firefox_bookmarks",
             display_name="Firefox Bookmarks",
-            description="Extract browser bookmarks and backup history from Firefox, Firefox ESR, Tor Browser",
+            description="Extract browser bookmarks and backup history from Firefox, Firefox ESR, Tor Browser and Firefox forks",
             category="browser",
             requires_tools=[],  # Pure Python, lz4 required for backups
             can_extract=True,

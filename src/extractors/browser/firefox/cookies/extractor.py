@@ -1,7 +1,7 @@
 """
 Firefox Cookies Extractor
 
-Extracts browser cookies from all Firefox-based browsers (Firefox, Firefox ESR, Tor Browser).
+Extracts browser cookies from all Firefox-based browsers (Firefox, Firefox ESR, Tor Browser, Firefox forks).
 Uses shared patterns and parsers from the firefox family module.
 
 Features:
@@ -59,7 +59,6 @@ from .._patterns import (
     detect_browser_from_path,
     get_profile_root_like_patterns,
     profile_root_check,
-    is_tor_browser_path,
 )
 from extractors._shared.file_unit import file_unit
 from .._parsers import (
@@ -96,7 +95,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
     """
     Extract browser cookies from Firefox-based browsers.
 
-    Supports: Firefox, Firefox ESR, Tor Browser
+    Supports: Firefox, Firefox ESR, Tor Browser and the Firefox forks
 
     Dual-phase workflow:
     - Extraction: Finds cookies.sqlite files through the file list, copies them to workspace
@@ -120,7 +119,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
         return ExtractorMetadata(
             name="firefox_cookies",
             display_name="Firefox Cookies",
-            description="Extract browser cookies from Firefox, Firefox ESR, Tor Browser",
+            description="Extract browser cookies from Firefox, Firefox ESR, Tor Browser and Firefox forks",
             category="browser",
             requires_tools=[],  # Pure Python, no external tools
             can_extract=True,
@@ -604,9 +603,6 @@ class FirefoxCookiesExtractor(BaseExtractor):
 
                 # Detect browser from path
                 browser = detect_browser_from_path(match.file_path)
-                if browser is None:
-                    browser = self._detect_browser_from_path_fallback(match.file_path)
-
                 if browser and browser not in browsers:
                     continue  # Skip if browser not in selection
 
@@ -633,28 +629,6 @@ class FirefoxCookiesExtractor(BaseExtractor):
                 files_by_partition[partition_index] = files_list
 
         return files_by_partition
-
-    def _detect_browser_from_path_fallback(self, path: str) -> str:
-        """
-        Fallback browser detection using path string matching.
-
-        Args:
-            path: File path from evidence
-
-        Returns:
-            Browser key or "firefox" as default
-        """
-        path_lower = path.lower()
-
-        # Check for browser-specific path components
-        if is_tor_browser_path(path):
-            return "tor"
-        elif ".default-esr" in path_lower or "firefox esr" in path_lower:
-            return "firefox_esr"
-        elif "mozilla" in path_lower or "firefox" in path_lower:
-            return "firefox"
-
-        return "firefox"
 
     def _extract_file(
         self,

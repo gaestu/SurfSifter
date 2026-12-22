@@ -38,6 +38,7 @@ from ...._shared.extraction_warnings import (
 from ....callbacks import ExtractorCallbacks
 
 from extractors._shared.file_unit import file_unit
+from .._patterns import detect_browser_from_path
 from .parser import parse_cache2_entry
 from .deleted_files import RECOVERED_NOTE, withheld_from_index, withheld_from_ingestion
 from .image_carver import carve_image_from_cache_entry
@@ -54,6 +55,14 @@ from ._schemas import (
 )
 
 LOGGER = get_logger("extractors.cache_firefox.ingestion")
+
+
+def _browser_of(file_entry: Dict[str, Any]) -> str:
+    """The browser of a manifest entry, from the folder of the file in the
+    evidence (#3), as the Cache sub-tab does: the name of a cache file says
+    nothing. A ``cache2`` folder of no known browser gives ``firefox``."""
+    path = file_entry.get("logical_path") or file_entry.get("source_path") or ""
+    return detect_browser_from_path(path[:path.rfind("/") + 1])
 
 
 class CacheIngestionHandler:
@@ -583,7 +592,7 @@ class CacheIngestionHandler:
         inventory_id = insert_browser_inventory(
             evidence_conn,
             evidence_id=evidence_id,
-            browser="firefox",
+            browser=_browser_of(file_entry),
             artifact_type="cache_firefox",
             run_id=run_id,
             extracted_path=inventory_path(extracted_path, output_dir),
@@ -1010,6 +1019,7 @@ class CacheIngestionHandler:
 
             source_path = idx_entry.get("source_path", str(idx_path))
             profile_path = idx_entry.get("profile")
+            browser = _browser_of(idx_entry)
             partition_index = idx_entry.get("partition_index", 0)
 
             total_entries = len(index_result.entries)
@@ -1056,7 +1066,7 @@ class CacheIngestionHandler:
                     "has_entry_file": file_source is not None,
                     "entry_source": file_source,
                     "url": url,
-                    "browser": "firefox",
+                    "browser": browser,
                     "profile_path": profile_path,
                 })
             else:
@@ -1083,6 +1093,7 @@ class CacheIngestionHandler:
                 )
                 source_path = jnl_entry.get("source_path", str(jnl_path))
                 profile_path = jnl_entry.get("profile")
+                browser = _browser_of(jnl_entry)
                 partition_index = jnl_entry.get("partition_index", 0)
 
                 total_jnl = len(journal_entries)
@@ -1119,7 +1130,7 @@ class CacheIngestionHandler:
                         "has_entry_file": file_source is not None,
                         "entry_source": "journal" if file_source is None else file_source,
                         "url": None,
-                        "browser": "firefox",
+                        "browser": browser,
                         "profile_path": profile_path,
                     })
 

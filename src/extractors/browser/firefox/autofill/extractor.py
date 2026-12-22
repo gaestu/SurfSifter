@@ -2,7 +2,7 @@
 Firefox Autofill Extractor
 
 Extracts and ingests browser autofill data from Firefox-based browsers
-(Firefox, Firefox ESR, Tor Browser) with full forensic provenance.
+(Firefox, Firefox ESR, Tor Browser, Firefox forks) with full forensic provenance.
 
 Features:
 - Form autofill entries (formhistory.sqlite - moz_formhistory table)
@@ -101,7 +101,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
     - Extraction: Finds formhistory.sqlite and logins.json files through the file list, copies them
     - Ingestion: Parses copied databases/JSON, inserts with forensic fields
 
-    Supported browsers: Firefox, Firefox ESR, Tor Browser
+    Supported browsers: Firefox, Firefox ESR, Tor Browser and the Firefox forks
 
     Note: Firefox does not have equivalent features for autofill profiles or credit cards.
 
@@ -129,7 +129,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
         return ExtractorMetadata(
             name="firefox_autofill",
             display_name="Firefox Autofill & Credentials",
-            description="Extract form history, deleted history, and saved logins from Firefox/Tor Browser",
+            description="Extract form history, deleted history, and saved logins from Firefox, Tor Browser and Firefox forks",
             category="browser",
             requires_tools=[],
             can_extract=True,

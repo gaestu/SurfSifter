@@ -9,7 +9,8 @@ Firefox uses the Gecko engine with SQLite-based artifact storage:
 - formhistory.sqlite: Form autofill data
 - logins.json: Saved passwords (encrypted)
 
-Also supports Tor Browser which is Firefox-based.
+Also supports Tor Browser and the Firefox forks (Waterfox, LibreWolf, Floorp,
+Mullvad Browser, Pale Moon, GNU IceCat, Zen Browser).
 
 Exports:
     FirefoxHistoryExtractor: Extract visit-level browsing history
@@ -45,6 +46,7 @@ from .sessions import FirefoxSessionsExtractor
 from .storage import FirefoxBrowserStorageExtractor
 from .tor_state import FirefoxTorStateExtractor
 from .config import FirefoxConfigExtractor
+from ._patterns import detect_browser_from_path
 
 __all__ = [
     "FirefoxHistoryExtractor",
@@ -63,4 +65,5 @@ __all__ = [
     "FirefoxBrowserStorageExtractor",
     "FirefoxTorStateExtractor",
     "FirefoxConfigExtractor",
+    "detect_browser_from_path",
 ]

@@ -117,7 +117,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         return ExtractorMetadata(
             name="firefox_sync_data",
             display_name="Firefox Sync Data",
-            description="Extract sync account and device info from Firefox/Tor signedInUser.json",
+            description="Extract sync account and device info from signedInUser.json of Firefox, Tor Browser and Firefox forks",
             category="browser",
             requires_tools=[],
             can_extract=True,

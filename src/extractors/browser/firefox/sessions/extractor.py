@@ -40,7 +40,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -69,6 +68,7 @@ from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import (
     FIREFOX_BROWSERS,
     detect_browser_from_path,
+    extract_profile_from_path,
     get_profile_root_like_patterns,
     profile_root_check,
 )
@@ -96,21 +96,13 @@ from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.firefox.sessions")
 
-# Profile name extraction patterns (moved to module level)
-PROFILE_PATTERNS = [
-    re.compile(r"Profiles/([^/]+)/"),
-    re.compile(r"\.mozilla/firefox/([^/]+)/"),
-    re.compile(r"TorBrowser[/-]Data/Browser/([^/]+)/"),  # bundle, and macOS TorBrowser-Data
-    re.compile(r"profile\.default"),
-]
-
 
 class FirefoxSessionsExtractor(BaseExtractor):
     """
     Extract browser session/tab data from Firefox sessionstore.jsonlz4.
 
     Parses Mozilla LZ4-compressed JSON session files with full tab history.
-    Supports Firefox, Tor Browser.
+    Supports the browsers of FIREFOX_BROWSERS.
 
     Features:
     - Multi-partition extraction via file_list
@@ -138,7 +130,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
         return ExtractorMetadata(
             name="firefox_sessions",
             display_name="Firefox Session Restore",
-            description="Extract session tabs, form data from Firefox/Tor sessionstore.jsonlz4",
+            description="Extract session tabs and form data from sessionstore.jsonlz4 of Firefox, Tor Browser and Firefox forks",
             category="browser",
             requires_tools=[],
             can_extract=True,
@@ -592,11 +584,11 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
             for match in matches:
                 # Determine browser from path
-                browser = self._detect_browser_from_path(match.file_path)
+                browser = detect_browser_from_path(match.file_path)
                 if browser not in browsers:
                     continue
 
-                profile = self._extract_profile_from_path(match.file_path)
+                profile = extract_profile_from_path(match.file_path)
                 file_type = self._classify_session_file(match.file_path)
 
                 files_by_partition[partition_idx].append({
@@ -614,11 +606,6 @@ class FirefoxSessionsExtractor(BaseExtractor):
                 callbacks.on_log(f"Found {browser} session: {match.file_path} (partition {partition_idx})", "info")
 
         return files_by_partition
-
-    def _detect_browser_from_path(self, path: str) -> str:
-        """Detect browser type from file path: ``detect_browser_from_path()``,
-        which also gives ``firefox_esr`` (#136)."""
-        return detect_browser_from_path(path)
 
     def _classify_session_file(self, path: str) -> str:
         """Classify session file type based on filename."""
@@ -646,15 +633,6 @@ class FirefoxSessionsExtractor(BaseExtractor):
             return "baklz4"
         else:
             return "unknown"
-
-    def _extract_profile_from_path(self, path: str) -> str:
-        """Extract Firefox profile name from file path."""
-        for pattern in PROFILE_PATTERNS:
-            match = pattern.search(path)
-            if match:
-                return match.group(1) if match.lastindex else "default"
-
-        return "Default"
 
     def _extract_file(
         self,

@@ -94,7 +94,7 @@ class FirefoxStorageExtractor(BaseExtractor):
     Extract browser web storage from Firefox browsers.
 
     Uses SQLite parsing for webappsstore.sqlite, modern data.sqlite,
-    and IndexedDB files. Supports Firefox, Firefox ESR, Tor Browser.
+    and IndexedDB files. Supports Firefox, Firefox ESR, Tor Browser and the Firefox forks.
 
     Features multi-partition discovery via file_list SQL queries for
     fast, comprehensive artifact discovery.
@@ -122,7 +122,7 @@ class FirefoxStorageExtractor(BaseExtractor):
         return ExtractorMetadata(
             name="firefox_browser_storage",
             display_name="Firefox Browser Storage",
-            description="Extract Local Storage and IndexedDB from Firefox/Tor with deep value analysis (URLs, tokens, emails)",
+            description="Extract Local Storage and IndexedDB from Firefox, Tor Browser and Firefox forks with deep value analysis (URLs, tokens, emails)",
             category="browser",
             requires_tools=[],
             can_extract=True,

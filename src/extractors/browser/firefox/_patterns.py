@@ -1,7 +1,9 @@
 """
 Firefox browser family file path patterns.
 
-Covers: Firefox, Firefox ESR, Tor Browser (all use Gecko engine).
+Covers: Firefox, Firefox ESR, Firefox Developer Edition, Tor Browser and the
+Firefox forks Waterfox, LibreWolf, Floorp, Mullvad Browser, Pale Moon, GNU
+IceCat and Zen Browser (all use the Gecko engine or, Pale Moon, a fork of it).
 Firefox uses randomized profile names (e.g., abc123.default-release).
 
 Note: Firefox stores different data in different locations:
@@ -20,13 +22,12 @@ path:
 A run of a Firefox extractor searches 'firefox' and 'firefox_esr' together
 (LABEL_ONLY_BROWSERS; #142, #162).
 
-Future Consideration (Firefox Forks):
-Other Gecko-based browsers could be added if forensic need arises:
-- Waterfox (privacy-focused fork, uses ~/.waterfox or AppData/Waterfox)
-- LibreWolf (hardened Firefox fork, uses ~/.librewolf)
-- Pale Moon (legacy fork, uses ~/.moonchild productions/pale moon)
-- GNU IceCat (FSF rebranding)
-These share the Firefox database format but use distinct profile paths.
+Developer Edition ('firefox_developer') is a label of the same kind (#3): its
+profile lies beside the others of Firefox and is named "….dev-edition-default".
+
+Firefox forks (#3):
+They keep the Firefox files in a folder of their own; see the entries in
+FIREFOX_BROWSERS, and _fork_root() for the label.
 
 Usage:
     from extractors.browser.firefox._patterns import (
@@ -166,7 +167,169 @@ FIREFOX_BROWSERS: Dict[str, Dict[str, Any]] = {
         # Tor Browser keeps cache with profile (same roots)
         "cache_roots": None,  # Use profile_roots
     },
+    "firefox_developer": {
+        "display_name": "Firefox Developer Edition",
+        # LABEL-ONLY ENTRY, as firefox_esr: for the profile name
+        # "….dev-edition-default" in the folders of Firefox (#3)
+        "profile_roots": [],
+        "cache_roots": [],
+    },
+    # ---------------------------------------------------------------------
+    # Firefox forks (#3). Rules for the roots of a fork:
+    # - A root starts with "*/" and names the folder of the browser, so it is
+    #   found wherever it lies: AppData/Roaming, Library/Application Support,
+    #   Windows.old, below Snap's folder and in the home folder Flatpak gives
+    #   the application (.var/app/<id>/.librewolf).
+    # - "<Name>/Profiles" is the layout of Windows and macOS, also of the
+    #   cache (AppData/Local, Library/Caches).
+    # - No other "*" in front of a folder name any program can use: a "*" goes
+    #   across folders, so "*/floorp-*/Profiles" would take the Firefox or
+    #   Thunderbird profile of a user named "floorp-fan".
+    # - The label and the profile name come from the same roots (_fork_root).
+    # "By analogy": not found in a source; the folder a browser of this Firefox
+    # version uses by the rule of Firefox 147 (XDG base directories), which
+    # LibreWolf, Zen Browser and Mullvad Browser are known to follow.
+    # ---------------------------------------------------------------------
+    "waterfox": {
+        "display_name": "Waterfox",
+        "profile_roots": [
+            # Windows (Waterfox/Profiles, now Waterfox/Waterfox/Profiles), macOS
+            "*/Waterfox/Profiles",
+            # Linux, also Flatpak (net.waterfox.waterfox)
+            "*/.waterfox",
+            # Linux, XDG base directories, by analogy
+            "*/.config/waterfox",
+            "*/.var/app/net.waterfox.waterfox/config/waterfox",
+        ],
+        "cache_roots": [
+            "*/Waterfox/Profiles",
+            "*/.cache/waterfox",
+            "*/.var/app/net.waterfox.waterfox/cache/waterfox",
+            "*/.waterfox",
+        ],
+    },
+    "librewolf": {
+        "display_name": "LibreWolf",
+        "profile_roots": [
+            # Windows, macOS; the portable version in a folder "LibreWolf"
+            "*/LibreWolf/Profiles",
+            # Linux, also Flatpak (io.gitlab.librewolf-community)
+            "*/.librewolf",
+            # Linux, XDG base directories: .config/librewolf/librewolf
+            "*/.config/librewolf",
+            "*/.var/app/io.gitlab.librewolf-community/config/librewolf",  # by analogy
+        ],
+        "cache_roots": [
+            "*/LibreWolf/Profiles",
+            "*/.cache/librewolf",
+            "*/.var/app/io.gitlab.librewolf-community/cache/librewolf",
+            "*/.librewolf",
+        ],
+    },
+    "floorp": {
+        "display_name": "Floorp",
+        "profile_roots": [
+            # Windows, macOS; Floorp Portable 1 in a folder "Floorp"
+            "*/Floorp/Profiles",
+            # Floorp Portable 2 in a folder "Floorp": data/profile/default
+            "*/Floorp/data/profile",
+            # Linux, also Flatpak (one.ablaze.floorp)
+            "*/.floorp",
+            # Linux, XDG base directories, by analogy
+            "*/.config/floorp",
+            "*/.var/app/one.ablaze.floorp/config/floorp",
+        ],
+        "cache_roots": [
+            "*/Floorp/Profiles",
+            "*/Floorp/data/profile",
+            "*/.cache/floorp",
+            "*/.var/app/one.ablaze.floorp/cache/floorp",
+            "*/.floorp",
+        ],
+    },
+    "mullvad": {
+        "display_name": "Mullvad Browser",
+        # Made from Tor Browser, but with other folders (nsXREDirProvider.cpp
+        # and the build configuration of Mullvad Browser 12, 13 and 16)
+        "profile_roots": [
+            # Windows (AppData/Roaming/Mullvad/MullvadBrowser), macOS
+            "*/MullvadBrowser/Profiles",
+            # Linux, installed as a package: legacy and XDG base directories
+            "*/.mullvad/mullvadbrowser",
+            "*/.config/mullvad/mullvadbrowser",
+            # The data folder of the Linux archive (Data/<profile>) and of the
+            # standalone version of Windows (Data/Profiles/<profile>), beside
+            # the folder Browser with the program
+            "*/mullvad-browser/Data",
+            "*/Mullvad Browser/Data",
+        ],
+        "cache_roots": [
+            "*/MullvadBrowser/Profiles",
+            "*/.cache/mullvad/mullvadbrowser",
+            "*/.mullvad/mullvadbrowser",
+            "*/mullvad-browser/Data",
+            "*/Mullvad Browser/Data",
+        ],
+    },
+    "pale_moon": {
+        "display_name": "Pale Moon",
+        "profile_roots": [
+            # Windows (AppData/Roaming/Moonchild Productions/Pale Moon), macOS
+            "*/Pale Moon/Profiles",
+            # Linux
+            "*/.moonchild productions/pale moon",
+        ],
+        "cache_roots": [
+            "*/Pale Moon/Profiles",
+            "*/.cache/moonchild productions/pale moon",
+            "*/.moonchild productions/pale moon",
+        ],
+    },
+    "icecat": {
+        "display_name": "GNU IceCat",
+        "profile_roots": [
+            # Linux; .gnuzilla/icecat until version 12
+            "*/.mozilla/icecat",
+            "*/.gnuzilla/icecat",
+            "*/.config/mozilla/icecat",  # XDG base directories, by analogy
+            # Windows, macOS: the layout of Firefox; the folder above it was
+            # not found in a source
+            "*/IceCat/Profiles",
+            # Android (org.gnu.icecat), see Firefox
+            "*/org.gnu.icecat*/files",
+        ],
+        "cache_roots": [
+            "*/IceCat/Profiles",
+            "*/.cache/mozilla/icecat",
+            "*/.mozilla/icecat",
+            "*/.gnuzilla/icecat",
+        ],
+    },
+    "zen": {
+        "display_name": "Zen Browser",
+        "profile_roots": [
+            # Windows, macOS
+            "*/zen/Profiles",
+            # Linux, also Snap and Flatpak (app.zen_browser.zen)
+            "*/.zen",
+            # Linux, XDG base directories (since 2026)
+            "*/.config/zen",
+            "*/.var/app/app.zen_browser.zen/zen",
+            "*/.var/app/app.zen_browser.zen/config/zen",  # by analogy
+        ],
+        "cache_roots": [
+            "*/zen/Profiles",
+            "*/.cache/zen",
+            "*/.var/app/app.zen_browser.zen/cache/zen",
+            "*/.zen",
+        ],
+    },
 }
+
+# The entries with folders of their own that are neither Firefox nor Tor Browser
+FIREFOX_FORKS: Tuple[str, ...] = (
+    "waterfox", "librewolf", "floorp", "mullvad", "pale_moon", "icecat", "zen",
+)
 
 
 for browser_info in FIREFOX_BROWSERS.values():
@@ -318,11 +481,11 @@ FIREFOX_ARTIFACTS: Dict[str, List[str]] = {
 # Artifacts that use cache_roots instead of profile_roots
 CACHE_ARTIFACTS = {"cache", "cache_index", "cache_journal", "cache_doomed", "cache_trash"}
 
-# Label-only entries -> the browser they belong to. Firefox ESR has the
-# profile folders of Firefox; its files are told apart afterwards, by
-# detect_browser_from_path(), and the label is a best guess from the profile
-# name. A search for a label-only entry uses the roots of that browser (#136).
-LABEL_ONLY_BROWSERS: Dict[str, str] = {"firefox_esr": "firefox"}
+# Label-only entries -> the browser they belong to. Firefox ESR and Firefox
+# Developer Edition have the profile folders of Firefox; their files are told
+# apart afterwards, by detect_browser_from_path(), and the label is a best guess
+# from the profile name. A search for a label-only entry uses the roots of that browser (#136).
+LABEL_ONLY_BROWSERS: Dict[str, str] = {"firefox_esr": "firefox", "firefox_developer": "firefox"}
 _ROOTS_OF: Dict[str, str] = LABEL_ONLY_BROWSERS
 
 
@@ -392,6 +555,22 @@ def root_segments(roots: Iterable[str], subdir: Optional[str] = None) -> RootSeg
     return segments
 
 
+def _find_root(text: str, first: str, rest: List[str], offset: int = 0) -> Optional[Tuple[int, int]]:
+    """The first place of one root of ``root_segments`` in ``text`` (lower
+    case, with a ``/`` in front) from ``offset`` on: where it starts and where
+    the part below it starts. From left to right, without going back."""
+    start = text.find(first, offset)
+    if start < 0:
+        return None
+    end = start + len(first)
+    for segment in rest:
+        position = text.find(segment, end)
+        if position < 0:
+            return None
+        end = position + len(segment)
+    return start, end
+
+
 def below_root(path: str, segments: RootSegments) -> bool:
     """
     Tell whether a file list path lies below one of the roots.
@@ -413,19 +592,7 @@ def below_root(path: str, segments: RootSegments) -> bool:
         segments: The roots, from ``root_segments``
     """
     text = "/" + path.translate(_ASCII_LOWER)
-    for first, rest in segments:
-        position = text.find(first)
-        if position < 0:
-            continue
-        position += len(first)
-        for segment in rest:
-            position = text.find(segment, position)
-            if position < 0:
-                break
-            position += len(segment)
-        else:
-            return True
-    return False
+    return any(_find_root(text, first, rest) is not None for first, rest in segments)
 
 
 def _search_roots(browsers: Iterable[str]) -> List[str]:
@@ -528,7 +695,7 @@ def get_patterns(browser: str, artifact: str) -> List[str]:
     Generate full glob patterns for a browser/artifact combination.
 
     Args:
-        browser: Browser key (firefox, firefox_esr, tor)
+        browser: Browser key of ``FIREFOX_BROWSERS``
         artifact: Artifact key (history, cookies, bookmarks, etc.)
 
     Returns:
@@ -613,7 +780,8 @@ def extract_profile_from_path(path: str) -> str:
         path: Full path containing Firefox profile
 
     Returns:
-        Profile name or "Default" if not found
+        Profile name or "Default" if not found. For a Firefox fork: the folder
+        below its profile or cache root (``_fork_root``)
 
     Example:
         >>> extract_profile_from_path(
@@ -621,22 +789,23 @@ def extract_profile_from_path(path: str) -> str:
         ... )
         'abc123.default-release'
     """
-    import re
+    fork_profile = fork_profile_from_path(path)
+    if fork_profile is not None:
+        return fork_profile
 
-    # Look for profile pattern after Profiles/ or .mozilla/firefox/
-    # Profile names: <random>.<profile_type> (e.g., abc123.default-release)
+    # The folders of Firefox and Tor Browser first, the leftmost one: another
+    # folder "Profiles" can lie above them (profiles/alice/.mozilla/firefox/…)
     patterns = [
+        r"(?i:(?:^|/)Firefox/Profiles|(?:\.|config/)mozilla/firefox(?:/Profiles)?"
+        r"|TorBrowser[/-]Data/Browser)/([^/]+)/",  # "-": TorBrowser-Data on macOS
         r"Profiles/([^/]+)/",
-        r"\.mozilla/firefox/([^/]+)/",
-        r"config/mozilla/firefox/([^/]+)/",  # Linux, XDG base directories
-        r"TorBrowser[/-]Data/Browser/([^/]+)/",  # bundle, and macOS TorBrowser-Data
         r"(profile\.[^/]+)",  # Tor Browser profile.* (default, default-release, etc.)
     ]
 
     for pattern in patterns:
         match = re.search(pattern, path)
         if match:
-            return match.group(1) if match.lastindex else "default"
+            return match.group(1)
 
     return "Default"
 
@@ -668,6 +837,115 @@ _USER_PARENT_FOLDERS = frozenset({"users", "home", "documents and settings"})
 # A Firefox profiles folder. What lies below it belongs to that Firefox
 # profile, whatever it is named (an extension "tor-browser-...@...").
 _FIREFOX_PROFILE_PARENTS = (("mozilla", "firefox"), (".mozilla", "firefox"), ("firefox", "profiles"))
+
+
+def _path_parts(path: str) -> List[str]:
+    """The components of a path, lower case, ``\\`` as ``/``."""
+    return [part for part in path.replace("\\", "/").lower().split("/") if part]
+
+
+def _has_tor_layout(parts: List[str]) -> bool:
+    """Tell whether the components hold a layout of ``_TOR_LAYOUTS`` in a row."""
+    return any(
+        tuple(parts[start:start + len(layout)]) == layout
+        for layout in _TOR_LAYOUTS
+        for start in range(len(parts) - len(layout) + 1)
+    )
+
+
+# Every folder of a fork, for the label: its profile and its cache roots
+_FORK_SEGMENTS: Dict[str, RootSegments] = {
+    fork: root_segments([*FIREFOX_BROWSERS[fork]["profile_roots"], *FIREFOX_BROWSERS[fork]["cache_roots"]])
+    for fork in FIREFOX_FORKS
+}
+# The folders of Firefox itself that can lie anywhere (Firefox Portable and
+# Android too), and Firefox/Profiles (macOS)
+_FIREFOX_SEGMENTS: RootSegments = root_segments([
+    *(root for root in FIREFOX_BROWSERS["firefox"]["profile_roots"] if root.startswith("*/")),
+    *("/".join(pair) for pair in _FIREFOX_PROFILE_PARENTS),
+])
+_USER_PARENTS = tuple(f"/{folder}" for folder in _USER_PARENT_FOLDERS)
+# Folders between the root of a fork and the folder of a profile, by the last
+# folder of the root: Data/Profiles and Data/Caches/Profiles (Mullvad Browser),
+# files/mozilla (Android). A profile lies directly below the other two.
+_BELOW_ROOT: Dict[str, frozenset] = {
+    "data": frozenset({"profiles", "caches"}),
+    "files": frozenset({"mozilla"}),
+    "profiles": frozenset(),
+    "profile": frozenset(),
+}
+
+
+def _fork_root(path: str) -> Optional[Tuple[str, int]]:
+    """
+    Find the Firefox fork whose folder a path lies in (#3).
+
+    The roots of the forks are searched as ``below_root`` does: whole folder
+    names, ASCII letters in any case. The root that comes first in the path
+    decides (the longer one of two at the same place), because what lies below
+    a profiles folder is named by the profile's content. For the same reason a
+    path with a Firefox profiles folder (its end) before it is no fork, and neither is a
+    path with the layout of Tor Browser.
+
+    The folder of a user (below ``Users``, ``home`` or ``Documents and
+    Settings``) does not start a root: its name says nothing about the browser.
+    Except a dot folder (``home/.librewolf``, a home folder that was copied
+    without the user) when nothing else in the path names a browser.
+
+    Returns:
+        The browser key and the position in ``path`` at which the part below
+        the root starts; None if the path is not in the folder of a fork
+    """
+    text = "/" + path.translate(_ASCII_LOWER)
+    best: Optional[Tuple[int, int, str]] = None
+    as_user: Optional[Tuple[int, int, str]] = None
+    for fork, segments in _FORK_SEGMENTS.items():
+        for first, rest in segments:
+            found = _find_root(text, first, rest)
+            while found is not None and text.endswith(_USER_PARENTS, 0, found[0]):
+                if first.startswith("/.") and (as_user is None or found[0] < as_user[0]):
+                    as_user = (*found, fork)
+                found = _find_root(text, first, rest, found[0] + 1)
+            if found is not None and (best is None or (found[0], -found[1]) < (best[0], -best[1])):
+                best = (*found, fork)
+    if best is None:
+        if as_user is None or is_tor_browser_path(path):
+            return None
+        best = as_user
+        before = len(text)
+    else:
+        before = best[1]
+    if any(
+        found is not None and found[1] < before
+        for found in (_find_root(text, first, rest) for first, rest in _FIREFOX_SEGMENTS)
+    ):
+        return None
+    if _has_tor_layout(_path_parts(path)):
+        return None
+    # ``text`` has one "/" more in front than ``path``
+    return best[2], best[1] - 1
+
+
+def fork_profile_from_path(path: str) -> Optional[str]:
+    """
+    The profile folder of a path in the folder of a Firefox fork (``_fork_root``).
+
+    A folder that repeats the last folder of the root is not the profile
+    (``.config/librewolf/librewolf/<profile>``).
+
+    Returns:
+        The name as written in the path, "Default" when the file lies in the
+        root itself, None when the path is not in the folder of a fork
+    """
+    fork = _fork_root(path)
+    if fork is None:
+        return None
+    parts = [part for part in path[fork[1]:].split("/") if part]
+    last = _path_parts(path[:fork[1]])[-1]
+    skipped = _BELOW_ROOT.get(last, frozenset({last}))
+    while len(parts) > 1 and parts[0].lower() in skipped:
+        parts.pop(0)
+    return parts[0] if len(parts) > 1 else "Default"
 
 
 def is_tor_browser_path(path: str) -> bool:
@@ -704,12 +982,9 @@ def is_tor_browser_path(path: str) -> bool:
     Returns:
         True for a Tor Browser path
     """
-    parts = [part for part in path.replace("\\", "/").lower().split("/") if part]
-
-    for layout in _TOR_LAYOUTS:
-        size = len(layout)
-        if any(tuple(parts[start:start + size]) == layout for start in range(len(parts) - size + 1)):
-            return True
+    parts = _path_parts(path)
+    if _has_tor_layout(parts):
+        return True
 
     for index in range(len(parts) - 1):
         if (parts[index], parts[index + 1]) in _FIREFOX_PROFILE_PARENTS:
@@ -728,12 +1003,15 @@ def detect_browser_from_path(path: str) -> str:
     """
     Detect which Firefox-family browser from a file path.
 
-    Detection logic:
+    Detection logic, in this order:
+    - A Firefox fork (Waterfox, LibreWolf, Floorp, Mullvad Browser, Pale Moon,
+      GNU IceCat, Zen Browser): its profile or cache folder, see _fork_root()
     - Tor Browser: Identified by the folders of its installation, see
       is_tor_browser_path() (not by a part of a user name)
     - Firefox ESR: Identified by:
       - Profile name ending with ".default-esr" or containing "-esr"
       - Installation path containing "Firefox ESR" (enterprise deployments)
+    - Firefox Developer Edition: profile name with ".dev-edition"
     - Firefox: Default for all other Firefox paths
 
     Note: Firefox and Firefox ESR share identical profile root paths
@@ -745,11 +1023,16 @@ def detect_browser_from_path(path: str) -> str:
         path: Full file path
 
     Returns:
-        Browser key (firefox, firefox_esr, tor)
+        Browser key of ``FIREFOX_BROWSERS``
     """
     path_lower = path.lower()
 
-    # Tor Browser detection - most specific patterns first
+    # A fork first: a file inside its profile is named by the profile's content
+    fork = _fork_root(path)
+    if fork is not None:
+        return fork[0]
+
+    # Tor Browser detection
     if is_tor_browser_path(path):
         return "tor"
 
@@ -761,16 +1044,14 @@ def detect_browser_from_path(path: str) -> str:
     # Check for ESR profile naming convention
     # ESR profiles typically have names like "abc123.default-esr" or "profile.default-esr"
     # Also check for "-esr" anywhere in profile name (e.g., "abc123.custom-esr-profile")
-    esr_profile_patterns = [
-        r"profiles/[^/]*\.default-esr[^/]*/",  # Windows/macOS: .default-esr
-        r"profiles/[^/]*-esr[^/]*/",            # Windows/macOS: -esr anywhere in profile
-        r"\.mozilla/firefox/[^/]*\.default-esr[^/]*/",  # Linux: .default-esr
-        r"\.mozilla/firefox/[^/]*-esr[^/]*/",           # Linux: -esr anywhere
-        r"config/mozilla/firefox/[^/]*-esr[^/]*/",       # Linux, XDG base directories
-    ]
-    for pattern in esr_profile_patterns:
-        if re.search(pattern, path_lower):
-            return "firefox_esr"
+    # below Firefox/Profiles (Windows, macOS) or mozilla/firefox (Linux: the
+    # profile, the XDG base directories and the cache)
+    if re.search(r"(?:firefox/profiles|mozilla/firefox)/[^/]*-esr[^/]*/", path_lower):
+        return "firefox_esr"
+
+    # Developer Edition: "abc123.dev-edition-default"
+    if re.search(r"(?:firefox/profiles|mozilla/firefox)/[^/]*\.dev-edition[^/]*/", path_lower):
+        return "firefox_developer"
 
     # Default to regular Firefox
     return "firefox"
@@ -781,7 +1062,7 @@ def get_artifact_patterns(browser: str, artifact: str) -> List[str]:
     Alias for get_patterns() for consistency with other modules.
 
     Args:
-        browser: Browser key (firefox, firefox_esr, tor)
+        browser: Browser key of ``FIREFOX_BROWSERS``
         artifact: Artifact key (history, cookies, bookmarks, autofill, etc.)
 
     Returns:

@@ -7,9 +7,7 @@ Supported Browsers:
 - Firefox (standard release)
 - Firefox ESR (Extended Support Release)
 - Tor Browser
-
-Note: Firefox Developer Edition and Waterfox use identical extension formats
-and can be added to FIREFOX_BROWSERS in _patterns.py when needed.
+- The Firefox forks of FIREFOX_BROWSERS in _patterns.py (Waterfox, LibreWolf, ...)
 
 Features:
 - Extension metadata extraction from extensions.json (primary source)
@@ -62,10 +60,10 @@ from ...._shared.extracted_paths import (
 )
 from .._patterns import (
     FIREFOX_BROWSERS,
+    detect_browser_from_path,
     extract_profile_from_path,
     get_profile_root_like_patterns,
     profile_root_check,
-    is_tor_browser_path,
 )
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
@@ -106,7 +104,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
     """
     Extract Firefox browser extension inventory from evidence images.
 
-    Supports: Firefox, Firefox ESR, Tor Browser.
+    Supports: Firefox, Firefox ESR, Tor Browser and the Firefox forks.
     (Browsers defined in FIREFOX_BROWSERS from _patterns.py)
 
     Features:
@@ -614,7 +612,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             # Process JSON files
             for match in json_result.matches_by_partition.get(partition_index, []):
                 # Detect browser from path
-                browser = self._detect_browser_from_path(match.file_path)
+                browser = detect_browser_from_path(match.file_path)
                 if browser and browser not in browsers:
                     continue
 
@@ -640,7 +638,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
 
             # Process XPI files
             for match in xpi_result.matches_by_partition.get(partition_index, []):
-                browser = self._detect_browser_from_path(match.file_path)
+                browser = detect_browser_from_path(match.file_path)
                 if browser and browser not in browsers:
                     continue
 
@@ -674,19 +672,6 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                 }
 
         return files_by_partition
-
-    def _detect_browser_from_path(self, path: str) -> Optional[str]:
-        """Detect Firefox browser variant from path."""
-        path_lower = path.lower()
-
-        if is_tor_browser_path(path):
-            return "tor"
-        elif ".default-esr" in path_lower or "firefox esr" in path_lower:
-            return "firefox_esr"
-        elif "mozilla" in path_lower or "firefox" in path_lower:
-            return "firefox"
-
-        return None
 
     def _extract_partition_files(
         self,

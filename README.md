@@ -115,7 +115,7 @@ surfsifter
 - Sync data (account metadata, synced devices)
 - Permissions (site-specific permissions from Preferences)
 
-**Firefox / Tor Browser**:
+**Firefox / Tor Browser** (also the Firefox forks Waterfox, LibreWolf, Floorp, Mullvad Browser, Pale Moon, GNU IceCat and Zen Browser):
 
 - History & visits (places.sqlite, frecency, typed input, visit types)
 - Cookies (secure/httpOnly flags, originAttributes, container isolation, private browsing)

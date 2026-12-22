@@ -23,6 +23,7 @@ import pytest
 from extractors._shared.file_list_discovery import discover_from_file_list
 from extractors.browser.firefox._patterns import (
     FIREFOX_BROWSERS,
+    LABEL_ONLY_BROWSERS,
     below_root,
     get_artifact_like_patterns,
     get_profile_root_like_patterns,
@@ -34,7 +35,9 @@ from tests.fixtures.file_list_discovery import add_to_file_list
 from tests.fixtures.firefox_extractor_runs import EXTRACTOR_FILES, found_profiles, run_extractor
 
 ALL_BROWSERS = list(FIREFOX_BROWSERS)
-PROFILE_NAME = {"firefox": "abcd1234.default-release", "tor": "profile.default"}
+# The browsers with folders of their own: Firefox, Tor Browser and the forks (#3)
+ROOT_BROWSERS = [browser for browser in FIREFOX_BROWSERS if browser not in LABEL_ONLY_BROWSERS]
+PROFILE_NAME = {**dict.fromkeys(ROOT_BROWSERS, "abcd1234.default-release"), "tor": "profile.default"}
 
 
 def _roots(browser: str) -> list[str]:
@@ -42,7 +45,7 @@ def _roots(browser: str) -> list[str]:
     return list(dict.fromkeys(root.lstrip("/") for root in FIREFOX_BROWSERS[browser]["profile_roots"]))
 
 
-PROFILE_ROOTS = [(browser, root) for browser in ("firefox", "tor") for root in _roots(browser)]
+PROFILE_ROOTS = [(browser, root) for browser in ROOT_BROWSERS for root in _roots(browser)]
 
 
 def _tail(root: str) -> str:

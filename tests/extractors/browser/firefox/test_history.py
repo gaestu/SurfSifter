@@ -11,6 +11,7 @@ import pytest
 from extractors.browser.firefox.history import FirefoxHistoryExtractor
 from extractors.browser.firefox._patterns import (
     FIREFOX_BROWSERS,
+    LABEL_ONLY_BROWSERS,
     FIREFOX_ARTIFACTS,
     get_patterns,
     get_all_patterns,
@@ -51,8 +52,8 @@ class TestFirefoxPatterns:
         for browser_key, browser_data in FIREFOX_BROWSERS.items():
             assert "display_name" in browser_data
             assert "profile_roots" in browser_data
-            # firefox_esr is label-only (empty patterns, used for detect_browser_from_path())
-            if browser_key != "firefox_esr":
+            # A label-only entry has no roots (used for detect_browser_from_path())
+            if browser_key not in LABEL_ONLY_BROWSERS:
                 assert len(browser_data["profile_roots"]) > 0
 
     def test_firefox_esr_is_label_only(self):
@@ -104,17 +105,14 @@ class TestFirefoxPatterns:
         """Test get_all_patterns returns patterns for all Firefox-family browsers with patterns."""
         all_patterns = get_all_patterns("history")
 
-        # firefox_esr is label-only: it gives the patterns of firefox again,
-        # which are removed as duplicates
-        firefox_patterns = get_patterns("firefox", "history")
-        tor_patterns = get_patterns("tor", "history")
-
-        # All patterns should be superset of firefox patterns
-        assert len(all_patterns) >= len(firefox_patterns)
-
-        # Tor patterns should add unique paths (not overlapping with Firefox)
-        # so total should be firefox + tor (minus any duplicates, which shouldn't exist)
-        assert len(all_patterns) == len(firefox_patterns) + len(tor_patterns)
+        # A label-only entry gives the patterns of firefox again, which are
+        # removed as duplicates; the other browsers have no path in common
+        expected = [
+            pattern
+            for browser in FIREFOX_BROWSERS if browser not in LABEL_ONLY_BROWSERS
+            for pattern in get_patterns(browser, "history")
+        ]
+        assert all_patterns == expected
 
     def test_get_browser_display_name(self):
         """Test get_browser_display_name returns correct names."""

@@ -1,7 +1,7 @@
 """
 Firefox History Extractor
 
-Extracts browser history from all Firefox-based browsers (Firefox, Firefox ESR, Tor Browser).
+Extracts browser history from all Firefox-based browsers (Firefox, Firefox ESR, Tor Browser, Firefox forks).
 Uses shared patterns from the firefox family module and local parsers.
 
 Features:
@@ -87,7 +87,7 @@ class FirefoxHistoryExtractor(BaseExtractor):
     """
     Extract browser history from Firefox-based browsers.
 
-    Supports: Firefox, Firefox ESR, Tor Browser
+    Supports: Firefox, Firefox ESR, Tor Browser and the Firefox forks
 
     Dual-phase workflow:
     - Extraction: Finds places.sqlite files through the file list, copies them to workspace
@@ -117,7 +117,7 @@ class FirefoxHistoryExtractor(BaseExtractor):
         return ExtractorMetadata(
             name="firefox_history",
             display_name="Firefox History",
-            description="Extract browser history from Firefox, Firefox ESR, Tor Browser",
+            description="Extract browser history from Firefox, Firefox ESR, Tor Browser and Firefox forks",
             category="browser",
             requires_tools=[],  # Pure Python, no external tools
             can_extract=True,

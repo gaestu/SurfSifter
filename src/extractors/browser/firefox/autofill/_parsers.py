@@ -310,7 +310,7 @@ def parse_moz_formhistory(
 
     Args:
         conn: SQLite connection to formhistory.sqlite
-        browser: Browser identifier (firefox, firefox_esr, tor)
+        browser: Browser key of ``FIREFOX_BROWSERS``
         file_entry: File entry dict with metadata
         run_id: Current run ID
         discovered_by: Discovery attribution string

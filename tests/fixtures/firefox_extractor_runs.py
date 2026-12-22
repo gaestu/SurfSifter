@@ -20,7 +20,7 @@ from tests.fixtures.file_list_discovery import (
 )
 
 # Extractor -> a file of a profile that it copies. Firefox Cache searches for
-# ``cache2`` folders and gives no browser label; Tor State copies the files of
+# ``cache2`` folders, not for files of a profile; Tor State copies the files of
 # the Tor data folder beside the profile folder, not profile files (its
 # folders come from the Tor Browser profile roots, see tor_state/_patterns.py
 # and test_tor_state_data_folders.py).

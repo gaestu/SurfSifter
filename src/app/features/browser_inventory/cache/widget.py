@@ -14,10 +14,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from app.common.gui_text import PlainLabel, shown_text
+from app.common.gui_text import PlainLabel
 
 from app.common import add_sandbox_url_actions
-from app.features.browser_inventory._base import SubtabContext
+from app.features.browser_inventory._base import BaseArtifactSubtab, SubtabContext
 from .model import CacheEntriesTableModel
 from .dialog import CacheEntryDetailsDialog
 from core.logging import get_logger
@@ -60,12 +60,11 @@ class CacheSubtab(QWidget):
                 self.table.setColumnWidth(6, 120)  # Cache File
                 self.table.setColumnWidth(7, 200)  # Source Path
 
-                browsers = self._model.get_available_browsers()
-                for browser in browsers:
-                    self.browser_filter.addItem(shown_text(browser.capitalize()), browser)
-
-            self._model.load()
-            self._update_status()
+            BaseArtifactSubtab._set_combo_options(
+                self.browser_filter,
+                [(browser.capitalize(), browser) for browser in self._model.get_available_browsers()],
+            )
+            self._apply_filters()
             self._loaded = True
 
         except Exception as e:

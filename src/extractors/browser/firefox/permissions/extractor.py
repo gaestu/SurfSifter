@@ -2,7 +2,7 @@
 Firefox Permissions Extractor
 
 Extracts and ingests site permissions from Firefox-based browsers:
-- Firefox, Firefox ESR, Tor Browser
+- Firefox, Firefox ESR, Tor Browser and the Firefox forks
 
 Features:
 - permissions.sqlite parsing (moz_perms table)
@@ -112,7 +112,7 @@ class FirefoxPermissionsExtractor(BaseExtractor):
         return ExtractorMetadata(
             name="firefox_permissions",
             display_name="Firefox Site Permissions",
-            description="Extract site permissions from Firefox/Tor Browser permissions.sqlite and content-prefs.sqlite",
+            description="Extract site permissions from permissions.sqlite and content-prefs.sqlite of Firefox, Tor Browser and Firefox forks",
             category="browser",
             requires_tools=[],
             can_extract=True,

@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 from core.logging import get_logger
 from core.output_paths import name_key, safe_name
 
+from ..._patterns import fork_profile_from_path
+
 LOGGER = get_logger("extractors.cache_firefox.strategies")
 
 # Extraction constants
@@ -401,6 +403,11 @@ def extract_profile_from_path(path: str) -> Optional[str]:
         Profile identifier or None
     """
     import re
+
+    # A Firefox fork: the folder below its profile or cache root (#3)
+    fork_profile = fork_profile_from_path(path)
+    if fork_profile is not None:
+        return fork_profile
 
     # Pattern 1: Windows-style Profiles/<profile_folder>/
     match = re.search(r'Profiles[/\\]([^/\\]+)[/\\]', path, re.IGNORECASE)

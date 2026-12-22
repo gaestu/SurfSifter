@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -15,8 +16,59 @@ from app.common.gui_text import plain_tooltips
 
 from core.database import DatabaseManager
 from core.logging import get_logger
+from extractors.browser.firefox import detect_browser_from_path
 
 logger = get_logger(__name__)
+
+# Text of a path -> browser, for the caches without a browser of their own in
+# the row; the first one found counts
+_BROWSER_IN_PATH = ("chrome", "edge", "opera", "brave", "firefox", "safari")
+# Start of discovered_by -> browser where the path names none
+_BROWSER_OF_EXTRACTOR = (
+    ("cache_simple", "chromium"),
+    ("cache_blockfile", "chromium"),
+    ("safari_cache", "safari"),
+)
+
+
+@lru_cache(maxsize=4096)
+def _firefox_family_browser(folder: str) -> str:
+    """The browser of a ``cache2`` folder; a folder holds thousands of files."""
+    return detect_browser_from_path(folder)
+
+
+def cache_browser(source_path: Optional[str], discovered_by: Optional[str]) -> str:
+    """
+    The browser of a cache row (a row of ``urls`` has no browser column).
+
+    A row of Firefox Cache gets the browser its extractor gives the path of the
+    cache file (Firefox, Tor Browser, a Firefox fork; #3). For the other caches
+    a browser name in the path counts, then the extractor.
+    """
+    discovered_by = discovered_by or ""
+    source_path = source_path or ""
+    if discovered_by.startswith("cache_firefox"):
+        return _firefox_family_browser(source_path[:source_path.rfind("/") + 1])
+    path_lower = source_path.lower()
+    for browser in _BROWSER_IN_PATH:
+        if browser in path_lower:
+            return browser
+    for prefix, browser in _BROWSER_OF_EXTRACTOR:
+        if discovered_by.startswith(prefix):
+            return browser
+    return "unknown"
+
+
+def _register_cache_browser(conn: sqlite3.Connection) -> None:
+    """Make ``cache_browser(source_path, discovered_by)`` known to SQL on ``conn``."""
+    conn.create_function("cache_browser", 2, cache_browser, deterministic=True)
+
+
+def _browser_condition(conn: sqlite3.Connection, browser: str, params: List[Any]) -> str:
+    """SQL condition for the rows of one browser; adds the parameter."""
+    _register_cache_browser(conn)
+    params.append(browser.lower())
+    return " AND cache_browser(source_path, discovered_by) = ?"
 
 
 def get_cache_entry_count(
@@ -50,8 +102,9 @@ def get_cache_entry_count(
         sql += " AND content_type LIKE ?"
         params.append(f"%{content_type}%")
 
-    # Browser filter requires post-filtering, so we can't count exactly
-    # Return the filtered count (browser filter applied in get_cache_entries)
+    if browser:
+        sql += _browser_condition(conn, browser, params)
+
     return conn.execute(sql, params).fetchone()[0]
 
 
@@ -74,7 +127,7 @@ def get_cache_entries(
     Args:
         conn: SQLite connection to evidence database
         evidence_id: Evidence ID
-        browser: Optional browser filter (extracts from discovered_by)
+        browser: Optional browser filter (the browser ``cache_browser`` gives)
         domain: Optional domain substring filter
         content_type: Optional content_type filter
         limit: Maximum rows to return (page size)
@@ -108,6 +161,9 @@ def get_cache_entries(
         sql += " AND content_type LIKE ?"
         params.append(f"%{content_type}%")
 
+    if browser:
+        sql += _browser_condition(conn, browser, params)
+
     sql += " ORDER BY last_seen_utc DESC LIMIT ? OFFSET ?"
     params.append(limit)
     params.append(offset)
@@ -118,37 +174,7 @@ def get_cache_entries(
     for row in rows:
         entry = dict(row)
 
-        # Parse browser/profile from discovered_by
-        # Format: "cache_simple:version:run_id" or "cache_blockfile:version:run_id"
-        discovered_by = entry.get("discovered_by", "")
-        browser_name = "unknown"
-        if discovered_by.startswith("cache_simple"):
-            browser_name = "chromium"
-        elif discovered_by.startswith("cache_blockfile"):
-            browser_name = "chromium"
-        elif discovered_by.startswith("cache_firefox"):
-            browser_name = "firefox"
-        elif discovered_by.startswith("safari_cache"):
-            browser_name = "safari"
-
-        # Try to extract browser from source_path
-        source_path = entry.get("source_path", "")
-        if source_path:
-            path_lower = source_path.lower()
-            if "chrome" in path_lower:
-                browser_name = "chrome"
-            elif "edge" in path_lower:
-                browser_name = "edge"
-            elif "opera" in path_lower:
-                browser_name = "opera"
-            elif "brave" in path_lower:
-                browser_name = "brave"
-            elif "firefox" in path_lower:
-                browser_name = "firefox"
-            elif "safari" in path_lower:
-                browser_name = "safari"
-
-        entry["browser"] = browser_name
+        entry["browser"] = cache_browser(entry.get("source_path"), entry.get("discovered_by"))
 
         # Parse additional metadata from tags JSON if present
         tags_str = entry.get("tags")
@@ -162,10 +188,6 @@ def get_cache_entries(
             except (json.JSONDecodeError, TypeError):
                 pass
 
-        # Apply browser filter after parsing
-        if browser and browser.lower() != browser_name.lower():
-            continue
-
         result.append(entry)
 
     return result
@@ -178,9 +200,10 @@ def get_distinct_cache_browsers(conn: sqlite3.Connection, evidence_id: int) -> L
     Returns:
         List of browser names
     """
+    _register_cache_browser(conn)
     rows = conn.execute(
         """
-        SELECT DISTINCT source_path, discovered_by FROM urls
+        SELECT DISTINCT cache_browser(source_path, discovered_by) FROM urls
         WHERE evidence_id = ?
           AND (discovered_by LIKE 'cache_simple%'
                OR discovered_by LIKE 'cache_firefox%'
@@ -190,25 +213,7 @@ def get_distinct_cache_browsers(conn: sqlite3.Connection, evidence_id: int) -> L
         (evidence_id,)
     ).fetchall()
 
-    browsers = set()
-    for row in rows:
-        path = row[0] or ""
-        discovered_by = row[1] if len(row) > 1 else ""
-        path_lower = path.lower()
-        if "chrome" in path_lower:
-            browsers.add("chrome")
-        elif "edge" in path_lower:
-            browsers.add("edge")
-        elif "opera" in path_lower:
-            browsers.add("opera")
-        elif "brave" in path_lower:
-            browsers.add("brave")
-        elif "firefox" in path_lower:
-            browsers.add("firefox")
-        elif "safari" in path_lower or (discovered_by and discovered_by.startswith("safari_cache")):
-            browsers.add("safari")
-
-    return sorted(browsers)
+    return sorted(row[0] for row in rows)
 
 
 def get_cache_content_types(conn: sqlite3.Connection, evidence_id: int) -> List[str]:
@@ -263,28 +268,7 @@ def get_cache_entry_by_id(conn: sqlite3.Connection, entry_id: int) -> Optional[D
 
     entry = dict(row)
 
-    # Parse browser from source_path and discovered_by
-    source_path = entry.get("source_path", "")
-    discovered_by = entry.get("discovered_by", "")
-    browser_name = "unknown"
-    if discovered_by.startswith("safari_cache"):
-        browser_name = "safari"
-    if source_path:
-        path_lower = source_path.lower()
-        if "chrome" in path_lower:
-            browser_name = "chrome"
-        elif "edge" in path_lower:
-            browser_name = "edge"
-        elif "opera" in path_lower:
-            browser_name = "opera"
-        elif "brave" in path_lower:
-            browser_name = "brave"
-        elif "firefox" in path_lower:
-            browser_name = "firefox"
-        elif "safari" in path_lower:
-            browser_name = "safari"
-
-    entry["browser"] = browser_name
+    entry["browser"] = cache_browser(entry.get("source_path"), entry.get("discovered_by"))
 
     # Parse tags JSON
     tags_str = entry.get("tags")
@@ -475,6 +459,7 @@ class CacheEntriesTableModel(QAbstractTableModel):
                 self._total_count = get_cache_entry_count(
                     conn,
                     self.evidence_id,
+                    browser=browser_filter or None,
                     domain=domain_filter or None,
                     content_type=content_type_filter or None,
                 )
@@ -591,13 +576,12 @@ class CacheEntriesTableModel(QAbstractTableModel):
         return None
 
     def get_available_browsers(self) -> List[str]:
-        """Get browsers available in current data."""
-        browsers = set()
-        for row in self._rows:
-            browser = row.get("browser")
-            if browser:
-                browsers.add(browser)
-        return sorted(browsers)
+        """Get the browsers of all cache entries of the evidence, not only of the page shown."""
+        evidence_db_path = self.db_manager.evidence_db_path(
+            self.evidence_id, label=self.evidence_label
+        )
+        with sqlite3.connect(evidence_db_path) as conn:
+            return get_distinct_cache_browsers(conn, self.evidence_id)
 
     def get_stats(self) -> Dict[str, Any]:
         """Get statistics for current data."""

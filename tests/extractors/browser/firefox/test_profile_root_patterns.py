@@ -18,8 +18,10 @@ from extractors._shared.file_list_discovery import _build_discovery_query, disco
 from extractors.browser.firefox._patterns import (
     _ROOTS_OF,
     FIREFOX_BROWSERS,
+    FIREFOX_FORKS,
     LABEL_ONLY_BROWSERS,
     detect_browser_from_path,
+    extract_profile_from_path,
     get_patterns,
     get_profile_root_like_patterns,
     root_tail,
@@ -28,7 +30,9 @@ from extractors.browser.firefox._patterns import (
 from tests.fixtures.file_list_discovery import add_to_file_list
 from tests.fixtures.firefox_extractor_runs import EXTRACTOR_FILES, found_profiles, run_extractor
 
-PROFILE_NAME = {"firefox": "abcd1234.default-release", "tor": "profile.default"}
+# The browsers with folders of their own: Firefox, Tor Browser and the forks (#3)
+ROOT_BROWSERS = [browser for browser in FIREFOX_BROWSERS if browser not in LABEL_ONLY_BROWSERS]
+PROFILE_NAME = {**dict.fromkeys(ROOT_BROWSERS, "abcd1234.default-release"), "tor": "profile.default"}
 
 
 def _example(root: str) -> str:
@@ -41,7 +45,7 @@ def _roots(browser: str) -> list[str]:
     return list(dict.fromkeys(root.lstrip("/") for root in FIREFOX_BROWSERS[browser]["profile_roots"]))
 
 
-ROOT_CASES = [(browser, root) for browser in ("firefox", "tor") for root in _roots(browser)]
+ROOT_CASES = [(browser, root) for browser in ROOT_BROWSERS for root in _roots(browser)]
 
 
 def _like(path: str, pattern: str) -> bool:
@@ -73,8 +77,8 @@ def test_root_to_like_rejects_other_wildcards(root: str) -> None:
 
 
 def test_one_pattern_per_root() -> None:
-    patterns = get_profile_root_like_patterns(["firefox", "firefox_esr", "tor"])
-    roots = _roots("firefox") + _roots("tor")
+    patterns = get_profile_root_like_patterns(FIREFOX_BROWSERS)
+    roots = [root for browser in ROOT_BROWSERS for root in _roots(browser)]
     assert patterns == [f"%{root_to_like(root_tail(root))}/%" for root in roots]
     assert len(patterns) == len(set(patterns))
 
@@ -87,7 +91,7 @@ def test_firefox_esr_gets_the_roots_of_firefox() -> None:
 
 def test_label_only_browsers_use_the_roots_of_their_browser() -> None:
     """One table for the search (#136) and for the label of a profile (#142)."""
-    assert LABEL_ONLY_BROWSERS == {"firefox_esr": "firefox"}
+    assert LABEL_ONLY_BROWSERS == {"firefox_esr": "firefox", "firefox_developer": "firefox"}
     assert _ROOTS_OF is LABEL_ONLY_BROWSERS
 
 
@@ -96,7 +100,7 @@ def test_no_firefox_family_browser_gives_no_pattern(browsers) -> None:
     assert get_profile_root_like_patterns(browsers) == []
 
 
-@pytest.mark.parametrize("browser", ["firefox", "tor"])
+@pytest.mark.parametrize("browser", ROOT_BROWSERS)
 def test_every_root_is_plain_ascii(browser: str) -> None:
     """SQLite LIKE ignores the case of ASCII letters only; '?', '[' and '\\'
     would mean something else in a glob than in the LIKE pattern."""
@@ -170,7 +174,10 @@ def test_every_extractor_finds_every_root(
         [f"{folder}/{EXTRACTOR_FILES[name]}"],
     )
     assert manifest["status"] == "ok"
-    assert [(label, path) for label, _, path in found_profiles(manifest)] == [(browser, folder)]
+    profile = extract_profile_from_path(f"/{folder}/{EXTRACTOR_FILES[name]}")
+    if browser in FIREFOX_FORKS:
+        assert profile == PROFILE_NAME[browser]
+    assert found_profiles(manifest) == [(browser, profile, folder)]
 
 
 def _esr_folder(root: str) -> str:
@@ -278,6 +285,27 @@ LOCATIONS = [
     ("home/alice/tor-browser_en-US/Data/Browser/profile.default", "tor"),
     ("Applications/TorBrowser.app/Data/Browser/profile.default", "tor"),
     ("data/data/org.torproject.torbrowser/files/mozilla/tora0001.default", "tor"),
+    # Firefox forks and Developer Edition (#3)
+    ("Users/alice/AppData/Roaming/Mozilla/Firefox/Profiles/deve0001.dev-edition-default", "firefox_developer"),
+    ("Users/alice/AppData/Roaming/Waterfox/Profiles/wafo0001.default", "waterfox"),
+    ("Users/alice/AppData/Roaming/Waterfox/Waterfox/Profiles/wafo0002.default-release", "waterfox"),
+    ("home/alice/.var/app/net.waterfox.waterfox/.waterfox/wafo0003.default-release", "waterfox"),
+    ("Users/alice/Library/Application Support/LibreWolf/Profiles/liwo0001.default-default", "librewolf"),
+    ("home/alice/.config/librewolf/librewolf/liwo0002.default-default", "librewolf"),
+    ("home/alice/.floorp/floo0001.default-release", "floorp"),
+    ("Users/alice/Desktop/Floorp/data/profile/default", "floorp"),
+    ("Users/alice/AppData/Roaming/Mullvad/MullvadBrowser/Profiles/mull0001.default-release", "mullvad"),
+    ("home/alice/Downloads/mullvad-browser/Data/mull0002.default-release", "mullvad"),
+    ("home/alice/.mullvad/mullvadbrowser/mull0003.default-release", "mullvad"),
+    ("Users/alice/AppData/Roaming/Moonchild Productions/Pale Moon/Profiles/pale0001.default", "pale_moon"),
+    ("home/alice/.moonchild productions/pale moon/pale0002.default", "pale_moon"),
+    ("home/alice/.mozilla/icecat/icec0001.default", "icecat"),
+    ("Users/alice/AppData/Roaming/zen/Profiles/zenb0001.Default (release)", "zen"),
+    ("home/alice/snap/zen/common/.zen/zenb0002.Default (release)", "zen"),
+    # Other programs below a folder named after a fork
+    ("Users/floorp-fan/AppData/Roaming/Thunderbird/Profiles/thun0002.default", None),
+    ("Users/alice/Desktop/LibreWolf notes/Thunderbird/Profiles/thun0003.default", None),
+    ("home/mullvad-browser/ThunderbirdPortable/Data/profile", None),
     # Not a profile location: found by Downloads, Permissions or Cookies
     # before #136 because of a folder name
     ("Users/alice/Desktop/Firefox backup/copy0001.default-release", None),
