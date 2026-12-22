@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import tracemalloc
+from unittest.mock import Mock
 
 import pytest
 
+from core.statistics_collector import StatisticsCollector
 from extractors.browser.firefox import _profile_search
 from extractors.browser.firefox._patterns import get_all_browsers, get_profile_root_like_patterns
 from extractors.browser.firefox._profile_search import (
@@ -27,7 +29,7 @@ from extractors.browser.firefox._profile_search import (
     resolve_profiles,
 )
 from extractors.browser.firefox._profiles_ini import MAX_INI_BYTES, parse_ini
-from tests.fixtures.file_list_discovery import mock_callbacks
+from tests.fixtures.file_list_discovery import finished_statuses, mock_callbacks
 from tests.fixtures.firefox_evidence import ROAMING, FirefoxEvidence, ini_text
 from tests.fixtures.firefox_extractor_runs import EXTRACTOR_FILES
 
@@ -271,17 +273,21 @@ def test_unreadable_profiles_ini_makes_the_run_partial(evidence):
     assert [item.folder for item in search.custom_folders] == ["ff"]
 
 
-@pytest.mark.parametrize("name", ["firefox_history", "firefox_transport_security"])
+@pytest.mark.parametrize("name", EXTRACTOR_FILES)
 def test_nothing_found_with_an_unread_profiles_ini_is_not_skipped(
-    name, evidence, extractor_registry, case_context, tmp_path,
+    name, evidence, extractor_registry, case_context, tmp_path, monkeypatch,
 ):
-    """No files and an unread profiles.ini: the evidence may have them."""
+    """No files and an unread profiles.ini: the evidence may have them. The
+    statistics say so too, once (#249)."""
+    collector = Mock()
+    monkeypatch.setattr(StatisticsCollector, "_instance", collector)
     evidence.add(f"{ROAMING}/profiles.ini", b"x" * (MAX_INI_BYTES + 1))
     extractor_registry.get(name).run_extraction(evidence.fs, tmp_path / "output", {
         "evidence_conn": evidence.conn, "evidence_id": case_context.evidence_id, "evidence_label": "x",
     }, mock_callbacks())
     manifest = json.loads((tmp_path / "output" / "manifest.json").read_text())
     assert manifest["status"] == "partial"
+    assert finished_statuses(collector) == ["partial"]
 
 
 def test_path_with_like_wildcards_is_searched_as_written(evidence):

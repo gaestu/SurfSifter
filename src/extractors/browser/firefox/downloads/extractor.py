@@ -249,11 +249,6 @@ class FirefoxDownloadsExtractor(BaseExtractor):
                 manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Firefox downloads files found")
             LOGGER.info("No downloads files found")
-            if collector:
-                collector.finish_run(
-                    evidence_id, self.metadata.name,
-                    status="partial" if manifest_data["status"] == "partial" else "success",
-                )
         else:
             callbacks.on_progress(0, len(all_downloads_files), "Extracting downloads databases")
 
@@ -332,7 +327,7 @@ class FirefoxDownloadsExtractor(BaseExtractor):
 
         # Finish statistics tracking
         if collector and manifest_data["status"] not in ("cancelled",):
-            status = "success" if manifest_data["status"] == "ok" else "partial"
+            status = "success" if manifest_data["status"] in ("ok", "skipped") else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
         LOGGER.info(

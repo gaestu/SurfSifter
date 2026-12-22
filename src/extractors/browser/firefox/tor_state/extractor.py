@@ -315,7 +315,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
         )
 
         if stats:
-            status = "cancelled" if manifest_data["status"] == "cancelled" else "success" if manifest_data["status"] == "ok" else "partial"
+            status = "cancelled" if manifest_data["status"] == "cancelled" else "success" if manifest_data["status"] in ("ok", "skipped") else "partial"
             stats.finish_run(evidence_id, self.metadata.name, status=status)
 
         LOGGER.info(

@@ -698,7 +698,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         )
 
         # Complete statistics tracking
-        final_status = "cancelled" if manifest_data["status"] == "cancelled" else "success" if manifest_data["status"] == "ok" else "partial"
+        final_status = "cancelled" if manifest_data["status"] == "cancelled" else "success" if manifest_data["status"] in ("ok", "skipped") else "partial"
         if stats:
             stats.report_discovered(evidence_id, self.metadata.name, files=len(manifest_data["files"]), extensions=len(manifest_data["extensions"]))
             stats.finish_run(evidence_id, self.metadata.name, status=final_status)

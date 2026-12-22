@@ -255,11 +255,6 @@ class FirefoxHistoryExtractor(BaseExtractor):
                 manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Firefox history files found")
             LOGGER.info("No history files found")
-            if collector:
-                collector.finish_run(
-                    evidence_id, self.metadata.name,
-                    status="partial" if manifest_data["status"] == "partial" else "success",
-                )
         else:
             callbacks.on_progress(0, len(all_history_files), "Extracting history databases")
 
@@ -320,7 +315,7 @@ class FirefoxHistoryExtractor(BaseExtractor):
 
         # Finish statistics
         if collector:
-            status = "success" if manifest_data["status"] == "ok" else manifest_data["status"]
+            status = "success" if manifest_data["status"] in ("ok", "skipped") else manifest_data["status"]
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
         # Write manifest

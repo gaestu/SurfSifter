@@ -249,11 +249,6 @@ class FirefoxCookiesExtractor(BaseExtractor):
                 manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Firefox cookies files found")
             LOGGER.info("No cookies files found")
-            if collector:
-                collector.finish_run(
-                    evidence_id, self.metadata.name,
-                    status="partial" if manifest_data["status"] == "partial" else "success",
-                )
         else:
             callbacks.on_log(f"Found {total_files} cookie database(s) across {len(files_by_partition)} partition(s)")
             callbacks.on_progress(0, total_files, "Extracting cookies databases")
@@ -330,7 +325,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
 
         # Finish statistics tracking
         if collector and manifest_data["status"] not in ("cancelled",):
-            status = "success" if manifest_data["status"] == "ok" else "partial"
+            status = "success" if manifest_data["status"] in ("ok", "skipped") else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
         LOGGER.info(

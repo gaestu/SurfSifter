@@ -338,6 +338,14 @@ def add_to_file_list(
     conn.commit()
 
 
+def finished_statuses(collector) -> list:
+    """The status of every ``finish_run`` call of a mocked statistics collector."""
+    return [
+        call.kwargs.get("status", call.args[2] if len(call.args) > 2 else "success")
+        for call in collector.finish_run.call_args_list
+    ]
+
+
 def mock_callbacks() -> Mock:
     """Extractor callbacks that never cancel."""
     callbacks = Mock()

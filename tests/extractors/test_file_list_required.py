@@ -24,7 +24,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from core.statistics_collector import StatisticsCollector
+from core.statistics_collector import (
+    NOTHING_FOUND_STATUSES,
+    SUCCESS_STATUSES,
+    StatisticsCollector,
+)
 from extractors._shared.file_list_discovery import (
     FILE_LIST_REQUIRED_MESSAGE,
     FILE_LIST_REQUIRED_TITLE,
@@ -37,6 +41,7 @@ from tests.fixtures.file_list_discovery import (
     PartitionFS,
     add_to_file_list,
     file_list_extractor_names,
+    finished_statuses,
     logged_texts,
     mock_callbacks,
     write_file,
@@ -180,15 +185,12 @@ def test_without_file_list_the_run_ends_with_error(
 
     # A statistics run that was started is finished with error
     if collector.start_run.called:
-        collector.finish_run.assert_called_once()
-        finish = collector.finish_run.call_args
-        status = finish.kwargs.get("status", finish.args[2] if len(finish.args) > 2 else None)
-        assert status == "error"
+        assert finished_statuses(collector) == ["error"]
 
 
 @pytest.mark.parametrize("name", REQUIRING_EXTRACTORS)
 def test_file_list_without_a_match_is_not_replaced_by_a_search(
-    name, extractor_registry, case_context, evidence_db, tmp_path, open_partition,
+    name, extractor_registry, case_context, evidence_db, tmp_path, open_partition, collector,
 ):
     """The file list exists and has no row for the extractor: nothing is found."""
     add_to_file_list(evidence_db, case_context.evidence_id, "/Data/readme.txt", 1, import_source="fls")
@@ -212,3 +214,9 @@ def test_file_list_without_a_match_is_not_replaced_by_a_search(
     assert not manifest.get("files")
     _assert_filesystem_not_searched(fs)
     _assert_no_search_announced(callbacks, manifest)
+
+    # The statistics are finished once, and do not say that something is
+    # missing (#249): a second call counts as an ingestion
+    if collector.start_run.called:
+        (status,) = finished_statuses(collector)
+        assert status in SUCCESS_STATUSES | NOTHING_FOUND_STATUSES

@@ -330,11 +330,6 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 manifest_data["status"] = "skipped"
             manifest_data["notes"].append("No Firefox bookmarks files found")
             LOGGER.info("No bookmarks files found")
-            if stats:
-                stats.finish_run(
-                    evidence_id, self.metadata.name,
-                    status="partial" if manifest_data["status"] == "partial" else "success",
-                )
         else:
             callbacks.on_log(
                 f"Found {total_files} bookmarks file(s) on {len(files_by_partition)} partition(s)"
@@ -417,7 +412,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
         # Finish statistics tracking
         if stats and manifest_data["status"] not in ("cancelled",):
-            status = "success" if manifest_data["status"] == "ok" else "partial"
+            status = "success" if manifest_data["status"] in ("ok", "skipped") else "partial"
             stats.finish_run(evidence_id, self.metadata.name, status=status)
 
         LOGGER.info(
