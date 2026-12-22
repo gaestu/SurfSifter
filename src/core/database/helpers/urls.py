@@ -12,6 +12,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from ..schema import FilterOp, OrderColumn, TABLE_SCHEMAS
 from .generic import get_rows, insert_row, insert_rows
+from .tags import delete_tag_associations_of_artifacts
 
 __all__ = [
     "insert_url_row",
@@ -353,25 +354,15 @@ def deduplicate_urls(
     - the unique source_path values of the group (comma-separated)
     - the unique notes of the group (joined with "; ")
     - the sum of the occurrence_count values (a row without one counts 1)
-    - in the ``tags`` column (text written by extractors), the sorted union
-      of the values of the group: the items of a JSON list, a JSON string,
-      and a value that is not JSON as it is. A JSON list that holds an
-      object or a list adds its whole text as one value (and the items
-      before that object or list). A column value that is any other JSON
-      value (an object, a number, true, false, null), also one of the row
-      that stays, is dropped; with no value left the column is NULL. A
-      number, true, false or null in a JSON list is kept as such (1 and
-      true, 0 and false are one value: the one met first is kept). When the
-      group has values that cannot be sorted together (a text beside a
-      number, true, false or null, or null beside a number, true or false),
-      the sort raises ``TypeError`` and the run stops before its commit
-      (nothing is changed once the caller rolls back).
+
+    Its ``tags`` column (text written by extractors; the caches store the
+    details of the cache entry there) is not changed, and nothing of the
+    ``tags`` columns of the deleted rows is merged into it (issue #234).
 
     The tags of the deleted rows (``tag_associations``) are not carried over:
     the row that stays keeps only its own tags. The associations of a deleted
-    row are not deleted; they keep the id of that row, which no longer
-    exists, and ``tags.usage_count`` (the count of the Tags tab) still
-    counts them. The list matches of a deleted row (``url_matches``) are deleted
+    row are deleted with it (issue #234), and a trigger lowers
+    ``tags.usage_count``. The list matches of a deleted row (``url_matches``) are deleted
     with it by ``ON DELETE CASCADE`` when the connection has foreign keys on
     (the connections of the application to an evidence database have); the
     row that stays keeps only its own matches.
@@ -391,6 +382,7 @@ def deduplicate_urls(
             - total_after: URL count after deduplication
             - duplicates_removed: Number of rows deleted
             - unique_urls_affected: Number of unique URL groups merged
+            - tag_associations_removed: Number of tags deleted with those rows
 
     The run commits once, at its end, after the merges, the rebuild of the
     indexes and the count for ``total_after`` (issue #211). When it raises,
@@ -400,7 +392,6 @@ def deduplicate_urls(
 
     Initial implementation.
     """
-    import json
     from datetime import datetime, timezone
 
     if not sources:
@@ -409,6 +400,7 @@ def deduplicate_urls(
             "total_after": 0,
             "duplicates_removed": 0,
             "unique_urls_affected": 0,
+            "tag_associations_removed": 0,
         }
 
     # Build source filter
@@ -426,6 +418,7 @@ def deduplicate_urls(
             "total_after": 0,
             "duplicates_removed": 0,
             "unique_urls_affected": 0,
+            "tag_associations_removed": 0,
         }
 
     # Build uniqueness key columns
@@ -453,9 +446,11 @@ def deduplicate_urls(
             "total_after": total_before,
             "duplicates_removed": 0,
             "unique_urls_affected": 0,
+            "tag_associations_removed": 0,
         }
 
     duplicates_removed = 0
+    tag_associations_removed = 0
 
     # SQLite variable limit (safe batch size, well under 999 limit)
     BATCH_SIZE = 500
@@ -508,23 +503,6 @@ def deduplicate_urls(
             if timestamps:
                 keeper["last_seen_utc"] = max(timestamps)
 
-        # Merge the tags column (text of the extractors; union). The tags
-        # of tag_associations are not touched.
-        all_tags = set()
-        for r in rows:
-            if r.get("tags"):
-                try:
-                    tags = json.loads(r["tags"])
-                    if isinstance(tags, list):
-                        all_tags.update(tags)
-                    elif isinstance(tags, str):
-                        all_tags.add(tags)
-                except (json.JSONDecodeError, TypeError):
-                    # Plain string tag
-                    if r["tags"]:
-                        all_tags.add(r["tags"])
-        merged_tags = json.dumps(sorted(all_tags)) if all_tags else None
-
         # Merge notes (concatenate unique)
         all_notes = set()
         for r in rows:
@@ -542,7 +520,6 @@ def deduplicate_urls(
                 source_path = ?,
                 first_seen_utc = ?,
                 last_seen_utc = ?,
-                tags = ?,
                 notes = ?,
                 occurrence_count = ?
             WHERE id = ?
@@ -551,7 +528,6 @@ def deduplicate_urls(
                 merged_paths,
                 keeper.get("first_seen_utc"),
                 keeper.get("last_seen_utc"),
-                merged_tags,
                 merged_notes,
                 total_occurrences,
                 keeper["id"],
@@ -567,6 +543,10 @@ def deduplicate_urls(
                 f"DELETE FROM urls WHERE id IN ({dup_placeholders})",
                 batch_ids
             )
+
+        tag_associations_removed += delete_tag_associations_of_artifacts(
+            conn, evidence_id, "url", duplicate_ids
+        )
 
         duplicates_removed += len(duplicate_ids)
 
@@ -613,4 +593,5 @@ def deduplicate_urls(
         "total_after": total_after,
         "duplicates_removed": duplicates_removed,
         "unique_urls_affected": total_groups,
+        "tag_associations_removed": tag_associations_removed,
     }

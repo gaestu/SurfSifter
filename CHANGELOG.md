@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- **Deduplicate URLs keeps the details of a cache entry and deletes the tags of the removed rows** (#234).
+  - The row that stays lost the details of its Chromium cache entry: **Browser → Cache → Entries** showed it without header size, body size and content encoding. Now they stay as they are.
+  - After a Deduplicate of Firefox Cache rows, **Browser → Cache → Entries** could be empty with a count of 0, although the entries were in the database. They are shown again, also in a case deduplicated before.
+  - The tags of the removed rows are deleted with them, and the dialog says so. Before, **Usage Count** in the Tags tab still counted them. The process log row of the run has their number. As before, they are not carried over to the row that stays.
+  - A group whose values in the column `tags` of `urls` could not be sorted stopped the run with an error; this no longer happens.
+  - In a case deduplicated before, **Ingest Results** of Chromium Cache brings the lost details back, together with the removed rows of Chromium Cache; a tag on a merged row is removed then. A removed row of another extractor that was merged into a Chromium Cache row does not come back: run **Ingest Results** of that extractor too. A usage count that is too high is not corrected.
+
 - **Chromium Cache and Chromium Extensions: a search that failed makes the run partial** (#232).
   - If reading a folder of the evidence ended with an error, the cache folders, extensions and extension state files below it were missing, and the run still ended `ok`. Now the run log has a warning, `manifest.json` a note with the partition, and the run ends `partial`, as for the Service Worker CacheStorage before.
   - For the disk cache, the extensions and their state files there is one note per browser or embedded root, with the number of path patterns that failed and the error; the notes of the CacheStorage search are unchanged. The line per failed pattern in the run log (`Error scanning pattern …`) is gone.

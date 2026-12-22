@@ -7,6 +7,7 @@ complete.
 """
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 
 from app.data import CaseDataAccess, UrlDeduplicationFailed, discard_case_stats_cache
 from core.database.connection import HoldingConnection
+from core.database.helpers import delete_tag_associations_of_artifacts
 from tests.fixtures.url_fixtures import build_url_fixture_case
 
 _ROWS_SQL = "SELECT id, url, source_path, occurrence_count FROM urls WHERE discovered_by = 'dup' ORDER BY id"
@@ -220,6 +222,7 @@ def test_a_rollback_that_raises_with_the_transaction_open_closes_the_connection(
         "total_after": 3,
         "duplicates_removed": 3,
         "unique_urls_affected": 3,
+        "tag_associations_removed": 0,
         "process_log_error": None,
     }
     assert [(url, count) for _id, url, _paths, count in case.read(_ROWS_SQL)] == [
@@ -307,6 +310,7 @@ def test_a_process_log_row_that_cannot_be_finished_after_the_commit_leaves_a_com
         "total_after": 3,
         "duplicates_removed": 3,
         "unique_urls_affected": 3,
+        "tag_associations_removed": 0,
         "process_log_error": "database is locked",
     }
     assert [(url, count) for _id, url, _paths, count in case.read(_ROWS_SQL)] == [
@@ -317,7 +321,7 @@ def test_a_process_log_row_that_cannot_be_finished_after_the_commit_leaves_a_com
     assert case.read(_ROW_SQL) == [(None, None, None, None)]
     warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
     assert any(
-        "completed (6 URLs before, 3 after, 3 duplicates removed); "
+        "completed (6 URLs before, 3 after, 3 duplicates removed, 0 tags deleted with them); "
         "its process log row could not be finished: database is locked" in message
         for message in warnings
     ), warnings
@@ -367,33 +371,84 @@ def test_the_row_of_a_failed_deduplication_is_an_error(case, monkeypatch):
     assert case.read(_STATUS_SQL) == [(RUN_ID, "error", 1, None)]
 
 
-# --- tags and list matches of the removed rows (issue #230) -----------------
+# --- tags and list matches of the removed rows (issues #230, #234) -----------
 
 
-def test_the_tags_and_matches_of_a_removed_row_are_not_carried_over(case):
-    kept, removed = [
-        row[0] for row in case.read("SELECT id FROM urls WHERE url = 'https://example.com/a' ORDER BY id")
-    ]
+_ASSOCIATIONS_SQL = (
+    "SELECT ta.id, t.name, ta.artifact_type, ta.artifact_id FROM tag_associations ta "
+    "JOIN tags t ON t.id = ta.tag_id ORDER BY ta.id"
+)
+_USAGE_SQL = "SELECT name, usage_count FROM tags ORDER BY name"
+
+
+def _ids(case, name: str) -> list:
+    return [row[0] for row in case.read(f"SELECT id FROM urls WHERE url = 'https://example.com/{name}' ORDER BY id")]
+
+
+def test_the_tags_and_matches_of_a_removed_row_are_deleted_with_it(case):
+    kept, removed = _ids(case, "a")
     case.data.tag_artifact(case.evidence_id, "kept tag", "url", kept)
+    case.data.tag_artifact(case.evidence_id, "both", "url", kept)
+    # Another kind of artifact that has the id of the removed row
+    case.data.tag_artifact(case.evidence_id, "both", "cookie", removed)
+    stay = case.read(_ASSOCIATIONS_SQL)
+    case.data.tag_artifact(case.evidence_id, "both", "url", removed)
     case.data.tag_artifact(case.evidence_id, "removed tag", "url", removed)
+    case.data.tag_artifact(case.evidence_id, "removed tag", "url", _ids(case, "b")[1])
     for url_id, list_name in ((kept, "kept list"), (removed, "removed list")):
         case.write(
             "INSERT INTO url_matches(evidence_id, url_id, list_name, match_type) "
             f"VALUES ({case.evidence_id}, {url_id}, '{list_name}', 'exact')"
         )
+    assert case.read(_USAGE_SQL) == [("both", 3), ("kept tag", 1), ("removed tag", 2)]
 
-    case.deduplicate()
+    result = case.deduplicate()
 
-    assert case.read("SELECT id FROM urls WHERE url = 'https://example.com/a'") == [(kept,)]
-    # The row that stays has only its own tag and its own match
-    assert [tag["name"] for tag in case.data.get_artifact_tags(case.evidence_id, "url", kept)] == ["kept tag"]
+    assert _ids(case, "a") == [kept]
+    # The row that stays has only its own tags and its own match
+    assert sorted(tag["name"] for tag in case.data.get_artifact_tags(case.evidence_id, "url", kept)) == [
+        "both", "kept tag",
+    ]
     assert case.data.get_url_matches(case.evidence_id, kept) == "kept list"
-    # The tag association of the removed row is left with the id of that row;
-    # its match is deleted with it
-    assert case.read(
-        "SELECT t.name FROM tag_associations ta JOIN tags t ON t.id = ta.tag_id "
-        f"WHERE ta.artifact_type = 'url' AND ta.artifact_id = {removed}"
-    ) == [("removed tag",)]
+    # The associations and the match of the removed rows are gone, the others are as before (#234)
+    assert case.read(_ASSOCIATIONS_SQL) == stay
     assert case.read(f"SELECT COUNT(*) FROM url_matches WHERE url_id = {removed}") == [(0,)]
-    # The Tags tab (Usage Count) still counts the association of the removed row
-    assert case.read("SELECT usage_count FROM tags WHERE name = 'removed tag'") == [(1,)]
+    # Usage Count of the Tags tab; a tag without a use stays in the list
+    assert case.read(_USAGE_SQL) == [("both", 2), ("kept tag", 1), ("removed tag", 0)]
+    # The number of the tags that were deleted is kept in the process log
+    assert result["tag_associations_removed"] == 3
+    assert json.loads(case.read(_ROW_SQL)[0][2])["tag_associations_removed"] == 3
+
+
+@pytest.mark.parametrize("where", sorted(_FAILURES))
+def test_an_error_leaves_the_tags_and_the_tags_column_as_before(case, monkeypatch, where):
+    case.write("UPDATE urls SET tags = '{\"stream0_size\": ' || id || '}'")
+    case.data.tag_artifact(case.evidence_id, "removed tag", "url", _ids(case, "a")[1])
+    queries = ("SELECT id, tags FROM urls ORDER BY id", _ASSOCIATIONS_SQL, _USAGE_SQL)
+    before = [case.read(sql) for sql in queries]
+    _FAILURES[where](case, monkeypatch)
+
+    with pytest.raises(UrlDeduplicationFailed):
+        case.deduplicate()
+
+    assert [case.read(sql) for sql in queries] == before
+
+
+def test_the_associations_are_deleted_in_chunks_below_the_parameter_limit(case):
+    with case.data._use_evidence_conn(case.evidence_id), case.data._connect() as conn:
+        conn.execute(
+            "INSERT INTO tags(id, evidence_id, name, name_normalized) VALUES (1, ?, 't', 't')", (case.evidence_id,)
+        )
+        conn.executemany(
+            "INSERT INTO tag_associations(tag_id, evidence_id, artifact_type, artifact_id) VALUES (1, ?, 'url', ?)",
+            [(case.evidence_id, url_id) for url_id in range(1000, 1010)],
+        )
+        limit = conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 5)
+        try:
+            removed = delete_tag_associations_of_artifacts(conn, case.evidence_id, "url", range(999, 1009))
+        finally:
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+
+    assert removed == 9
+    assert case.read("SELECT artifact_id FROM tag_associations") == [(1009,)]
+    assert case.read(_USAGE_SQL) == [("t", 1)]

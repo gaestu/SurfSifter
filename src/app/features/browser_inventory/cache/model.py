@@ -173,12 +173,15 @@ def get_cache_entries(
         if tags_str:
             try:
                 tags_data = json.loads(tags_str)
+            except (json.JSONDecodeError, TypeError):
+                tags_data = None
+            # Not an object: Deduplicate URLs of earlier versions wrote the
+            # text of a Firefox Cache row as a JSON list (issue #234)
+            if isinstance(tags_data, dict):
                 entry["stream0_size"] = tags_data.get("stream0_size")
                 entry["stream1_size"] = tags_data.get("stream1_size")
                 entry["content_encoding"] = tags_data.get("content_encoding")
                 entry["last_used_time"] = tags_data.get("last_used_time")
-            except (json.JSONDecodeError, TypeError):
-                pass
 
         result.append(entry)
 

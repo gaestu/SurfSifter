@@ -4,9 +4,8 @@ URL deduplication dialog.
 Provides UI for deduplicating URLs based on user-selected constraints.
 Of each group of duplicates one row stays; the others are deleted, and their
 source_path values and occurrence counts are merged into the row that stays.
-The tags of the deleted rows (``tag_associations``) are not carried over to
-it; their associations stay and are still counted by the Tags tab (see
-``core.database.helpers.urls.deduplicate_urls``).
+The tags of the deleted rows (``tag_associations``) are deleted with them, not
+carried over to it (see ``core.database.helpers.urls.deduplicate_urls``).
 
 Initial implementation for URL debloating.
 """
@@ -310,7 +309,7 @@ class DeduplicateUrlsDialog(QDialog):
         warning_text = RichLabel(markup(
             "This action is <b>permanent</b> and cannot be undone. "
             "Duplicate rows will be deleted and their source_path values merged. "
-            "The tags of the removed rows are not carried over: the row that stays keeps only its own tags."
+            "The tags of the removed rows are deleted with them: the row that stays keeps only its own tags."
         ))
         warning_text.setWordWrap(True)
         warning_layout.addWidget(warning_text, 1)
@@ -550,7 +549,7 @@ class DeduplicateUrlsDialog(QDialog):
             "Confirm Deduplication",
             plain_text(f"This will permanently remove {duplicates:,} duplicate rows.\n\n"
             f"Sources affected: {', '.join(config.sources)}\n\n"
-            "The tags of the removed rows are not carried over: the row that stays keeps only its own tags.\n\n"
+            "The tags of the removed rows are deleted with them: the row that stays keeps only its own tags.\n\n"
             "This action cannot be undone.\n\n"
             "Continue?"),
             QMessageBox.Yes | QMessageBox.No,

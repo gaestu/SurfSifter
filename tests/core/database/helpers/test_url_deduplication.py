@@ -2,7 +2,6 @@
 
 Initial tests for URL deduplication feature.
 """
-import json
 import sqlite3
 from pathlib import Path
 
@@ -12,6 +11,12 @@ from core.database.helpers.urls import (
     analyze_url_duplicates,
     deduplicate_urls,
     insert_urls,
+)
+
+
+_TAG_ASSOCIATIONS_SQL = (
+    "CREATE TABLE tag_associations (id INTEGER PRIMARY KEY AUTOINCREMENT, tag_id INTEGER NOT NULL, "
+    "evidence_id INTEGER NOT NULL, artifact_type TEXT NOT NULL, artifact_id INTEGER NOT NULL)"
 )
 
 
@@ -45,6 +50,8 @@ def evidence_db(tmp_path):
             occurrence_count INTEGER DEFAULT 1
         )
     """)
+
+    conn.execute(_TAG_ASSOCIATIONS_SQL)
 
     # Create indexes for REINDEX
     conn.execute("CREATE INDEX idx_urls_evidence ON urls(evidence_id)")
@@ -301,28 +308,25 @@ class TestDeduplicateUrls:
         assert row["first_seen_utc"] == "2024-01-01T10:00:00"  # Earliest
         assert row["last_seen_utc"] == "2024-01-03T15:00:00"  # Latest
 
-    def test_tags_merge(self, evidence_db, evidence_id):
-        """The JSON lists of the tags column (text of the extractors) are merged (union)."""
+    @pytest.mark.parametrize("removed", ['{"stream0_size": 9}', '["a", 1, null]', "fetch_count:9", None])
+    @pytest.mark.parametrize("kept", [
+        '{"stream1_size": 2,  "stream0_size":1, "content_encoding": "gzip"}',  # not as json.dumps writes it
+        "fetch_count:3,frecency:10",
+        '["b", 1, true, null]',
+        None,
+    ])
+    def test_the_tags_column_of_the_row_that_stays_is_not_changed(self, evidence_db, evidence_id, kept, removed):
+        """Text of the extractors, for a cache entry its details (#234). A list with a text beside a
+        number, true or null raised TypeError when the values of the group were sorted."""
         insert_test_urls(evidence_db, evidence_id, [
-            {"url": "http://example.com/", "domain": "example.com", "discovered_by": "bulk_extractor:url",
-             "tags": '["suspicious"]', "source_path": "url.txt:100"},
-            {"url": "http://example.com/", "domain": "example.com", "discovered_by": "bulk_extractor:url",
-             "tags": '["malware", "phishing"]', "source_path": "url.txt:200"},
+            {"url": "http://example.com/", "domain": "example.com", "discovered_by": "cache", "tags": tags}
+            for tags in (kept, removed, removed)
         ])
 
-        deduplicate_urls(
-            evidence_db, evidence_id,
-            sources=["bulk_extractor:url"],
-            unique_by_first_seen=False,
-            unique_by_last_seen=False,
-        )
+        result = deduplicate_urls(evidence_db, evidence_id, sources=["cache"])
 
-        row = evidence_db.execute(
-            "SELECT tags FROM urls WHERE evidence_id = ?", (evidence_id,)
-        ).fetchone()
-
-        tags = json.loads(row["tags"])
-        assert set(tags) == {"suspicious", "malware", "phishing"}
+        assert result["duplicates_removed"] == 2
+        assert [row["tags"] for row in evidence_db.execute("SELECT tags FROM urls")] == [kept]
 
     def test_progress_callback(self, evidence_db, evidence_id):
         """Progress callback is called during deduplication."""
@@ -529,6 +533,7 @@ class TestDeduplicateUrlsCommitsOnlyAtItsEnd:
             "url TEXT NOT NULL, domain TEXT, discovered_by TEXT NOT NULL, first_seen_utc TEXT, "
             "last_seen_utc TEXT, source_path TEXT, tags TEXT, notes TEXT, occurrence_count INTEGER DEFAULT 1)"
         )
+        setup.execute(_TAG_ASSOCIATIONS_SQL)
         for index_sql in (
             "CREATE INDEX idx_urls_evidence ON urls(evidence_id)",
             "CREATE INDEX idx_urls_domain ON urls(domain)",
@@ -597,7 +602,10 @@ class TestDeduplicateUrlsCommitsOnlyAtItsEnd:
 
         result = deduplicate_urls(evidence_db, evidence_id, sources=["dup"])
 
-        assert result == {"total_before": 2, "total_after": 2, "duplicates_removed": 0, "unique_urls_affected": 0}
+        assert result == {
+            "total_before": 2, "total_after": 2, "duplicates_removed": 0, "unique_urls_affected": 0,
+            "tag_associations_removed": 0,
+        }
         assert not evidence_db.in_transaction
 
     @pytest.mark.parametrize(
@@ -620,6 +628,7 @@ class TestDeduplicateUrlsCommitsOnlyAtItsEnd:
             "url TEXT NOT NULL, domain TEXT, discovered_by TEXT NOT NULL, first_seen_utc TEXT, "
             "last_seen_utc TEXT, source_path TEXT, tags TEXT, notes TEXT, occurrence_count INTEGER DEFAULT 1)"
         )
+        setup.execute(_TAG_ASSOCIATIONS_SQL)
         for name in (
             "idx_urls_evidence", "idx_urls_domain", "idx_urls_url", "idx_urls_evidence_domain",
             "idx_urls_evidence_source", "idx_urls_evidence_first_seen", "idx_urls_evidence_last_seen",

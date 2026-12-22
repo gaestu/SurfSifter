@@ -5,6 +5,7 @@ applied to the rows of the page, not to all rows.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -139,3 +140,39 @@ def test_filter_with_the_other_filters_and_pages(env) -> None:
         assert [row["browser"] for row in page] == ["librewolf"]
         assert get_cache_entry_count(conn, env.evidence_id, browser="librewolf") == 5
         assert get_cache_entry_count(conn, env.evidence_id, browser="librewolf", domain="2.example") == 0
+
+
+DETAILS = {"stream0_size": 41, "stream1_size": 77, "content_encoding": "gzip", "last_used_time": "2024-01-02T00:00:00"}
+
+
+def _set_tags(env, tags) -> None:
+    conn = env.db.get_evidence_conn(env.evidence_id, env.label)
+    with conn:
+        conn.execute("UPDATE urls SET tags = ? WHERE discovered_by LIKE 'cache_%'", (tags,))
+
+
+def test_deduplicate_keeps_the_details_of_the_cache_entry(env) -> None:
+    """The details are in the column ``tags`` of ``urls``; Deduplicate emptied it (#234)."""
+    for _copy in range(2):
+        add(env, "Users/a/" + BRAVE, 1, day=1, discovered_by="cache_simple:1:run")
+    _set_tags(env, json.dumps(DETAILS))
+
+    result = env.ctx.case_data.deduplicate_urls(env.evidence_id, ["cache_simple:1:run"])
+
+    assert result["duplicates_removed"] == 1
+    entries = get_cache_entries(env.db.get_evidence_conn(env.evidence_id, env.label), env.evidence_id)
+    assert [{key: entry[key] for key in DETAILS} for entry in entries] == [DETAILS]
+
+
+@pytest.mark.parametrize("tags", ['["fetch_count:3,frecency:10"]', "3", '"text"', "null"])
+def test_an_entry_whose_details_are_no_object_is_shown_without_them(qtbot, env, tags) -> None:
+    """Deduplicate of earlier versions wrote the text of a Firefox Cache row as a list; the page was empty (#234)."""
+    add(env, FIREFOX, 2, day=1)
+    _set_tags(env, tags)
+    tab = CacheSubtab(env.ctx)
+    qtbot.addWidget(tab)
+
+    tab.load()
+
+    assert tab._model.total_count() == tab._model.rowCount() == 2
+    assert tab._model.get_row_data(0).get("stream0_size") is None

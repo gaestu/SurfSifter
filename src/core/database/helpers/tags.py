@@ -251,6 +251,42 @@ def delete_tag_association(
     conn.execute(sql, (tag_id, artifact_type, artifact_id))
 
 
+def delete_tag_associations_of_artifacts(
+    conn: sqlite3.Connection,
+    evidence_id: int,
+    artifact_type: str,
+    artifact_ids: Sequence[int],
+) -> int:
+    """
+    Remove all tags from artifacts of one type, one statement per chunk of ids.
+
+    For artifacts whose rows are deleted. The tags themselves stay; a trigger
+    lowers their ``usage_count``. Does not commit.
+
+    Args:
+        conn: Evidence database connection
+        evidence_id: Evidence ID
+        artifact_type: Artifact type
+        artifact_ids: Sequence of artifact IDs
+
+    Returns:
+        Number of associations removed
+    """
+    removed = 0
+    # Two parameters besides the ids: evidence_id and artifact_type
+    for chunk in id_chunks(conn, artifact_ids, 2):
+        placeholders = ",".join("?" for _ in chunk)
+        removed += conn.execute(
+            f"""
+            DELETE FROM tag_associations
+            WHERE evidence_id = ? AND artifact_type = ?
+              AND artifact_id IN ({placeholders})
+            """,
+            (evidence_id, artifact_type, *chunk),
+        ).rowcount
+    return removed
+
+
 def get_artifact_tags(
     conn: sqlite3.Connection,
     evidence_id: int,
@@ -657,6 +693,7 @@ __all__ = [
     # Tag associations
     "insert_tag_association",
     "delete_tag_association",
+    "delete_tag_associations_of_artifacts",
     "get_artifact_tags",
     "get_artifact_tags_str",
     "get_tag_strings_for_artifacts",

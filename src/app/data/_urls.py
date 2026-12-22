@@ -1403,8 +1403,9 @@ class UrlQueryMixin(BaseDataAccess):
 
         Merges duplicate rows by consolidating source_paths and aggregating
         timestamps and occurrence counts into the row that stays. The tags
-        of the deleted rows (``tag_associations``) are not carried over to
-        it; see ``core.database.helpers.urls.deduplicate_urls``.
+        of the deleted rows (``tag_associations``) are deleted with them,
+        not carried over to it; the process log row has their number. See
+        ``core.database.helpers.urls.deduplicate_urls``.
 
         Args:
             evidence_id: Evidence ID
@@ -1419,7 +1420,8 @@ class UrlQueryMixin(BaseDataAccess):
 
         Returns:
             Dict with total_before, total_after, duplicates_removed,
-            unique_urls_affected and process_log_error: ``None`` when the
+            unique_urls_affected, tag_associations_removed and
+            process_log_error: ``None`` when the
             process log row of the run was finished, otherwise the text of
             the error that kept it from being finished (a warning with the
             numbers is logged then); the URLs are deduplicated all the same,
@@ -1514,6 +1516,7 @@ class UrlQueryMixin(BaseDataAccess):
                             "total_before": result["total_before"],
                             "total_after": result["total_after"],
                             "duplicates_removed": result["duplicates_removed"],
+                            "tag_associations_removed": result["tag_associations_removed"],
                         })
                         try:
                             finalize_process_log(
@@ -1524,11 +1527,13 @@ class UrlQueryMixin(BaseDataAccess):
                             result["process_log_error"] = str(exc)
                             get_logger(__name__).warning(
                                 "URL deduplication of evidence %s completed (%d URLs before, %d after, "
-                                "%d duplicates removed); its process log row could not be finished: %s",
+                                "%d duplicates removed, %d tags deleted with them); "
+                                "its process log row could not be finished: %s",
                                 evidence_id,
                                 result["total_before"],
                                 result["total_after"],
                                 result["duplicates_removed"],
+                                result["tag_associations_removed"],
                                 exc,
                             )
                         else:
