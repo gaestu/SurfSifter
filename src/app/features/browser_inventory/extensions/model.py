@@ -40,6 +40,8 @@ class ExtensionsTableModel(QAbstractTableModel):
         "install_location_text",
         "from_webstore",
         "permissions",
+        "source_path",
+        "partition_index",
     ]
 
     HEADERS = [
@@ -55,6 +57,8 @@ class ExtensionsTableModel(QAbstractTableModel):
         "Install Source",
         "Web Store",
         "Permissions",
+        "Source Path",
+        "Partition",
     ]
 
     # Column indexes
@@ -70,6 +74,8 @@ class ExtensionsTableModel(QAbstractTableModel):
     COL_INSTALL_SOURCE = 9
     COL_WEB_STORE = 10
     COL_PERMISSIONS = 11
+    COL_SOURCE_PATH = 12
+    COL_PARTITION = 13
 
     ARTIFACT_TYPE = "browser_extension"
 
@@ -277,6 +283,8 @@ class ExtensionsTableModel(QAbstractTableModel):
                 return record.get("permissions", "")
             elif col == self.COL_RISK_FACTORS:
                 return record.get("risk_factors", "")
+            elif col == self.COL_SOURCE_PATH:
+                return record.get("source_path", "")
             elif col == self.COL_NAME:
                 desc = record.get("description", "")
                 return desc if desc else None

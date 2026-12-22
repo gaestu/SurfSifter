@@ -54,6 +54,13 @@ class ExtensionDetailsDialog(QDialog):
         # Browser/Profile
         form.addRow("Browser:", PlainLabel(self.row_data.get("browser", "N/A").capitalize()))
         form.addRow("Profile:", PlainLabel(self.row_data.get("profile") or "N/A"))
+        # What tells the same extension of two profiles with one name apart (#246)
+        source_path_label = PlainLabel(self.row_data.get("source_path") or "N/A")
+        source_path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        source_path_label.setWordWrap(True)
+        form.addRow("Source Path:", source_path_label)
+        partition = self.row_data.get("partition_index")
+        form.addRow("Partition:", PlainLabel(str(partition) if partition is not None else "N/A"))
         form.addRow("", PlainLabel(""))
 
         # Status

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- **Firefox Extensions keeps profiles with the same name apart; before, rows were missing and data of one profile was shown for another** (#246).
+  - The ingestion told profiles apart by browser and profile name only. Where two profiles had the same name (a copied home folder, `Windows.old`, two partitions, two copies of Tor Browser or Firefox Portable), an extension that was in both had one row, with the path, version, state, permissions and times of the profile read first, and the home page could come from the `addons.json` of the other profile.
+  - Now there is one row per partition, profile folder and extension, and `addons.json` is merged only with the `extensions.json` of its own folder. An ID that is twice in one file still gives one row, and the log says so.
+  - **Browser → Extensions:** the table has the new columns **Source Path** and **Partition**, and the details dialog shows both, for the extensions of every browser. Before, neither was shown.
+  - A case ingested before is corrected by **Ingest Results**; the extraction does not have to run again. A tag on a row whose home page is corrected is not carried over, and the ingestion log says how many tags were lost.
+
 - **The Firefox extractors find the profiles of seven Firefox forks: Waterfox, LibreWolf, Floorp, Mullvad Browser, Pale Moon, GNU IceCat and Zen Browser** (#3).
   - Before, a profile of one of these browsers was not found by any extractor but Firefox Cache and the Bookmarks search for backups, and nothing said so. History, Cookies, Bookmarks, Downloads, Autofill, Session Restore, Permissions, Extensions, Favicons, Config, Sync Data, HSTS and Browser Storage now search their folders on Windows, macOS and Linux (also Flatpak and Snap). Each has a label of its own (`waterfox`, `librewolf`, `floorp`, `mullvad`, `pale_moon`, `icecat`, `zen`). A case extracted before needs a new run of the Firefox extractors.
   - Firefox Developer Edition has the label `firefox_developer` when its profile has the usual name (`….dev-edition-default`); its profiles were found before, as `firefox`.

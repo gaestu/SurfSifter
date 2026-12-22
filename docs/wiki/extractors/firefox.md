@@ -92,11 +92,11 @@ Source: `src/extractors/browser/firefox/`
 ### FirefoxExtensionsExtractor
 - Purpose: Extract extension inventory with risk classification.
 - Extraction (source): extensions.json and addons.json via firefox/_patterns ("extensions"); copied to output_dir for ELT workflow.
-- Ingestion (transform + store): Parses addons.json (supplementary AMO metadata) and extensions.json (primary list), merges by extension ID, computes permission risk via calculate_risk_level and matches known extensions, inserts via insert_extensions (the ingestion replaces the extractor's earlier rows).
+- Ingestion (transform + store): Parses addons.json (supplementary AMO metadata) and extensions.json (primary list), merges the two of one folder by extension ID, computes permission risk via calculate_risk_level and matches known extensions, inserts via insert_extensions (the ingestion replaces the extractor's earlier rows).
 - Outputs: Copied JSON files + manifest.json + extracted_files audit records; browser_extensions rows.
 - Special behavior: Skips system/builtin addons, tracks signing state, and adds risk factors for high/critical permissions.
 - Notes: Uses known_extensions reference list; supports all browsers of the family.
-- Profiles with the same name: there is one row per browser, profile name and extension. Two profiles of one browser with the same name (`profile.default` of two copies of Tor Browser, `Default` of two copies of Firefox Portable) are merged, and an extension that is in both has the path of one of them. The extracted files and the manifest hold both.
+- Profiles with the same name (#246): there is one row per partition, profile folder and extension. Two profiles of one browser with the same name (`profile.default` of two copies of Tor Browser, `Default` of two copies of Firefox Portable, a copied home folder, `Windows.old`, the same path on two partitions) each have their own rows, with the version, the state and the `addons.json` data of their own folder; path and partition tell them apart. An ID that is twice in one `extensions.json` gives one row, from its first entry, and the ingestion log names the one left out. A case ingested with an earlier version has the profiles merged until **Ingest Results** is run again; the extraction does not have to run again.
 
 ### FirefoxSyncDataExtractor
 - Purpose: Extract Firefox Sync account and device metadata.

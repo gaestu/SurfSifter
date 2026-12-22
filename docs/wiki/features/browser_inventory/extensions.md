@@ -19,4 +19,5 @@ Extensions subtab - installed browser extensions.
 - Detail dialog for an extension entry.
 
 ## Notes
+- Source Path and Partition say which profile a row comes from. An extension that is in two profiles has two rows, also when the profiles have the same name.
 - Risk scores are derived from extension metadata when available.

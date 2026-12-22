@@ -21,7 +21,8 @@ Features:
 - Schema warning support for unknown JSON fields
 - StatisticsCollector integration (with None guards for headless/test mode)
 - ELT pattern: Files are copied to workspace before parsing
-- Deduplication: Same extension per (browser, profile, extension_id)
+- One row per extension and profile folder: the same extension in two folders
+  or on two partitions gives two rows, whatever the profiles are named (#246)
 
 Data Sources:
 - extensions.json (primary - contains all installed extensions)
@@ -43,6 +44,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -116,7 +118,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
     - Permission risk classification
     - Known extension reference list matching
     - Schema warning support for forensic completeness
-    - Deduplication: One record per (browser, profile, extension_id)
+    - One record per partition, profile folder and extension_id (#246)
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
@@ -338,7 +340,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         - Reads manifest.json from output_dir
         - Parses extensions.json/addons.json files from disk
         - Inserts extension metadata into database
-        - Deduplicates by (browser, profile, extension_id)
+        - Writes one row per partition, profile folder and extension_id (#246)
         """
         from core.database import insert_extensions
 
@@ -405,21 +407,25 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         # Load known extensions reference list
         known_extensions = load_known_extensions()
 
-        # Group files by browser/profile for merging extensions.json and addons.json data
-        file_groups = self._group_files_by_profile(files, output_dir)
-
-        # Track seen extensions for deduplication: (browser, profile, extension_id)
-        seen_extensions: Set[Tuple[str, str, str]] = set()
+        # The files of one profile folder belong together: addons.json is
+        # merged with the extensions.json beside it only (#246)
+        file_groups = self._group_files_by_folder(files)
         records = []
 
         callbacks.on_progress(0, len(file_groups), "Processing extension files")
 
-        for i, (group_key, group_files) in enumerate(file_groups.items()):
+        for i, group_files in enumerate(file_groups.values()):
             if callbacks.is_cancelled():
                 break
 
-            browser, profile = group_key
+            # Both come from the path of the file: the same for a whole folder
+            browser = group_files[0].get("browser", "unknown")
+            profile = group_files[0].get("profile", "unknown")
             callbacks.on_progress(i + 1, len(file_groups), f"Processing {browser}/{profile}")
+
+            # The extension IDs of this folder: an entry that is twice in one
+            # extensions.json gives one row
+            seen_ids: Set[str] = set()
 
             # Parse addons.json first (supplementary data)
             addons_metadata = {}
@@ -450,15 +456,13 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                     )
 
                     for ext in extensions:
-                        # Deduplication: Skip if already seen this (browser, profile, extension_id)
-                        dedup_key = (ext.get("browser"), ext.get("profile"), ext.get("extension_id"))
-                        if dedup_key in seen_extensions:
+                        if ext.get("extension_id") in seen_ids:
                             callbacks.on_log(
                                 f"Skipping duplicate: {ext.get('name')} ({ext.get('extension_id')})",
                                 "info"
                             )
                             continue
-                        seen_extensions.add(dedup_key)
+                        seen_ids.add(ext.get("extension_id"))
 
                         record = self._create_db_record(ext, run_id, known_extensions)
                         records.append(record)
@@ -847,21 +851,20 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                 "error_message": str(e),
             }
 
-    def _group_files_by_profile(
+    def _group_files_by_folder(
         self,
         files: List[Dict],
-        output_dir: Path
-    ) -> Dict[tuple, List[Dict]]:
-        """Group extracted files by (browser, profile) for merging."""
-        groups = {}
-        for file_entry in files:
-            browser = file_entry.get("browser", "unknown")
-            profile = file_entry.get("profile", "unknown")
-            key = (browser, profile)
-            if key not in groups:
-                groups[key] = []
+    ) -> Dict[Tuple[Optional[int], str], List[Dict]]:
+        """
+        Group extracted files by partition and folder in the evidence.
 
-            groups[key].append(file_entry)
+        Not by profile name: two profiles can have the same name, in a copied
+        home folder, on two partitions or in two portable copies (#246).
+        """
+        groups: Dict[Tuple[Optional[int], str], List[Dict]] = {}
+        for file_entry in files:
+            folder = posixpath.dirname(file_entry.get("logical_path") or "")
+            groups.setdefault((file_entry.get("partition_index"), folder), []).append(file_entry)
         return groups
 
     def _create_db_record(

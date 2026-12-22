@@ -58,6 +58,9 @@ class ExtensionsSubtab(BaseArtifactSubtab):
         t.setColumnWidth(8, 90)    # Category
         t.setColumnWidth(9, 100)   # Install Source
         t.setColumnWidth(10, 70)   # Web Store
+        t.setColumnWidth(11, 200)  # Permissions
+        t.setColumnWidth(12, 350)  # Source Path
+        t.setColumnWidth(13, 65)   # Partition
 
     def _populate_filter_options(self):
         self._add_browser_options(self.browser_filter, self._model.get_available_browsers())
