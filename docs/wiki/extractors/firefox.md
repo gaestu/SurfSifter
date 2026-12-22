@@ -109,12 +109,21 @@ Source: `src/extractors/browser/firefox/`
 - Notes: last_sync_time not available in signedInUser.json.
 
 ### FirefoxConfigExtractor
-- Purpose: Extract investigator-useful Firefox preference settings from profile preference files.
-- Extraction (source): `prefs.js` and `user.js` via firefox/_patterns ("config") for all browsers of the family; copied with collision-safe naming and provenance.
+- Purpose: Extract investigator-useful Firefox preference settings from profile preference files, and the default and added search engines.
+- Extraction (source): `prefs.js`, `user.js` and `search.json.mozlz4` via firefox/_patterns ("config") for all browsers of the family; copied with collision-safe naming and provenance.
 - Ingestion (transform + store): Parses restricted `user_pref(...)` syntax (no JS execution), applies a curated allowlist, inserts records into `browser_config` via helper APIs, and registers browser_inventory rows (the ingestion replaces the extractor's earlier rows).
 - Outputs: Copied config files + manifest.json + extracted_files audit records; browser_inventory entries; `browser_config` rows.
 - Special behavior: Stores `config_type=prefs_js` and `config_type=user_js`; preserves duplicate keys using `value_count`; preserves both sources when keys overlap and annotates startup override behavior; records extraction warnings for malformed/unsupported statements.
 - Notes: Designed for deterministic, source-distinct ingestion rather than full raw preference dumping.
+- Search engines (#8): `search.json.mozlz4` gives rows with `config_type=search_json`:
+  - `search_default_engine`: the default search engine. If no engine other than the browser's own default is set, the value is that default (empty if the file does not name it) and the note says so. The file does not tell whether the user never changed the default or went back to it. Another default is not always a choice of the user either: a policy can set it, and Firefox picks one when the earlier default is gone. A row with the same key and `config_type=prefs_js` is the preference `browser.search.defaultenginename` of old versions; where there is a `search_json` row, that one counts.
+  - `search_default_engine_private`: the engine for private windows, only if the file has one. It is used only while a separate engine for private windows is switched on (`search_separate_private_default` from `prefs.js`, which has only settings that differ from the default; Firefox needs a second preference for it, `browser.search.separatePrivateDefault.ui.enabled` or today `….featureGate`, which is not read), and Firefox fills it in by itself when that is switched on, so it is not by itself a choice of the user.
+  - `search_engine_added`: one row for each engine that does not come with the browser. The note has who added it, the load path as the file has it, and, where the file has them, the keyword and the search address (`{searchTerms}` stands for the text searched for; the parameters of a POST are added to the address). A current Firefox writes no address for an engine of a policy or one the user took from those Firefox offers. Added by: the user (in the settings or from a search field of a website; Firefox also turns an engine in use that it no longer offers into such an engine, which the file does not tell apart), the search description of a website (the user adds it while on the website), an add-on with its ID, an enterprise policy, or `not known`. An engine of an add-on or a policy is not a choice of the user.
+  - An engine the user removed is not in the file, except one of a policy, whose note says `removed or hidden in the browser`. Engines that come with the browser are not listed, nor whether they are hidden.
+  - "Its verification hash does not match": Firefox writes a hash over the profile folder name and the default engine, and does not use an added engine as the default if the hash is wrong. The file was then changed by another program (some unwanted software does that), or the profile folder had another name when the file was written, for example in a copied profile. The check is made for Firefox, Firefox ESR and Firefox Developer Edition; for the forks and Tor Browser nothing is said.
+  - The times in the file are not read: an update of Firefox rewrites them, so they do not show when an engine was added.
+  - Not read: `search.json`, `search-metadata.json` and `search.sqlite` of Firefox before version 45.
+  - Checked on files that Firefox 159 wrote in a test profile; the older formats come from the source code of Firefox (52 and later).
 
 ### FirefoxTransportSecurityExtractor
 - Purpose: Extract HSTS entries with cleartext domains.

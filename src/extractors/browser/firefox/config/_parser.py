@@ -42,6 +42,9 @@ ALLOWLIST: Tuple[PrefSpec, ...] = (
     PrefSpec("browser.helperApps.neverAsk.openFile", "helper_apps_never_ask_open_file", "download"),
     PrefSpec("browser.search.defaultenginename", "search_default_engine", "search"),
     PrefSpec("browser.search.region", "search_region", "search"),
+    # The name up to Firefox 140 at least, and the one of today
+    PrefSpec("browser.search.separatePrivateDefault", "search_separate_private_default", "search"),
+    PrefSpec("browser.search.separatePrivateDefault.enabled", "search_separate_private_default", "search"),
     PrefSpec("browser.search.suggest.enabled", "search_suggestions_enabled", "search"),
     PrefSpec("browser.urlbar.suggest.searches", "urlbar_search_suggestions", "search"),
     PrefSpec("network.proxy.type", "proxy_type", "network"),

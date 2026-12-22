@@ -8,8 +8,9 @@ Browser Config subtab - parsed browser configuration key/value records.
 
 ## Inputs
 - Existing `browser_config` rows written by browser configuration extractors.
-- Current sources include Tor Browser configuration/state ingestion, Chromium profile `Preferences`, Chromium user-data-root `Local State`, and Firefox-family `prefs.js` / `user.js` rows.
+- Current sources include Tor Browser configuration/state ingestion, Chromium profile `Preferences`, Chromium user-data-root `Local State`, and Firefox-family `prefs.js`, `user.js` and `search.json.mozlz4` rows.
 - Firefox config rows use `config_type=prefs_js` and `config_type=user_js`.
+- The search engines of a Firefox profile use `config_type=search_json` (Type **Search Json**): `search_default_engine`, `search_default_engine_private` and one `search_engine_added` row for each engine that does not come with the browser. The notes say who added an engine and where a search goes; what the rows prove is in [[../../extractors/firefox|Firefox Family]] under FirefoxConfigExtractor.
 - If the same Firefox preference key appears in both files for the same browser/profile, both records are preserved and notes indicate that `user.js` may override `prefs.js` on startup.
 
 ## Filters and controls

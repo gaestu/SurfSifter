@@ -446,8 +446,10 @@ FIREFOX_ARTIFACTS: Dict[str, List[str]] = {
     "config": [
         "*/prefs.js",
         "*/user.js",
+        "*/search.json.mozlz4",
         "prefs.js",  # Tor Browser
         "user.js",   # Tor Browser
+        "search.json.mozlz4",  # Tor Browser
     ],
     "cache": [
         # Firefox cache2 format (main entry files only)

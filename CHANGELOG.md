@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- **Browser → Browser Config shows the default search engine of a Firefox profile and the search engines that were added** (#8).
+  - Firefox Config reads `search.json.mozlz4` of Firefox, Tor Browser and the forks. The rows have the type **Search Json**: `search_default_engine`, `search_default_engine_private` (for private windows, if the file has one) and `search_engine_added` for each engine that does not come with the browser, with the address a search goes to, the keyword, and where it comes from: the user, the search description of a website, an add-on or an enterprise policy.
+  - If no other engine is set, the row shows the browser's own default and says so. An added engine that Firefox itself would not use as the default, because the verification hash in the file is wrong, has a note.
+  - The setting that switches on a separate engine for private windows is read from `prefs.js` (`search_separate_private_default`).
+  - The times in the file are not shown: an update of Firefox rewrites them. The search files of Firefox before version 45 are not read.
+  - A case extracted before needs a new run of Firefox Config, started by itself (**Run All** reuses the earlier output).
+
 - **The Firefox extractors find a profile in any folder: they read `profiles.ini`. The new extractor Firefox Profiles and Browser → Profiles show the profiles, installations and last version used** (#6).
   - **Search:** a user can put a Firefox profile in any folder (`D:\Work\ff`). Such a profile was not found by any extractor but Firefox Cache, and nothing said so. History, Cookies, Bookmarks, Downloads, Autofill, Session Restore, Permissions, Extensions, Favicons, Config, Sync Data, HSTS and Browser Storage now read the `profiles.ini` of Firefox, Tor Browser and the forks on all partitions first, and search the folders it names too, on every partition where the folder has files of a profile. `manifest.json` names each such folder and the `profiles.ini` it comes from, and each named profile that could not be searched, with the reason; the run log has the first 50. Firefox Cache labels a cache in such a folder with the browser and profile.
   - A `profiles.ini` that cannot be read, or that names more than 1,000 folders, makes the run `partial`; so do more than 10,000 folders in all of them.

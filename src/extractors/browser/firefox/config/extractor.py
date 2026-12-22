@@ -36,6 +36,7 @@ from .._patterns import (
 )
 from .._profile_search import ProfileSearch, find_profiles
 from ._parser import parse_firefox_pref_file
+from ._search_engines import parse_search_engines
 from core.database import (
     insert_browser_inventory,
     update_inventory_ingestion_status,
@@ -50,9 +51,16 @@ LOGGER = get_logger("extractors.browser.firefox.config")
 
 MAX_CONFIG_FILE_BYTES = 16 * 1024 * 1024
 
+# File name -> file type, which is the config_type of its rows too
+FILE_TYPES = {
+    "prefs.js": "prefs_js",
+    "user.js": "user_js",
+    "search.json.mozlz4": "search_json",
+}
+
 
 class FirefoxConfigExtractor(BaseExtractor):
-    """Extract curated Firefox prefs.js and user.js settings."""
+    """Extract curated Firefox prefs.js and user.js settings and the search engines of search.json.mozlz4."""
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
     ingestion_tables = ("browser_config", "browser_cache_inventory", "extraction_warnings")
@@ -64,7 +72,10 @@ class FirefoxConfigExtractor(BaseExtractor):
         return ExtractorMetadata(
             name="firefox_config",
             display_name="Firefox Browser Config",
-            description="Extract curated Firefox browser configuration from prefs.js and user.js",
+            description=(
+                "Extract curated Firefox browser configuration from prefs.js and user.js, "
+                "and the default and added search engines"
+            ),
             category="browser",
             requires_tools=[],
             can_extract=True,
@@ -334,7 +345,7 @@ class FirefoxConfigExtractor(BaseExtractor):
 
                 try:
                     self._validate_config_file_size(extracted_path, file_entry)
-                    raw_text = extracted_path.read_text(encoding="utf-8", errors="replace")
+                    file_records = self._parse_file(extracted_path, file_entry, run_id, warning_collector)
                 except ValueError as exc:
                     warning_collector.add_warning(
                         warning_type="file_corrupt",
@@ -372,19 +383,6 @@ class FirefoxConfigExtractor(BaseExtractor):
                     )
                     continue
 
-                file_records = parse_firefox_pref_file(
-                    raw_text,
-                    browser=file_entry.get("browser", "firefox"),
-                    profile=file_entry.get("profile") or "Default",
-                    source_path=file_entry["logical_path"],
-                    run_id=run_id,
-                    config_type=file_entry.get("file_type", "prefs_js"),
-                    partition_index=file_entry.get("partition_index"),
-                    fs_type=file_entry.get("fs_type"),
-                    logical_path=file_entry.get("logical_path"),
-                    forensic_path=file_entry.get("forensic_path"),
-                    warning_collector=warning_collector,
-                )
                 buffered_records.extend(file_records)
 
                 update_inventory_ingestion_status(
@@ -412,6 +410,34 @@ class FirefoxConfigExtractor(BaseExtractor):
 
         return {"records": total_records, "config_records": total_records}
 
+    @staticmethod
+    def _parse_file(
+        extracted_path: Path,
+        file_entry: Dict[str, Any],
+        run_id: str,
+        warning_collector: ExtractionWarningCollector,
+    ) -> List[Dict[str, Any]]:
+        """The rows of one copied file; ValueError or OSError if it cannot be read."""
+        file_type = file_entry.get("file_type", "prefs_js")
+        provenance = {
+            "browser": file_entry.get("browser", "firefox"),
+            "profile": file_entry.get("profile") or "Default",
+            "source_path": file_entry["logical_path"],
+            "run_id": run_id,
+            "config_type": file_type,
+            "partition_index": file_entry.get("partition_index"),
+            "fs_type": file_entry.get("fs_type"),
+            "logical_path": file_entry.get("logical_path"),
+            "forensic_path": file_entry.get("forensic_path"),
+        }
+        if file_type == "search_json":
+            return parse_search_engines(extracted_path.read_bytes(), **provenance)
+        return parse_firefox_pref_file(
+            extracted_path.read_text(encoding="utf-8", errors="replace"),
+            warning_collector=warning_collector,
+            **provenance,
+        )
+
     def _discover_files_multi_partition(
         self,
         evidence_conn,
@@ -426,7 +452,7 @@ class FirefoxConfigExtractor(BaseExtractor):
         files_by_partition: Dict[Optional[int], List[Dict[str, Any]]] = {}
         seen: set[tuple[Optional[int], str]] = set()
 
-        # prefs.js and user.js at any depth below the profile roots of the
+        # The config files at any depth below the profile roots of the
         # browsers searched, the root at the start of a folder name (#195)
         profiles = profiles or ProfileSearch(browsers)
         path_patterns = profiles.like_patterns()
@@ -438,7 +464,7 @@ class FirefoxConfigExtractor(BaseExtractor):
         result = discover_from_file_list(
             evidence_conn,
             evidence_id,
-            filename_patterns=["prefs.js", "user.js"],
+            filename_patterns=list(FILE_TYPES),
             path_patterns=path_patterns,
             path_patterns_are_like=True,
             match_check=profiles.check,
@@ -530,7 +556,8 @@ class FirefoxConfigExtractor(BaseExtractor):
         try:
             safe_profile = re.sub(r"[^A-Za-z0-9_-]", "_", str(profile))[:40] or "Default"
             path_hash = hashlib.sha256(source_path.encode("utf-8")).hexdigest()[:10]
-            filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_{file_type}.js"
+            suffix = ".mozlz4" if file_type == "search_json" else ".js"
+            filename = f"{browser}_{safe_profile}_p{partition_index}_{path_hash}_{file_type}{suffix}"
             if output_names is None:
                 output_names = OutputNames(output_dir, own_names=["manifest.json"])
             dest_path = output_names.unique(safe_name(filename, 200), source_path)
@@ -573,6 +600,8 @@ class FirefoxConfigExtractor(BaseExtractor):
 
     @staticmethod
     def _annotate_user_js_overrides(records: List[Dict[str, Any]]) -> None:
+        # Only the two preference files: user.js changes nothing in the search engines
+        records = [record for record in records if record.get("config_type") in ("prefs_js", "user_js")]
         overlap_keys: set[tuple[str, str, str]] = set()
 
         grouped: Dict[tuple[str, str, str], set[str]] = {}
@@ -604,11 +633,7 @@ class FirefoxConfigExtractor(BaseExtractor):
     @staticmethod
     def _classify_file_type(path: str) -> Optional[str]:
         filename = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-        if filename == "prefs.js":
-            return "prefs_js"
-        if filename == "user.js":
-            return "user_js"
-        return None
+        return FILE_TYPES.get(filename)
 
     @staticmethod
     def _sorted_partitions(mapping) -> List[Optional[int]]:

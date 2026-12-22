@@ -5,6 +5,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+import lz4.block
+
 from ._base import RUN_ID, TIMESTAMP, ReingestFixture, write_manifest
 
 PROFILE = "abc.default-release"
@@ -227,7 +229,20 @@ def config(out: Path, mp):
                     'user_pref("browser.startup.page", 3);\nuser_pref("network.proxy.type", 1);\n'
                     # Not a preference statement: an extraction warning
                     'unknown_statement("x", 1);\n')
-    write_manifest(out, [_entry(path, "config", file_type="prefs_js")])
+    search = out / "search.json.mozlz4"
+    search.write_bytes(b"mozLz40\x00" + lz4.block.compress(json.dumps({
+        "version": 14,
+        "engines": [
+            {"id": "google", "_name": "Google", "_isConfigEngine": True, "_metaData": {}},
+            {"id": "1", "_name": "Case", "_loadPath": "[user]", "_metaData": {},
+             "_urls": [{"template": "https://a.example/?q={searchTerms}"}]},
+        ],
+        "metaData": {"appDefaultEngineId": "google"},
+    }).encode()))
+    write_manifest(out, [
+        _entry(path, "config", file_type="prefs_js"),
+        _entry(search, "config", file_type="search_json"),
+    ])
 
 
 def profiles(out: Path, mp):
