@@ -5,8 +5,9 @@ written on every insert. Find Similar no longer reads it (#137): it compares
 every hash; see tests/app/test_find_similar_images.py.
 """
 
-import importlib
+import importlib.util
 import sqlite3
+import sys
 from pathlib import Path
 from typing import List
 
@@ -31,16 +32,24 @@ def create_test_db(tmp_path: Path) -> sqlite3.Connection:
 class TestPhashPrefix:
     """Test phash prefix computation."""
 
-    def test_import_does_not_reset_pillow_pixel_limit(self):
-        original_limit = Image.MAX_IMAGE_PIXELS
+    def test_import_does_not_reset_pillow_pixel_limit(self, monkeypatch):
+        """
+        Imports a second copy of the module under a name of its own. A reload
+        would replace its classes for the whole test process: a PhashResult
+        imported before is then not equal to a new one.
+        """
         sentinel_limit = 123_456_789
-        Image.MAX_IMAGE_PIXELS = sentinel_limit
-        try:
-            importlib.reload(phash_module)
-            assert Image.MAX_IMAGE_PIXELS == sentinel_limit
-        finally:
-            Image.MAX_IMAGE_PIXELS = original_limit
-            importlib.reload(phash_module)
+        monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", sentinel_limit)
+        spec = importlib.util.spec_from_file_location("core.phash_second_copy", phash_module.__file__)
+        second_copy = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, second_copy)
+        result_class = phash_module.PhashResult
+
+        spec.loader.exec_module(second_copy)
+
+        assert Image.MAX_IMAGE_PIXELS == sentinel_limit
+        assert second_copy.PhashResult is not result_class
+        assert phash_module.PhashResult is result_class
 
     def test_compute_prefix_valid(self):
         """Valid 16-char hex phash returns integer prefix."""
