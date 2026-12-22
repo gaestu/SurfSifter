@@ -24,6 +24,7 @@ from .._patterns import (
     searched_patterns_line,
 )
 from .._parsers import extract_profile_from_path as _extract_profile_from_path_shared
+from .._search_failures import report_failed_patterns, report_search_failure
 from ._workers import get_cache_file_type
 
 if TYPE_CHECKING:
@@ -88,9 +89,10 @@ def discover_cache_directories(
         callbacks: Progress callbacks
         embedded_roots: Embedded Chromium roots on this filesystem; their
             files get the browser ``chromium_embedded``
-        discovery_notes: If given, a CacheStorage search that failed adds
-            its note here, for ``record_discovery_notes`` (the run becomes
-            partial); without it the note goes to the run log as a warning
+        discovery_notes: If given, a search that failed adds its note here,
+            for ``record_discovery_notes`` (the run becomes partial); without
+            it the note goes to the run log as a warning. The disk cache
+            patterns of a browser (or root) that failed give one note (#232)
 
     Returns:
         List of dicts: [
@@ -157,11 +159,17 @@ def discover_cache_directories(
             get_browser_display_name(browser), "cache folder",
             [*cache_patterns, *storage_patterns], search,
         ))
+        failed: Dict[str, Exception] = {}
         for pattern in cache_patterns:
             dirs = scan_cache_pattern(
-                evidence_fs, pattern, browser, "disk_cache", callbacks, search=search
+                evidence_fs, pattern, browser, "disk_cache", callbacks,
+                search=search, failures=failed,
             )
             cache_directories.extend(dirs)
+        report_failed_patterns(
+            get_browser_display_name(browser), "disk cache folder",
+            cache_patterns, failed, discovery_notes, callbacks,
+        )
 
         cache_directories.extend(discover_cache_storage_directories(
             evidence_fs,
@@ -177,11 +185,17 @@ def discover_cache_directories(
             f"Embedded root '{log_safe(root)}'", "cache folder",
             [*cache_patterns, *storage_patterns], search,
         ))
+        failed = {}
         for pattern in cache_patterns:
             dirs = scan_cache_pattern(
-                evidence_fs, pattern, "chromium_embedded", "disk_cache", callbacks, search=search
+                evidence_fs, pattern, "chromium_embedded", "disk_cache", callbacks,
+                search=search, failures=failed,
             )
             cache_directories.extend(dirs)
+        report_failed_patterns(
+            f"Embedded root '{root}'", "disk cache folder",
+            cache_patterns, failed, discovery_notes, callbacks,
+        )
 
         # CefSharp/CEF flat layouts: the cache data (index,
         # data_0 … data_3, f_*) may reside directly inside the
@@ -189,7 +203,7 @@ def discover_cache_directories(
         # the cache files of the root are taken, not the rest of the
         # profile below it (#129).
         dirs = scan_flat_cache_root(
-            evidence_fs, root, "chromium_embedded", callbacks
+            evidence_fs, root, "chromium_embedded", callbacks, failures=discovery_notes
         )
         cache_directories.extend(dirs)
 
@@ -223,26 +237,17 @@ def _cache_storage_failure(
     callbacks: "ExtractorCallbacks",
     what: str,
     error: object,
-    exc_info: object = True,
+    exc_info: Exception,
 ) -> None:
     """
-    Record a CacheStorage search that failed (#162).
-
-    The note goes to ``failures`` if given, which the run records as a
-    warning that makes it partial and that the manifest keeps; otherwise it
-    goes to the run log as a warning. The application log gets the warning
-    with the traceback (``exc_info``: True inside the ``except``, or the
-    exception).
+    Record a CacheStorage search that failed (#162), see
+    ``report_search_failure``. ``error`` is the text for the note,
+    ``exc_info`` the exception.
     """
-    note = f"Service Worker CacheStorage: {what} could not be searched: {error}"
-    LOGGER.warning(
-        "Service Worker CacheStorage: %s could not be searched: %s",
-        log_safe(what), log_safe(error), exc_info=exc_info,
+    report_search_failure(
+        f"Service Worker CacheStorage: {what} could not be searched: {error}",
+        exc_info, failures, callbacks,
     )
-    if failures is not None:
-        failures.append(note)
-    else:
-        callbacks.on_log(log_safe(note), "warning")
 
 
 def scan_cache_pattern(
@@ -252,6 +257,7 @@ def scan_cache_pattern(
     cache_type: str,
     callbacks: "ExtractorCallbacks",
     search: Optional["PathSearch"] = None,
+    failures: Optional[Dict[str, Exception]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Scan a single cache pattern and return matching directories with files.
@@ -269,54 +275,62 @@ def scan_cache_pattern(
             (``EvidenceFS.search_paths``); without it the pattern is
             searched here. The run log gets a line only for a pattern that
             found something (#225)
+        failures: If given, the error of a pattern that could not be searched
+            completely is added here under the pattern, for the one note of
+            the caller (#232): the search failed, or the files of a folder it
+            found could not be listed. Without it the error goes to the run
+            log as a warning
 
     Returns:
         List of cache directory info dicts with their files
     """
-    cache_directories = []
-
-    try:
-        # Step 1: Find cache directories matching the pattern
-        # The pattern points to directories (e.g., "Cache/Cache_Data"), not files
-        if search is None:
-            search = evidence_fs.search_paths([pattern])
-        error = search.errors.get(pattern)
-        if error is not None:
-            raise error
-        dir_matches = search.paths[pattern]
-
-        if not dir_matches:
-            return cache_directories
-        callbacks.on_log(f"Pattern '{pattern}': {len(dir_matches)} cache directories found")
-
-        # Step 2: For each cache directory, enumerate the files inside
-        # Use walk_directory or iter_paths with wildcard to get contents
-        all_files = []
-        for cache_dir_path in dir_matches:
-            # Enumerate files inside this cache directory
-            # Try walk_directory first, fall back to iter_paths with /*
-            try:
-                dir_files = list(evidence_fs.walk_directory(cache_dir_path))
-                LOGGER.debug("walk_directory(%s) found %d files", cache_dir_path, len(dir_files))
-            except Exception as e:
-                # Fallback: use glob pattern to enumerate files
-                LOGGER.debug("walk_directory failed for %s, trying glob: %s", cache_dir_path, e)
-                file_pattern = f"{escape_glob(cache_dir_path)}/*"
-                dir_files = list(evidence_fs.iter_paths(file_pattern))
-
-            all_files.extend(dir_files)
-
-        callbacks.on_log(f"Pattern '{pattern}': {len(all_files)} cache files found")
-        cache_directories = _group_files_by_directory(
-            all_files, browser, cache_type, callbacks
+    if failures is None:
+        own_failures: Dict[str, Exception] = {}
+        cache_directories = scan_cache_pattern(
+            evidence_fs, pattern, browser, cache_type, callbacks,
+            search=search, failures=own_failures,
         )
+        report_failed_patterns(
+            get_browser_display_name(browser), "cache folder", [pattern], own_failures, None, callbacks,
+        )
+        return cache_directories
 
-    except Exception as e:
-        error_msg = f"Error scanning pattern '{pattern}': {e}"
-        LOGGER.warning(error_msg, exc_info=True)
-        callbacks.on_log(error_msg)
+    # Step 1: Find cache directories matching the pattern
+    # The pattern points to directories (e.g., "Cache/Cache_Data"), not files
+    if search is None:
+        search = evidence_fs.search_paths([pattern])
+    error = search.errors.get(pattern)
+    if error is not None:
+        failures[pattern] = error
+        return []
+    dir_matches = search.paths[pattern]
+    if not dir_matches:
+        return []
+    callbacks.on_log(f"Pattern '{pattern}': {len(dir_matches)} cache directories found")
 
-    return cache_directories
+    # Step 2: For each cache directory, enumerate the files inside
+    all_files: List[str] = []
+    for cache_dir_path in dir_matches:
+        dir_files: List[str] = []
+        try:
+            for file_path in evidence_fs.walk_directory(cache_dir_path):
+                dir_files.append(file_path)
+        except Exception as walk_error:
+            # The files below the folder are not all known: the pattern
+            # counts as failed. What the walk gave before the error is kept,
+            # and the other folders of the pattern are still read (#232)
+            LOGGER.debug("walk_directory failed for %s: %s", cache_dir_path, walk_error)
+            failures.setdefault(pattern, walk_error)
+            if not dir_files:
+                # The walk gave nothing: the entries of the folder itself
+                try:
+                    dir_files = list(evidence_fs.iter_paths(f"{escape_glob(cache_dir_path)}/*"))
+                except Exception as list_error:
+                    LOGGER.debug("Listing %s failed too: %s", cache_dir_path, list_error)
+        all_files.extend(dir_files)
+
+    callbacks.on_log(f"Pattern '{pattern}': {len(all_files)} cache files found")
+    return _group_files_by_directory(all_files, browser, cache_type, callbacks)
 
 
 def scan_flat_cache_root(
@@ -324,6 +338,7 @@ def scan_flat_cache_root(
     root: str,
     browser: str,
     callbacks: "ExtractorCallbacks",
+    failures: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Cache files lying directly in an embedded Chromium root (CEF/CefSharp
@@ -338,13 +353,16 @@ def scan_flat_cache_root(
     ``data_0`` … ``data_3``, ``f_`` and six hex digits); otherwise nothing is
     returned, and a line goes to the run log.
 
-    The root is walked by its path, not looked up as a glob pattern.
+    The root is walked by its path, not looked up as a glob pattern. If the
+    walk fails, the cache files it gave before the error are kept (#232).
 
     Args:
         evidence_fs: Evidence filesystem
         root: Embedded root path, as discovered in the file list
         browser: Browser name for the results
         callbacks: Progress callbacks
+        failures: If given, the note of a walk that failed is added here;
+            see ``report_search_failure`` (#232)
 
     Returns:
         Cache directory info dicts, as ``scan_cache_pattern()`` gives them
@@ -362,6 +380,7 @@ def scan_flat_cache_root(
     anchor = f"/{root_key}/"
     cache_files: List[str] = []
     marker_found = False
+    walk_failed = False
     try:
         for file_path in evidence_fs.walk_directory(walk_path):
             key = f"/{embedded_root_match_key(file_path)}"
@@ -379,15 +398,17 @@ def scan_flat_cache_root(
             elif relative == SIMPLE_CACHE_REAL_INDEX:
                 cache_files.append(file_path)
     except Exception as e:
-        error_msg = f"Error scanning embedded root '{log_safe(root)}' for cache files: {log_safe(e)}"
-        LOGGER.warning(error_msg, exc_info=True)
-        callbacks.on_log(error_msg)
-        return []
+        report_search_failure(
+            f"Error scanning embedded root '{root}' for cache files: {e}", e, failures, callbacks,
+        )
+        walk_failed = True
 
     if not marker_found:
-        callbacks.on_log(
-            f"Embedded root '{log_safe(root)}': no cache index or block files directly in the root"
-        )
+        # After a failed walk it is not known whether the root holds them
+        if not walk_failed:
+            callbacks.on_log(
+                f"Embedded root '{log_safe(root)}': no cache index or block files directly in the root"
+            )
         return []
 
     callbacks.on_log(

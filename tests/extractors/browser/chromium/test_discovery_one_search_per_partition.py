@@ -382,7 +382,7 @@ class TestRunLog:
             "Users/alice/AppData/Local/Google/Chrome/User Data/Default/Cache/Cache_Data"
         }
         lines = log_lines(callbacks)
-        summary = [line for line in lines if line.startswith("Google Chrome: ")]
+        summary = [line for line in lines if line.startswith("Google Chrome: ") and "patterns searched, " in line]
         assert len(summary) == 1 and " could not be searched" in summary[0]
-        # The pattern that failed has its line, as before
-        assert [line for line in lines if line.startswith("Error scanning pattern '") and "bad sector" in line]
+        # The patterns that failed have one line with the error (#232)
+        assert len([line for line in lines if "bad sector" in line]) == 1

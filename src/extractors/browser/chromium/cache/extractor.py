@@ -514,19 +514,19 @@ class CacheSimpleExtractor(BaseExtractor):
                             partition_index=effective_partition,
                         )
 
-                    # A CacheStorage search that failed is a warning of
-                    # the run and makes it partial (#162)
-                    storage_failures: List[str] = []
+                    # A search that failed is a warning of the run and
+                    # makes it partial (#162, #232)
+                    search_failures: List[str] = []
                     dirs = discover_cache_directories(
                         partition_fs,
                         browsers,
                         callbacks,
                         embedded_roots=embedded_roots,
-                        discovery_notes=storage_failures,
+                        discovery_notes=search_failures,
                     )
                     record_discovery_notes(
                         run_record, callbacks,
-                        [f"{note} (partition {effective_partition})" for note in storage_failures],
+                        [f"{note} (partition {effective_partition})" for note in search_failures],
                     )
 
                     dedup_seen: set[tuple] = set()

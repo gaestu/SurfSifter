@@ -19,6 +19,7 @@ from .._patterns import (
     searched_patterns_line,
 )
 from .._parsers import extract_profile_from_path as _extract_profile_from_path_shared
+from .._search_failures import report_failed_patterns
 from ...._shared.listed_file_read import read_listed_file
 from ._schemas import (
     EXTENSION_MANIFEST_PATTERN,
@@ -43,6 +44,7 @@ def discover_extensions(
     *,
     embedded_roots: Optional[List[str]] = None,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    discovery_notes: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Discover all Chromium browser extensions from evidence.
@@ -57,6 +59,10 @@ def discover_extensions(
         browsers: List of browser keys to search
         callbacks: Extractor callbacks for progress/logging
         warning_collector: Optional warning collector for schema discovery
+        discovery_notes: If given, one note per browser and per embedded root
+            whose patterns could not all be searched is added here, for
+            ``record_discovery_notes`` (the run becomes partial); without it
+            the note goes to the run log as a warning (#232)
 
     Returns:
         List of extension info dicts with metadata and forensic provenance
@@ -84,6 +90,7 @@ def discover_extensions(
                 embedded_roots=roots,
                 warning_collector=warning_collector,
                 search=search,
+                discovery_notes=discovery_notes,
             )
         )
 
@@ -122,6 +129,7 @@ def discover_browser_extensions(
     embedded_roots: Optional[List[str]] = None,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
     search: Optional["PathSearch"] = None,
+    discovery_notes: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Discover extensions for a specific Chromium browser.
@@ -134,6 +142,7 @@ def discover_browser_extensions(
         search: A search of ``evidence_fs`` that holds the patterns of
             ``manifest_patterns(browser, embedded_roots)``
             (``EvidenceFS.search_paths``); without it they are searched here
+        discovery_notes: See ``discover_extensions``
 
     Returns:
         List of extension info dicts
@@ -153,17 +162,25 @@ def discover_browser_extensions(
         "info",
     )
 
+    # One note for the browser, or for each embedded root (#232)
+    if embedded_roots:
+        searched = [
+            (f"Embedded root '{root}'", manifest_patterns(browser, [root])) for root in embedded_roots
+        ]
+    else:
+        searched = [(searched_patterns_label(browser), patterns)]
+    for label, label_patterns in searched:
+        report_failed_patterns(
+            label, "extension manifest", label_patterns, search.errors, discovery_notes, callbacks,
+        )
+
     # Two patterns can find the same manifest (the patterns of a browser come
     # with and without a leading "/"): it is parsed, logged and checked for
     # unknown keys once
     parsed_paths: set[str] = set()
 
     for pattern in patterns:
-        error = search.errors.get(pattern)
-        if error is not None:
-            LOGGER.debug("Pattern %s failed: %s", pattern, error)
-            continue
-
+        # A pattern that failed has no paths; it is in the note
         for path_str in search.paths[pattern]:
             if path_str in parsed_paths:
                 continue

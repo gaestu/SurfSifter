@@ -365,6 +365,9 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                         else None
                     )
 
+                    # A search that failed is a warning of the run and
+                    # makes it partial (#232)
+                    search_failures: List[str] = []
                     callbacks.on_step("Parsing Secure Preferences and Preferences for extension state")
                     pref_result = parse_all_preferences(
                         partition_fs,
@@ -375,6 +378,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                         warning_collector=warning_collector,
                         partition_index=partition_index,
                         used_output_names=used_output_names,
+                        discovery_notes=search_failures,
                     )
                     # Keys hold the partition, so no partition replaces the
                     # Preferences data of another (#115)
@@ -389,6 +393,11 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                         callbacks,
                         embedded_roots=partition_embedded_roots,
                         warning_collector=warning_collector,
+                        discovery_notes=search_failures,
+                    )
+                    record_discovery_notes(
+                        manifest_data, callbacks,
+                        [f"{note} (partition {partition_index})" for note in search_failures],
                     )
                     for ext in partition_extensions:
                         ext["partition_index"] = partition_index

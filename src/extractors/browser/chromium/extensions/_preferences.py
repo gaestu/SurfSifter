@@ -45,6 +45,7 @@ from .._patterns import (
 from ...._shared.listed_file_copy import remove_partial_output
 from ...._shared.listed_file_read import read_listed_file
 from .._parsers import extract_profile_from_path
+from .._search_failures import report_failed_patterns
 from ._schemas import (
     PATH_SEPARATOR,
     KNOWN_PREFERENCES_FIELDS,
@@ -220,6 +221,7 @@ def parse_all_preferences(
     warning_collector: Optional["ExtractionWarningCollector"] = None,
     partition_index: Optional[int] = None,
     used_output_names: Optional[Set[str]] = None,
+    discovery_notes: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Parse the state files of all browsers on one partition.
@@ -238,6 +240,10 @@ def parse_all_preferences(
             state data and in each parsed file
         used_output_names: Output names already used in this run; the names
             of the copies are added
+        discovery_notes: If given, one note per browser and per embedded root
+            whose patterns could not all be searched is added here, for
+            ``record_discovery_notes`` (the run becomes partial); without it
+            the note goes to the run log as a warning (#232)
 
     Returns:
         Dict with:
@@ -282,6 +288,7 @@ def parse_all_preferences(
             used_output_names=used_output_names,
             seen_paths=seen_paths,
             search=search,
+            discovery_notes=discovery_notes,
         )
         result["extensions"].update(browser_result.get("extensions", {}))
         result["files_parsed"].extend(browser_result.get("files_parsed", []))
@@ -307,6 +314,7 @@ def parse_browser_preferences(
     used_output_names: Optional[Set[str]] = None,
     seen_paths: Optional[Set[Tuple[str, str]]] = None,
     search: Optional["PathSearch"] = None,
+    discovery_notes: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Parse the state files (``Secure Preferences``, ``Preferences``) of one
@@ -325,6 +333,7 @@ def parse_browser_preferences(
         search: A search of ``evidence_fs`` that holds the patterns of
             ``state_file_patterns(browser, embedded_roots)``
             (``EvidenceFS.search_paths``); without it they are searched here
+        discovery_notes: See ``parse_all_preferences``
 
     Returns:
         Dict with ``extensions`` (the entry of ``Secure Preferences`` where
@@ -354,12 +363,21 @@ def parse_browser_preferences(
             "info",
         )
 
-    for pattern, kind in patterns:
-        error = search.errors.get(pattern)
-        if error is not None:
-            LOGGER.debug("Pattern %s failed: %s", pattern, error)
-            continue
+    # One note for the browser, or for each embedded root (#232)
+    if embedded_roots:
+        searched = [
+            (f"Embedded root '{root}'", state_file_patterns(browser, [root])) for root in embedded_roots
+        ]
+    else:
+        searched = [(searched_patterns_label(browser), patterns)]
+    for label, label_patterns in searched:
+        report_failed_patterns(
+            label, "extension state file", [pattern for pattern, _kind in label_patterns],
+            search.errors, discovery_notes, callbacks,
+        )
 
+    for pattern, kind in patterns:
+        # A pattern that failed has no paths; it is in the note
         for path_str in search.paths[pattern]:
             if callbacks.is_cancelled():
                 return result

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- **Chromium Cache and Chromium Extensions: a search that failed makes the run partial** (#232).
+  - If reading a folder of the evidence ended with an error, the cache folders, extensions and extension state files below it were missing, and the run still ended `ok`. Now the run log has a warning, `manifest.json` a note with the partition, and the run ends `partial`, as for the Service Worker CacheStorage before.
+  - For the disk cache, the extensions and their state files there is one note per browser or embedded root, with the number of path patterns that failed and the error; the notes of the CacheStorage search are unchanged. The line per failed pattern in the run log (`Error scanning pattern …`) is gone.
+  - If listing the files of a cache folder ends with an error, the files listed before it and the cache folders of other users are kept, and there is a note; before, they could be lost.
+  - **Not covered:** a folder that cannot be opened (on an image an input/output error, on folder evidence access denied, for example) still counts as not there and gives no note. Nor does a folder whose listing breaks off with an input/output error: on an image during the search (what was listed before is searched), on folder evidence while the files of a cache folder are listed.
+
 - **Skip if exists leaves out exactly the extractors that have rows of their own** (#189).
   - The mode of **Run All** and of the case-wide run looked into a list of old extractor names. Only Chromium Cache and bulk_extractor were in it: every other extractor was ingested again although its rows were there, and these two were left out when another extractor had written into the same table. Now each extractor is asked for its own rows. DPAPI Decrypt is always ingested, because it also decrypts the cookies and passwords of other extractors. In Run All the mode is called **Skip if data exists**.
   - The log of the run says `not ingested: the rows of an earlier ingestion stay`; before, it said that the data was written during the extraction.
