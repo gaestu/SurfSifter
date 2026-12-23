@@ -21,7 +21,7 @@ from extractors._shared.unread_parts import (
     require_tables,
     table_columns,
 )
-from tests.fixtures.files_not_read import RunLog, damage_table, execute, set_text_bytes
+from tests.fixtures.files_not_read import RunLog, damage_last_leaf, damage_table, execute, set_text_bytes
 
 LOGGER = logging.getLogger("surfsifter.extractors.test_unread_parts")
 QUERY = "SELECT id, name FROM items"
@@ -202,19 +202,10 @@ def test_a_damaged_table_raises(database: Path, connect) -> None:
         list(read_rows(connect(database), QUERY, "items", _id))
 
 
-def _damage_last_leaf(path: Path) -> None:
-    """Overwrite the page with the last rows of ``items``."""
-    data = path.read_bytes()
-    page = data.rindex(b"name 300 ") // 4096
-    with open(path, "r+b") as handle:
-        handle.seek(page * 4096)
-        handle.write(b"\xff" * 4096)
-
-
 @pytest.mark.parametrize("order_by", ["", "id", "Name DESC"])
 def test_reading_that_stops_hands_over_the_rows_before(database: Path, connect, unread, order_by: str) -> None:
     """Also with an order that SQLite makes by reading the whole table first."""
-    _damage_last_leaf(database)
+    damage_last_leaf(database, b"name 300 ")
     read = []
 
     with pytest.raises(PartNotRead) as raised:
@@ -257,7 +248,7 @@ def test_rows_come_in_the_order_asked_for(database: Path, connect) -> None:
 
 def test_rows_that_are_left_out_are_not_rows_read(database: Path, connect, unread) -> None:
     """All rows before the error are left out: the part gave nothing."""
-    _damage_last_leaf(database)
+    damage_last_leaf(database, b"name 300 ")
 
     def refuse(row: dict) -> int:
         raise TypeError("no")
@@ -403,6 +394,15 @@ def test_the_limit_counts_long_texts_and_blobs_only() -> None:
     with pytest.raises(ValueError, match="together more than 67108864 characters"):
         limit.take("x" * 2_001)
     limit.take("short")
+
+
+def test_the_limit_counts_every_size_that_is_given() -> None:
+    limit = TextLimit()
+    for _ in range(64):
+        limit.take_size(1024 * 1024 - 1)
+    limit.take_size(64)
+    with pytest.raises(ValueError, match="together more than 67108864 characters"):
+        limit.take_size(1)
 
 
 def test_the_limit_of_a_large_file_is_a_multiple_of_its_size(database: Path, connect) -> None:

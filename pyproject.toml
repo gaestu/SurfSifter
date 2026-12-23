@@ -48,6 +48,12 @@ LnkParse3 = ">=1.4.0"
 # MIT License - https://github.com/cclgroupltd/ccl_chromium_reader
 ccl-chromium-reader = { git = "https://github.com/cclgroupltd/ccl_chromium_reader.git", rev = "552516720761397c4d482908b6b8b08130b313a1" }
 
+# Snappy decompression of the values of Firefox Local Storage
+# MIT License - https://github.com/cclgroupltd/ccl_simplesnappy
+# Without a revision, as ccl-chromium-reader asks for it (Poetry refuses two
+# ways to name one repository); poetry.lock holds the commit
+ccl-simplesnappy = { git = "https://github.com/cclgroupltd/ccl_simplesnappy.git" }
+
 # ESE database parsing for Internet Explorer / Legacy Edge WebCache
 # LGPL-3.0 License - https://github.com/libyal/libesedb
 libesedb-python = ">=20240420"

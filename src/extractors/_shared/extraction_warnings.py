@@ -667,7 +667,7 @@ def track_unknown_values(
 
     # If a warning collector is provided, add warnings for each unknown value
     if warning_collector and unknown_values:
-        for value in unknown_values:
+        for value in sorted(unknown_values, key=str):
             warning_collector.add_warning(
                 warning_type="unknown_enum_value",
                 category="database",

@@ -371,6 +371,7 @@ def extract_storage_file(
             "md5": md5,
             "sha256": sha256,
             "partition_index": partition_index,
+            "inode": loc.get("inode"),
             "companion_files": companion_files,
             **read.record(),
         }
@@ -379,6 +380,7 @@ def extract_storage_file(
         callbacks.on_log(f"Failed to extract {loc['logical_path']}: {e}", "error")
         return {
             "copy_status": "error",
+            "extracted_path": None,
             "browser": loc.get("browser"),
             "profile": loc.get("profile"),
             "storage_type": loc.get("storage_type"),

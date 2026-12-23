@@ -19,4 +19,5 @@ Auth Tokens subtab - authentication tokens recovered from storage.
 - Detail dialog for an auth token entry.
 
 ## Notes
+- A token has at most 4096 characters here; the notes in the detail dialog say when it was cut (`cut to 4096 of 5000 characters`). For tokens of Firefox the hash is that of the whole token, so it differs from a hash of the text shown.
 - Handle token values as sensitive data.

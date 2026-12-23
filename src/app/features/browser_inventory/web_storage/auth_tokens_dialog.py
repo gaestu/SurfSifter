@@ -103,6 +103,14 @@ class StorageTokenDetailsDialog(QDialog):
         if token_hash:
             layout.addWidget(PlainLabel(f"Token Hash (SHA256): {token_hash}"))
 
+        # Says for example that the value above was cut: the hash is that of
+        # the whole token
+        notes = self.row_data.get("notes")
+        if notes:
+            notes_label = PlainLabel(f"Notes: {notes}")
+            notes_label.setWordWrap(True)
+            layout.addWidget(notes_label)
+
         # Buttons
         button_layout = QHBoxLayout()
 

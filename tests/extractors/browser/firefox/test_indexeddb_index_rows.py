@@ -150,6 +150,8 @@ def test_the_tables_of_an_older_version(tmp_path) -> None:
             key_path TEXT NOT NULL, unique_index INTEGER NOT NULL, multientry INTEGER NOT NULL);
         CREATE TABLE index_data (index_id INTEGER NOT NULL, value BLOB NOT NULL, object_data_key BLOB NOT NULL,
             object_data_id INTEGER NOT NULL, PRIMARY KEY (index_id, value, object_data_key));
+        CREATE TABLE unique_index_data (index_id INTEGER NOT NULL, value BLOB NOT NULL, object_data_key BLOB NOT NULL,
+            object_data_id INTEGER NOT NULL, PRIMARY KEY (index_id, value, object_data_key));
         INSERT INTO object_store (id, name) VALUES (1, 'users');
         INSERT INTO object_store_index VALUES (1, 1, 'by_name', 'name', 0, 0);
     """)

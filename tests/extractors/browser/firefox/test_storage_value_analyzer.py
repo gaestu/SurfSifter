@@ -3,17 +3,26 @@ Tests for Firefox Storage Value Analyzer.
 
 Tests extraction of forensic artifacts from browser storage values.
 """
+import itertools
 import json
+import re
+import time
+import tracemalloc
+import urllib.parse
+
 import pytest
 from datetime import datetime, timezone
 
 from extractors.browser.firefox.storage.analyzer import (
+    EMAIL_PATTERN,
     StorageValueAnalyzer,
     ExtractedUrl,
     ExtractedEmail,
     ExtractedToken,
     ExtractedIdentifier,
     AnalysisResult,
+    find_emails,
+    find_jwt,
 )
 
 
@@ -402,23 +411,6 @@ class TestDataClasses:
         assert identifier.identifier_name == "uid"
         assert identifier.identifier_value == "user123"
 
-    def test_analysis_result_merge(self):
-        """Test AnalysisResult merge operation."""
-        result1 = AnalysisResult(
-            urls=[ExtractedUrl(url="https://example1.com")],
-            emails=[ExtractedEmail(email="a@test.com")],
-        )
-        result2 = AnalysisResult(
-            urls=[ExtractedUrl(url="https://example2.com")],
-            tokens=[ExtractedToken(token_type="jwt", token_value="x", token_hash="hash")],
-        )
-
-        result1.merge(result2)
-
-        assert len(result1.urls) == 2
-        assert len(result1.emails) == 1
-        assert len(result1.tokens) == 1
-
     def test_analysis_result_is_empty(self):
         """Test AnalysisResult.is_empty() method."""
         empty_result = AnalysisResult()
@@ -426,3 +418,95 @@ class TestDataClasses:
 
         non_empty = AnalysisResult(urls=[ExtractedUrl(url="https://test.com")])
         assert non_empty.is_empty() is False
+
+
+# ------------------------------------------------------------ one pass over long values (#233)
+
+def _texts(pieces, longest):
+    for length in range(longest + 1):
+        for text in itertools.product(pieces, repeat=length):
+            yield "".join(text)
+
+
+def test_find_emails_finds_what_the_pattern_finds() -> None:
+    for text in _texts(["a", "bc", "@", ".", "-", " "], 7):
+        assert list(find_emails(text)) == EMAIL_PATTERN.findall(text), text
+
+
+def test_every_character_in_the_name_of_an_address() -> None:
+    for number in range(0x3000):
+        text = f"x{chr(number)}y@a.ch"
+        assert list(find_emails(text)) == EMAIL_PATTERN.findall(text), hex(number)
+
+
+def test_find_jwt_finds_what_the_pattern_found() -> None:
+    pattern = re.compile(r'eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*')
+    for text in _texts(["eyJ", "a", ".", " "], 8):
+        match = pattern.search(text)
+        assert find_jwt(text) == (match.group() if match else None), text
+
+
+@pytest.mark.parametrize("text", ["a" * 3_000_000, "eyJ" * 1_000_000, ".eyJ" * 700_000, "a@" * 1_500_000])
+def test_long_values_are_searched_in_seconds(text: str) -> None:
+    start = time.monotonic()
+    StorageValueAnalyzer().analyze_value("session", text)
+    assert time.monotonic() - start < 20
+
+
+def test_the_time_of_an_object_is_that_of_the_first_field_of_the_list() -> None:
+    """``time`` is before ``created`` in the list, whatever the order in the text."""
+    value = '{"created": 1600000000, "time": 1700000000, "url": "https://a.test/x"}'
+    result = StorageValueAnalyzer().analyze_value("k", value)
+    assert result.urls[0].first_seen_utc.startswith("2023-11-14T22:13:20")
+
+
+def test_a_url_that_is_too_long_is_an_error_and_costs_no_other() -> None:
+    long_url = "http%3A%2F%2Fa/" + "%41" * 1_000_000
+    found = []
+    with pytest.raises(ValueError, match="a URL of 3000015 characters is too long"):
+        for find in StorageValueAnalyzer().finds("k", f"{long_url} https://a.test/"):
+            found.append(find.url)
+    assert found == ["https://a.test/"]
+
+
+def test_a_long_host_name_is_not_normalised(monkeypatch) -> None:
+    """That takes hours on a Python without the fix of CVE-2026-3276."""
+    parsed = []
+    urlparse = urllib.parse.urlparse
+    monkeypatch.setattr(urllib.parse, "urlparse", lambda url: parsed.append(url) or urlparse(url))
+    marks = "\u0300\u0316"
+    found = []
+    with pytest.raises(ValueError, match="a URL with a host name of 100001 characters"):
+        for find in StorageValueAnalyzer().finds("k", f"http://a{marks * 50_000}/x http://a.test/{marks * 5_000} http://b.test/"):
+            found.append(find.url)
+    assert found == [f"http://a.test/{marks * 5_000}", "http://b.test/"] == parsed
+
+
+def test_long_urls_do_not_stay_in_memory() -> None:
+    tracemalloc.start()
+    try:
+        for number in range(30):
+            StorageValueAnalyzer().analyze_value("k", f"http://h{number}/" + "a" * 1_000_000)
+        now, _peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert now < 3_000_000
+
+
+@pytest.mark.parametrize("item", ['{"exp":"T"}', "{}", '{"time":"2024-99-99"}', "[]"])
+def test_many_small_objects_take_seconds(item: str) -> None:
+    value = "[" + ",".join([item] * (5_000_000 // (len(item) + 1))) + "]"
+    start = time.monotonic()
+    StorageValueAnalyzer().analyze_value("k", value)
+    assert time.monotonic() - start < 20
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("2024-01-02T03:04:05.678Z", "2024-01-02T03:04:05.678000+00:00"), ("2024-01-02T03:04:05Z", "2024-01-02T03:04:05+00:00"),
+    ("2024-01-02T03:04:05+00:00", "2024-01-02T03:04:05+00:00"), ("2024-01-02T03:04:05.5", "2024-01-02T03:04:05.500000+00:00"),
+    ("2024-01-02 03:04:05", "2024-01-02T03:04:05+00:00"), ("2024-1-2", "2024-01-02T00:00:00+00:00"),
+    ("2024-01-02t03:04:05Z", "2024-01-02T03:04:05+00:00"),
+    ("2024-13-01", None), ("T", None), ("a-b", None), ("1700000000", "2023-11-14T22:13:20+00:00"),
+])
+def test_the_forms_of_a_time(text: str, expected) -> None:
+    assert StorageValueAnalyzer()._parse_timestamp(text) == expected

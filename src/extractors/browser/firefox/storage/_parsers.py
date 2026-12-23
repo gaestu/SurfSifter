@@ -1,20 +1,16 @@
 """
 Firefox Browser Storage Parser Modules.
 
-This module contains parser functions for each storage type extracted from
-Firefox browsers. Each parser:
+This module contains the parser functions for each storage type extracted from
+Firefox browsers: webappsstore.sqlite, data.sqlite (Local Storage) and the
+SQLite files of IndexedDB.
 
-1. Checks if target tables exist
-2. Discovers unknown columns for schema warnings
-3. Parses records with proper encoding/decompression
-4. Returns parsed records with forensic metadata
+A row that cannot be used is left out and counted, a value that cannot be read
+leaves its row, and a table that belongs to every such file and cannot be read
+is reported: all in the ``UnreadParts`` of the file (#233).
 
-All parsers accept an optional ExtractionWarningCollector to report:
-- Unknown columns in known tables
-- Unknown enum/token values
-- Parse errors
-
-Initial implementation with schema warning support
+All parsers accept an optional ExtractionWarningCollector to report unknown
+tables, columns and enum values.
 """
 
 from __future__ import annotations
@@ -22,18 +18,24 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, TYPE_CHECKING
+from pathlib import Path, PurePosixPath
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple, TYPE_CHECKING
 
-from extractors._shared.sqlite_helpers import open_copy_readonly
+from extractors._shared.extraction_warnings import track_unknown_values, warn_unknown_schema
 from extractors._shared.unread_parts import (
     PartNotRead,
+    TextLimit,
     UnreadParts,
+    column_list,
     has_table,
+    id_key,
     open_copy,
     read_all,
     read_rows,
+    require_tables,
+    table_columns,
+    text_encoding,
+    value_not_read,
 )
 from .._parsers import _parse_origin_attributes
 from ._schemas import (
@@ -48,113 +50,30 @@ from ._schemas import (
     KNOWN_INDEXEDDB_INDEX_DATA_COLUMNS,
     INDEXEDDB_INDEX_TABLES,
     INDEXEDDB_TABLE_PATTERNS,
+    COMPRESSION_SNAPPY,
     COMPRESSION_TYPES,
     CONVERSION_TYPES,
-    get_known_columns_for_table,
+    CONVERSION_UTF8,
 )
-
-# Optional Snappy decompression for modern Firefox LocalStorage
-try:
-    import snappy
-    HAS_SNAPPY = True
-except ImportError:
-    HAS_SNAPPY = False
+from ._snappy import decompress
+from .analyzer import MAX_JSON_LENGTH
 
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
 from core.database.helpers.firefox_profiles import user_context_id_or_none
 from core.database.helpers.sql_utils import bindable_record
-from core.logging import get_logger
 
+# Different compression and conversion types of a file that are looked at for
+# an extraction warning
+_MAX_TYPES = 50
 # The origin folder of modern Local Storage and of IndexedDB
 _ORIGIN_FOLDER = re.compile(r"storage/default/([^/]+)/(?:ls|idb)/")
-
-LOGGER = get_logger("extractors.browser.firefox.storage._parsers")
 
 
 # =============================================================================
 # Helper Functions
 # =============================================================================
-
-def table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
-    """Check if a table exists in the database."""
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-        (table_name,)
-    )
-    return cursor.fetchone() is not None
-
-
-def get_table_columns(conn: sqlite3.Connection, table_name: str) -> Set[str]:
-    """Get column names for a table."""
-    cursor = conn.cursor()
-    cursor.execute(f"PRAGMA table_info('{table_name}')")
-    return {row[1] for row in cursor.fetchall()}
-
-
-def get_all_tables(conn: sqlite3.Connection) -> List[str]:
-    """Get all table names in database."""
-    cursor = conn.cursor()
-    cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    return [row[0] for row in cursor.fetchall()]
-
-
-def discover_and_warn_unknown_columns(
-    conn: sqlite3.Connection,
-    table_name: str,
-    known_columns: Set[str],
-    source_file: str,
-    artifact_type: str,
-    warning_collector: Optional["ExtractionWarningCollector"],
-) -> Set[str]:
-    """
-    Get table columns and warn about any unknown ones.
-
-    Returns the set of actual columns in the table.
-    """
-    columns = get_table_columns(conn, table_name)
-
-    if warning_collector:
-        from extractors._shared.extraction_warnings import discover_unknown_columns
-
-        unknown = discover_unknown_columns(conn, table_name, known_columns)
-        for col_info in unknown:
-            warning_collector.add_unknown_column(
-                table_name=table_name,
-                column_name=col_info["name"],
-                column_type=col_info["type"],
-                source_file=source_file,
-                artifact_type=artifact_type,
-            )
-
-    return columns
-
-
-def track_and_warn_unknown_values(
-    known_mapping: Dict[int, str],
-    found_values: Set[int],
-    value_name: str,
-    source_file: str,
-    artifact_type: str,
-    warning_collector: Optional["ExtractionWarningCollector"],
-) -> None:
-    """Track unknown enum values and add warnings."""
-    if not warning_collector or not found_values:
-        return
-
-    from extractors._shared.extraction_warnings import track_unknown_values
-
-    unknown = track_unknown_values(known_mapping, found_values)
-    for value in unknown:
-        warning_collector.add_unknown_enum_value(
-            enum_name=value_name,
-            value=value,
-            source_file=source_file,
-            artifact_type=artifact_type,
-        )
-
 
 def classify_value_type(value: str) -> str:
     """Classify the type of a storage value."""
@@ -163,14 +82,15 @@ def classify_value_type(value: str) -> str:
 
     value = value.strip()
 
-    if value.startswith("{") or value.startswith("["):
+    # (The objects of a longer JSON text would take many times its size)
+    if value.startswith(("{", "[")) and len(value) <= MAX_JSON_LENGTH:
         try:
             json.loads(value)
             return "json"
         except Exception:
             pass
 
-    if value.lower() in ("true", "false"):
+    if len(value) <= 5 and value.lower() in ("true", "false"):
         return "boolean"
 
     try:
@@ -236,93 +156,46 @@ def container_of_storage_path(path: str) -> Optional[int]:
     return container_of_attributes(caret + attributes)
 
 
-def decompress_modern_ls_value(
-    raw_value: bytes | str | None,
-    compression_type: int,
-    conversion_type: int
-) -> str:
+# =============================================================================
+# Local Storage
+# =============================================================================
+
+def _decoded(data: bytes, encoding: str, part: str, unread: Optional[UnreadParts]) -> str:
     """
-    Decompress and decode modern Firefox LocalStorage value.
-
-    Args:
-        raw_value: The raw value from SQLite (BLOB or TEXT)
-        compression_type: 0=uncompressed, 1=snappy
-        conversion_type: 0=UTF16, 1=UTF8
-
-    Returns:
-        Decoded string value
+    The text of the bytes of a value. A damaged one is counted and keeps what
+    can be read, with U+FFFD for the rest. Half a surrogate pair is no damage
+    in UTF-16: a text of a web page may hold one.
     """
-    if raw_value is None:
-        return ""
-
-    # Handle string values (stored as TEXT for empty strings)
-    if isinstance(raw_value, str):
-        return raw_value
-
-    # Handle BLOB values
-    if not isinstance(raw_value, bytes):
-        return str(raw_value)
-
-    data = raw_value
-
-    # Decompress if Snappy-compressed
-    if compression_type == 1:
-        if HAS_SNAPPY:
-            try:
-                data = snappy.decompress(data)
-            except Exception as e:
-                LOGGER.debug("Snappy decompression failed: %s", e)
-                return f"[snappy-compressed:{len(raw_value)}bytes]"
-        else:
-            return f"[snappy-compressed:{len(raw_value)}bytes,snappy-not-installed]"
-
-    # Decode based on conversion type
-    if conversion_type == 1:
-        # UTF8 encoding
-        try:
-            return data.decode('utf-8', errors='replace')
-        except Exception:
-            return data.decode('latin-1', errors='replace')
-    else:
-        # UTF16 encoding
-        try:
-            return data.decode('utf-16-le', errors='replace')
-        except Exception:
-            return data.decode('utf-8', errors='replace')
-
-
-def firefox_timestamp_to_utc(timestamp: int) -> Optional[str]:
-    """
-    Convert Firefox microsecond timestamp to ISO 8601 UTC string.
-
-    Firefox uses microseconds since Unix epoch for last_access_time.
-    """
-    if not timestamp or timestamp <= 0:
-        return None
-
+    errors = "strict" if encoding == "UTF-8" else "surrogatepass"
     try:
-        # Firefox uses microseconds
-        seconds = timestamp / 1_000_000
-        dt = datetime.fromtimestamp(seconds, tz=timezone.utc)
-        return dt.isoformat()
-    except (OSError, OverflowError, ValueError):
-        return None
+        return data.decode(encoding, errors)
+    except UnicodeDecodeError:
+        value_not_read(ValueError(f"the text of a value is not valid {encoding}"), part, unread)
+        # (Only an odd number of bytes fails in UTF-16)
+        return data.decode(encoding, "replace") if errors == "strict" else data[:-1].decode(encoding, errors)
 
 
-# =============================================================================
-# Legacy WebAppsStore Parser
-# =============================================================================
+def _local_storage_record(loc: Dict, run_id: str, source_file: str) -> Dict[str, Any]:
+    """The values every row of a file has."""
+    return {
+        "run_id": run_id,
+        "browser": loc.get("browser", "firefox"),
+        "profile": loc.get("profile"),
+        "source_path": source_file,
+        "partition_index": loc.get("partition_index"),
+    }
+
 
 def parse_webappsstore(
     sqlite_path: Path,
     loc: Dict,
     run_id: str,
-    evidence_id: int,
     excerpt_size: int,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
-    on_error: Optional[Callable[[str, str], Any]] = None,
-) -> List[Dict]:
+    unread: Optional[UnreadParts] = None,
+    callbacks: Any = None,
+) -> Iterator[Tuple[Dict[str, Any], str]]:
     """
     Parse Firefox webappsstore.sqlite (legacy Local Storage).
 
@@ -330,473 +203,408 @@ def parse_webappsstore(
         sqlite_path: Path to extracted SQLite file
         loc: Location metadata dict
         run_id: Extraction run ID
-        evidence_id: Evidence ID
-        excerpt_size: Max value excerpt size
+        excerpt_size: Characters of a value that are kept in its record
         warning_collector: Optional warning collector
-        on_error: Optional ``callbacks.on_error``; told when the file cannot
-            be read (what was read before the error is returned)
+        unread: Takes the rows and values that could not be read (#233).
+            Without it they raise ``PartNotRead``.
+        callbacks: Of the run; its log says when the copy was read with an
+            open transaction rolled back
 
-    Returns:
-        List of parsed storage records
+    Yields:
+        The record of a key, and its whole value (for the search)
+
+    Raises:
+        PartNotRead: The file could not be opened, has no table
+            webappsstore2, or reading it stopped
     """
-    records = []
-    browser = loc.get("browser", "firefox")
-    profile = loc.get("profile")
     source_file = loc.get("logical_path", str(sqlite_path))
-    partition_index = loc.get("partition_index")
+    common = _local_storage_record(loc, run_id, source_file)
+    part = "Local Storage"
 
-    try:
-        conn = open_copy_readonly(sqlite_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-
-        # Schema warnings: discover unknown tables
-        if warning_collector:
-            from extractors._shared.extraction_warnings import discover_unknown_tables
-
-            unknown_tables = discover_unknown_tables(
-                conn, KNOWN_WEBAPPSSTORE_TABLES, WEBAPPSSTORE_TABLE_PATTERNS
-            )
-            for table_info in unknown_tables:
-                warning_collector.add_unknown_table(
-                    table_name=table_info["name"],
-                    columns=table_info["columns"],
-                    source_file=source_file,
-                    artifact_type="local_storage",
-                )
-
-        if not table_exists(conn, "webappsstore2"):
-            LOGGER.warning("webappsstore2 table not found: %s", sqlite_path)
-            conn.close()
-            return records
-
-        # Discover unknown columns
-        discover_and_warn_unknown_columns(
-            conn, "webappsstore2", KNOWN_WEBAPPSSTORE_COLUMNS,
-            source_file, "local_storage", warning_collector
+    with open_copy(sqlite_path, callbacks) as conn:
+        warn_unknown_schema(
+            warning_collector, conn, source_file, "local_storage",
+            known_tables=KNOWN_WEBAPPSSTORE_TABLES, patterns=WEBAPPSSTORE_TABLE_PATTERNS,
+            known_columns={"webappsstore2": KNOWN_WEBAPPSSTORE_COLUMNS},
         )
-
+        require_tables(conn, "webappsstore2")
+        encoding = text_encoding(conn)
         # The container of the origin (#4); old versions have no such column
-        has_attributes = "originAttributes" in get_table_columns(conn, "webappsstore2")
-        cursor.execute(
-            f"SELECT scope, key, value, {'originAttributes' if has_attributes else 'NULL'} AS attributes "
-            "FROM webappsstore2"
-        )
-        for row in cursor:
-            scope = row["scope"] or ""
-            origin = decode_firefox_scope(scope)
-            value = row["value"] or ""
+        columns = table_columns(conn, "webappsstore2")
+        has_attributes = "originattributes" in columns
 
-            records.append({
-                "run_id": run_id,
-                "browser": browser,
-                "profile": profile,
-                "origin": origin,
+        def record(row: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
+            stored = row["value"] or b""
+            value = _decoded(stored, encoding, part, unread)
+            container = None
+            if has_attributes and (row["no_attributes"] or row["attributes"] is not None):
+                container = container_of_attributes(row["attributes"])
+            return bindable_record({
+                **common,
+                "origin": decode_firefox_scope(row["scope"] or ""),
                 "key": row["key"] or "",
-                "value": value[:excerpt_size] if len(value) > excerpt_size else value,
+                "value": value[:excerpt_size],
                 "value_type": classify_value_type(value),
-                "value_size": len(value.encode('utf-8', errors='replace')),
-                "source_path": source_file,
-                "partition_index": partition_index,
-                "last_access_utc": None,  # Legacy format doesn't have this
-                "user_context_id": container_of_attributes(row["attributes"]) if has_attributes else None,
+                # In UTF-8; of a damaged value the size it has in the file
+                "value_size": len(stored if encoding == "UTF-8" else value.encode("utf-8", "surrogatepass")),
+                "user_context_id": container,
                 "notes": None,
-            })
+            }), value
 
-        conn.close()
-    except Exception as e:
-        LOGGER.warning("Failed to parse webappsstore: %s", e)
-        if warning_collector:
-            warning_collector.add_file_corrupt(
-                filename=str(sqlite_path),
-                error=str(e),
-                artifact_type="local_storage",
-            )
-        if on_error:
-            on_error(f"Could not read {loc.get('logical_path') or sqlite_path.name}", str(e))
+        attributes = "originAttributes" if has_attributes else "NULL"
+        yield from read_rows(
+            conn,
+            f"SELECT scope, key, CAST(value AS BLOB) AS value, {attributes} AS attributes,"
+            f" {attributes} IS NULL AS no_attributes FROM webappsstore2",
+            "webappsstore2",
+            record,
+            texts=("scope", "key"), side_texts=("attributes",),
+            limit=TextLimit.of(conn), unread=unread, part=part,
+        )
 
-    return records
-
-
-# =============================================================================
-# Modern LocalStorage Parser (Firefox 67+)
-# =============================================================================
 
 def parse_modern_localstorage(
     sqlite_path: Path,
     loc: Dict,
     run_id: str,
-    evidence_id: int,
     excerpt_size: int,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
-    on_error: Optional[Callable[[str, str], Any]] = None,
-) -> List[Dict]:
+    unread: Optional[UnreadParts] = None,
+    callbacks: Any = None,
+) -> Iterator[Tuple[Dict[str, Any], str]]:
     """
     Parse modern Firefox LocalStorage (data.sqlite).
 
-    Firefox 67+ stores LocalStorage per-origin at:
-    storage/default/{origin}/ls/data.sqlite
+    Since version 68 Firefox stores Local Storage per origin at
+    storage/default/{origin}/ls/data.sqlite, one row per key. A value is
+    stored as UTF-8, or as UTF-16 when it holds half a surrogate pair, and
+    compressed when that makes it shorter (dom/localstorage/LSValue.cpp).
+    Up to version 4 of the database (Firefox 68 to about 95) the columns have
+    other names, every value is UTF-8, and a compressed one has the type TEXT;
+    the upgrade to version 5 keeps that type.
 
-    Schema:
-    - database: origin, usage, last_vacuum_time, last_analyze_time, last_vacuum_size
-    - data: key, utf16_length, conversion_type, compression_type, last_access_time, value
-
-    Args:
-        sqlite_path: Path to extracted SQLite file
-        loc: Location metadata dict
-        run_id: Extraction run ID
-        evidence_id: Evidence ID
-        excerpt_size: Max value excerpt size
-        warning_collector: Optional warning collector
-        on_error: Optional ``callbacks.on_error``; told when the file cannot
-            be read (what was read before the error is returned)
-
-    Returns:
-        List of parsed storage records
+    Args, Yields, Raises: As ``parse_webappsstore``, for the table data. A
+        value that cannot be decompressed is None in its record, with a note.
     """
-    records = []
-    browser = loc.get("browser", "firefox")
-    profile = loc.get("profile")
-    origin = loc.get("origin", "")
     source_file = loc.get("logical_path", str(sqlite_path))
-    partition_index = loc.get("partition_index")
+    part = "Local Storage"
+    found_compression_types: Set[Any] = set()
+    found_conversion_types: Set[Any] = set()
 
-    user_context_id = container_of_storage_path(source_file)
+    with open_copy(sqlite_path, callbacks) as conn:
+        warn_unknown_schema(
+            warning_collector, conn, source_file, "local_storage",
+            known_tables=KNOWN_MODERN_LS_TABLES, patterns=MODERN_LS_TABLE_PATTERNS,
+            known_columns={"data": KNOWN_MODERN_LS_DATA_COLUMNS},
+        )
+        require_tables(conn, "data")
+        common = {
+            **_local_storage_record(loc, run_id, source_file),
+            "origin": loc.get("origin") or _origin_of_data_file(conn, unread),
+            "user_context_id": container_of_storage_path(source_file),
+        }
+        encoding = text_encoding(conn)
+        limit = TextLimit.of(conn)
+        # Apart: values beyond the limit must not cost the rows after them
+        origins = TextLimit.of(conn)
+        columns = table_columns(conn, "data")
 
-    # Track found compression/conversion types for warnings
-    found_compression_types: Set[int] = set()
-    found_conversion_types: Set[int] = set()
+        def record(row: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
+            # The origin of the file is in every one of its rows
+            origins.take_size(len(common["origin"]))
+            stored = row["value"] or b""
+            compression = conversion = 0
+            value: Optional[str] = None
+            try:
+                compression = _type_of_value(row, "compression_type")
+                conversion = _type_of_value(row, "conversion_type")
+                for found, number in (found_compression_types, compression), (found_conversion_types, conversion):
+                    if len(found) < _MAX_TYPES:
+                        found.add(number)
+                if compression not in COMPRESSION_TYPES:
+                    raise ValueError(f"the compression type {compression} of a value is not known")
+                if conversion not in CONVERSION_TYPES:
+                    raise ValueError(f"the conversion type {conversion} of a value is not known")
+                data = decompress(stored, limit) if compression == COMPRESSION_SNAPPY else stored
+            except ValueError as error:
+                value_not_read(error, part, unread)
+                notes = [f"compression={compression}"] if compression else []
+                how = ", Snappy" if compression == COMPRESSION_SNAPPY else ""
+                notes.append(f"value not read ({len(stored)} bytes stored{how})")
+            else:
+                notes = [f"compression={compression}"] if compression else []
+                # A text that is not compressed is in the encoding of the database
+                as_text = row["value_kind"] != "blob" and compression != COMPRESSION_SNAPPY
+                value = _decoded(
+                    data, encoding if as_text else "UTF-8" if conversion == CONVERSION_UTF8 else "UTF-16le",
+                    part, unread,
+                )
+            length = row["utf16_length"]
+            if length is None and value is not None:
+                length = len(value.encode("utf-16-le", "surrogatepass")) // 2
+            return bindable_record({
+                **common,
+                "key": row["key"] or "",
+                "value": None if value is None else value[:excerpt_size],
+                "value_type": None if value is None else classify_value_type(value),
+                # In UTF-16, as a web page has it
+                "value_size": None if length is None else length * 2,
+                "notes": "; ".join(notes) or None,
+            }), value or ""
 
-    try:
-        conn = open_copy_readonly(sqlite_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-
-        # Schema warnings: discover unknown tables
-        if warning_collector:
-            from extractors._shared.extraction_warnings import discover_unknown_tables
-
-            unknown_tables = discover_unknown_tables(
-                conn, KNOWN_MODERN_LS_TABLES, MODERN_LS_TABLE_PATTERNS
+        names = column_list(
+            columns, ("utf16_length", "compression_type"),
+            older={"utf16_length": ("utf16Length",), "compression_type": ("compressed",)},
+        )
+        conversion_type = "conversion_type" if "conversion_type" in columns else f"{CONVERSION_UTF8} AS conversion_type"
+        try:
+            yield from read_rows(
+                conn,
+                f"SELECT key, CAST(value AS BLOB) AS value, typeof(value) AS value_kind, {names}, {conversion_type}"
+                " FROM data",
+                "data",
+                record,
+                texts=("key",), side_numbers=("utf16_length",),
+                limit=limit, unread=unread, part=part,
             )
-            for table_info in unknown_tables:
-                warning_collector.add_unknown_table(
-                    table_name=table_info["name"],
-                    columns=table_info["columns"],
-                    source_file=source_file,
-                    artifact_type="local_storage",
+        finally:
+            for known, found, name in (
+                (COMPRESSION_TYPES, found_compression_types, "COMPRESSION_TYPE"),
+                (CONVERSION_TYPES, found_conversion_types, "CONVERSION_TYPE"),
+            ):
+                track_unknown_values(
+                    known, found, warning_collector=warning_collector, value_name=name,
+                    source_file=source_file, artifact_type="local_storage",
                 )
 
-        # Try to get origin from database table if not already set
-        if not origin:
-            try:
-                cursor.execute("SELECT origin FROM database LIMIT 1")
-                db_row = cursor.fetchone()
-                if db_row and db_row["origin"]:
-                    origin = db_row["origin"]
-            except Exception:
-                pass
 
-        # Check if data table exists
-        if not table_exists(conn, "data"):
-            LOGGER.warning("Modern LS file missing 'data' table: %s", sqlite_path)
-            conn.close()
-            return records
+def _type_of_value(row: Dict[str, Any], column: str) -> int:
+    value = row[column]
+    if value is not None and not isinstance(value, int):
+        raise ValueError(f"{column} is {type(value).__name__}, not a number")
+    return value or 0
 
-        # Discover unknown columns
-        discover_and_warn_unknown_columns(
-            conn, "data", KNOWN_MODERN_LS_DATA_COLUMNS,
-            source_file, "local_storage", warning_collector
+
+def _origin_of_data_file(conn: sqlite3.Connection, unread: Optional[UnreadParts]) -> str:
+    """The origin a data.sqlite gives itself, for one whose folder gives none."""
+    def rows() -> Iterator[str]:
+        require_tables(conn, "database")
+        yield from read_rows(
+            conn, "SELECT origin FROM database LIMIT 1", "database",
+            lambda row: row["origin"] or "", texts=("origin",), unread=unread, part="origin",
         )
 
-        cursor.execute("""
-            SELECT key, value, utf16_length, conversion_type, compression_type, last_access_time
-            FROM data
-        """)
-
-        for row in cursor:
-            key = row["key"] or ""
-            raw_value = row["value"]
-            utf16_length = row["utf16_length"] or 0
-            conversion_type = row["conversion_type"] or 0
-            compression_type = row["compression_type"] or 0
-            last_access_time = row["last_access_time"] or 0
-
-            # Track for warnings
-            found_compression_types.add(compression_type)
-            found_conversion_types.add(conversion_type)
-
-            # Decompress value if needed
-            value = decompress_modern_ls_value(raw_value, compression_type, conversion_type)
-
-            # Convert timestamp
-            last_access_utc = firefox_timestamp_to_utc(last_access_time)
-
-            # Truncate for excerpt
-            if len(value) > excerpt_size:
-                value = value[:excerpt_size]
-
-            records.append({
-                "run_id": run_id,
-                "browser": browser,
-                "profile": profile,
-                "origin": origin,
-                "key": key,
-                "value": value,
-                "value_type": classify_value_type(value),
-                "value_size": utf16_length * 2 if conversion_type == 1 else len(value.encode('utf-8', errors='replace')),
-                "source_path": source_file,
-                "partition_index": partition_index,
-                "last_access_utc": last_access_utc,
-                "user_context_id": user_context_id,
-                "notes": f"compression={compression_type}" if compression_type else None,
-            })
-
-        conn.close()
-
-        # Warn about unknown compression/conversion types
-        track_and_warn_unknown_values(
-            COMPRESSION_TYPES, found_compression_types,
-            "COMPRESSION_TYPE", source_file, "local_storage", warning_collector
-        )
-        track_and_warn_unknown_values(
-            CONVERSION_TYPES, found_conversion_types,
-            "CONVERSION_TYPE", source_file, "local_storage", warning_collector
-        )
-
-    except Exception as e:
-        LOGGER.warning("Failed to parse modern LocalStorage: %s", e, exc_info=True)
-        if warning_collector:
-            warning_collector.add_file_corrupt(
-                filename=str(sqlite_path),
-                error=str(e),
-                artifact_type="local_storage",
-            )
-        if on_error:
-            on_error(f"Could not read {loc.get('logical_path') or sqlite_path.name}", str(e))
-
-    return records
+    return next(iter(read_all(rows(), "origin", unread)), "")
 
 
 # =============================================================================
 # IndexedDB Parser
 # =============================================================================
 
-def bindable_entries(entries: List[Dict]) -> List[Dict]:
-    """Entries with every value storable in SQLite (see bindable_record)."""
-    return [bindable_record(entry) for entry in entries]
+_DATABASE_DETAILS = "details of the database"
+_STORE_NAMES = "names of the object stores"
+_OBJECT_DATA = "object data"
+
+
+class IndexedDBFile(NamedTuple):
+    """What a file of IndexedDB holds beside the rows of its indexes."""
+
+    # The columns of indexeddb_databases. ``origin`` is the origin of the
+    # file's folder, else the origin in its ``database`` table
+    record: Dict[str, Any]
+    # For indexeddb_entries
+    entries: List[Dict[str, Any]]
+    # Id -> name of the object stores, as ``read_index_entries`` takes them
+    stores: Dict[str, str]
+    # The rows of its table ``database`` that were read: 1, or 0
+    details: int
 
 
 def parse_indexeddb_sqlite(
     sqlite_path: Path,
     loc: Dict,
     run_id: str,
-    evidence_id: int,
     excerpt_size: int,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
-    on_error: Optional[Callable[[str, str], Any]] = None,
-) -> List[Tuple[Dict, List[Dict]]]:
+    unread: Optional[UnreadParts] = None,
+    callbacks: Any = None,
+) -> IndexedDBFile:
     """
     Parse Firefox IndexedDB SQLite file with proper metadata tables.
 
-    Firefox IndexedDB schema (idb/*.sqlite):
-    - database: id, name, origin, version, last_modified, etc.
+    Firefox IndexedDB schema (idb/*.sqlite, dom/indexedDB/DBSchema.cpp):
+    - database: name, origin, version, etc.
     - object_store: id, name, key_path, auto_increment
     - object_data: object_store_id, key, data
     - index_data, unique_index_data: read by ``read_index_entries``
+
+    The three tables are independent of each other: one that cannot be read
+    is reported and costs the others nothing.
 
     Args:
         sqlite_path: Path to extracted SQLite file
         loc: Location metadata dict
         run_id: Extraction run ID
-        evidence_id: Evidence ID
         excerpt_size: Max value excerpt size
         warning_collector: Optional warning collector
-        on_error: Optional ``callbacks.on_error``; told when the file cannot
-            be read (what was read before the error is returned)
+        unread: Takes the parts and rows that could not be read (#233).
+            Without it they raise ``PartNotRead``.
+        callbacks: Of the run; its log says when the copy was read with an
+            open transaction rolled back
 
-    Returns:
-        List of (db_record, entries_list) tuples. The keys of db_record are
-        columns of indexeddb_databases; ``origin`` is the origin of the
-        file's folder, else the origin in its ``database`` table.
+    Raises:
+        PartNotRead: The file could not be opened, or has none of the three
+            tables
     """
-    results = []
-    browser = loc.get("browser", "firefox")
-    profile = loc.get("profile")
-    origin = loc.get("origin", "")
     source_file = loc.get("logical_path", str(sqlite_path))
-    partition_index = loc.get("partition_index")
 
-    try:
-        conn = open_copy_readonly(sqlite_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
+    with open_copy(sqlite_path, callbacks) as conn:
+        warn_unknown_schema(
+            warning_collector, conn, source_file, "indexeddb",
+            known_tables=KNOWN_INDEXEDDB_TABLES, patterns=INDEXEDDB_TABLE_PATTERNS,
+            known_columns={
+                "object_data": KNOWN_INDEXEDDB_OBJECT_DATA_COLUMNS,
+                **{table: KNOWN_INDEXEDDB_INDEX_DATA_COLUMNS for table in INDEXEDDB_INDEX_TABLES},
+            },
+        )
+        old_tables = _old_object_tables(conn, unread)
+        if not (has_table(conn, "object_data") or old_tables or has_table(conn, "database") or has_table(conn, "object_store")):
+            raise PartNotRead("the file has none of the tables of IndexedDB")
 
-        # Get table list
-        tables = get_all_tables(conn)
+        details = read_all(_database_details(conn, unread), _DATABASE_DETAILS, unread)
+        name, version, own_origin = details[0] if details else (None, None, None)
+        stores = _store_names(conn, unread)
+        entries = read_all(
+            _object_entries(conn, run_id, excerpt_size, stores, old_tables, unread), _OBJECT_DATA, unread
+        )
 
-        # Schema warnings: discover unknown tables
-        if warning_collector:
-            from extractors._shared.extraction_warnings import discover_unknown_tables
+    store_names = [store for store in stores.values() if store] if stores else old_tables
+    record = bindable_record({
+        "run_id": run_id,
+        "browser": loc.get("browser", "firefox"),
+        "profile": loc.get("profile"),
+        # From the folder of the file (storage/default/<origin>/idb/), else
+        # as the file's own database table gives it (#139)
+        "origin": loc.get("origin") or own_origin or "",
+        # The name of the file is all there is of a database without its own
+        "database_name": name or PurePosixPath(source_file).stem,
+        "database_version": version,
+        "object_stores": json.dumps(store_names, ensure_ascii=False) if store_names else None,
+        "total_entries": len(entries),
+        "source_path": source_file,
+        "partition_index": loc.get("partition_index"),
+        "user_context_id": container_of_storage_path(source_file),
+        "fs_type": loc.get("fs_type"),
+        "logical_path": loc.get("logical_path"),
+        "forensic_path": loc.get("forensic_path"),
+    })
+    return IndexedDBFile(record, entries, stores, len(details))
 
-            unknown_tables = discover_unknown_tables(
-                conn, KNOWN_INDEXEDDB_TABLES, INDEXEDDB_TABLE_PATTERNS
-            )
-            for table_info in unknown_tables:
-                warning_collector.add_unknown_table(
-                    table_name=table_info["name"],
-                    columns=table_info["columns"],
-                    source_file=source_file,
-                    artifact_type="indexeddb",
-                )
 
-        # Discover unknown columns in known tables
-        if "object_data" in tables:
-            discover_and_warn_unknown_columns(
-                conn, "object_data", KNOWN_INDEXEDDB_OBJECT_DATA_COLUMNS,
-                source_file, "indexeddb", warning_collector
-            )
-        for index_table in INDEXEDDB_INDEX_TABLES:
-            if index_table in tables:
-                discover_and_warn_unknown_columns(
-                    conn, index_table, KNOWN_INDEXEDDB_INDEX_DATA_COLUMNS,
-                    source_file, "indexeddb", warning_collector
-                )
+def _database_details(
+    conn: sqlite3.Connection, unread: Optional[UnreadParts]
+) -> Iterator[Tuple[Optional[str], Any, Optional[str]]]:
+    """Name, version and origin of the database; Firefox writes one row."""
+    require_tables(conn, "database")
+    columns = column_list(table_columns(conn, "database"), ("name", "version", "origin"))
+    yield from read_rows(
+        conn, f"SELECT {columns} FROM database LIMIT 1", "database",
+        lambda row: (row["name"], row["version"], row["origin"]),
+        side_texts=("name", "origin"), side_numbers=("version",),
+        unread=unread, part=_DATABASE_DETAILS,
+    )
 
-        # Try to get real database metadata from 'database' table
-        db_name = sqlite_path.stem
-        db_version = None
-        db_origin = None
-        if "database" in tables:
-            try:
-                cursor.execute("SELECT * FROM database LIMIT 1")
-                db_row = cursor.fetchone()
-                if db_row:
-                    columns = db_row.keys()
-                    if "name" in columns:
-                        db_name = db_row["name"] or db_name
-                    if "version" in columns:
-                        db_version = db_row["version"]
-                    if "origin" in columns:
-                        db_origin = db_row["origin"]
-            except Exception:
-                pass
 
-        # Get real object store names from 'object_store' table
-        object_store_map = {}  # id -> name
-        if "object_store" in tables:
-            try:
-                cursor.execute("SELECT id, name FROM object_store")
-                for row in cursor:
-                    object_store_map[row["id"]] = row["name"]
-            except Exception:
-                pass
+def _store_names(conn: sqlite3.Connection, unread: Optional[UnreadParts]) -> Dict[str, str]:
+    """Id -> name of the object stores."""
+    def rows() -> Iterator[Tuple[str, str]]:
+        require_tables(conn, "object_store")
+        yield from read_rows(
+            conn, "SELECT id, name FROM object_store", "object_store",
+            lambda row: (id_key(row["id"]), row["name"] or ""), texts=("name",),
+            limit=TextLimit.of(conn), unread=unread, part=_STORE_NAMES,
+        )
 
-        # Origin from the folder of the file (storage/default/<origin>/idb/),
-        # else as the file's own database table gives it (#139)
-        if not origin and db_origin:
-            origin = str(db_origin)
+    return dict(read_all(rows(), _STORE_NAMES, unread))
 
-        if object_store_map:
-            store_names = [str(name) for name in object_store_map.values() if name]
+
+def _old_object_tables(conn: sqlite3.Connection, unread: Optional[UnreadParts]) -> List[str]:
+    """Tables ``object_data_*``, one per object store: read in a file whose
+    ``object_data`` is not there or gives no row."""
+    return read_all(
+        read_rows(
+            conn,
+            r"SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'object\_data\_%' ESCAPE '\' ",
+            "sqlite_master", lambda row: row["name"], texts=("name",), unread=unread, part=_OBJECT_DATA,
+        ),
+        _OBJECT_DATA, unread,
+    )
+
+
+def _object_entries(
+    conn: sqlite3.Connection,
+    run_id: str,
+    excerpt_size: int,
+    stores: Dict[str, str],
+    old_tables: List[str],
+    unread: Optional[UnreadParts],
+) -> Iterator[Dict[str, Any]]:
+    """The records of the object stores."""
+    limit = TextLimit.of(conn)
+    names = TextLimit.of(conn)
+
+    def entry(row: Dict[str, Any], store: str, **more: Any) -> Dict[str, Any]:
+        # The name of the store is in every one of its rows
+        names.take_size(len(store))
+        key, data = row["key"], row["data"]
+        # Data is typically BLOB, convert to string excerpt
+        if isinstance(data, bytes):
+            value = data[:excerpt_size].decode("utf-8", errors="replace")
         else:
-            store_names = [t for t in tables if t.startswith("object_data_")]
-
-        db_record = {
+            value = str(data) if data else ""
+        return bindable_record({
             "run_id": run_id,
-            "browser": browser,
-            "profile": profile,
-            "origin": origin or "",
-            "database_name": db_name,
-            "database_version": db_version,
-            "object_stores": json.dumps(store_names, ensure_ascii=False) if store_names else None,
-            "total_entries": 0,
-            "source_path": source_file,
-            "partition_index": partition_index,
-            "user_context_id": container_of_storage_path(source_file),
-            "fs_type": loc.get("fs_type"),
-            "logical_path": loc.get("logical_path"),
-            "forensic_path": loc.get("forensic_path"),
-        }
+            "object_store": store,
+            "key": str(key) if key else "",
+            "value": value[:excerpt_size],
+            "value_type": classify_value_type(value),
+            "value_size": len(value.encode("utf-8", errors="replace")),
+            **more,
+        })
 
-        entries = []
-
-        # Parse object_data table (modern schema with object_store_id)
-        if "object_data" in tables:
-            try:
-                cursor.execute("SELECT object_store_id, key, data FROM object_data")
-                for row in cursor:
-                    store_id = row["object_store_id"]
-                    store_name = object_store_map.get(store_id, f"object_store_{store_id}")
-                    key = row["key"]
-                    data = row["data"]
-
-                    # Data is typically BLOB, convert to string excerpt
-                    if isinstance(data, bytes):
-                        value_str = data[:excerpt_size].decode('utf-8', errors='replace')
-                    else:
-                        value_str = str(data) if data else ""
-
-                    entry_record = {
-                        "run_id": run_id,
-                        "object_store": store_name,
-                        "key": str(key) if key else "",
-                        "value": value_str[:excerpt_size] if len(value_str) > excerpt_size else value_str,
-                        "value_type": classify_value_type(value_str),
-                        "value_size": len(value_str.encode('utf-8', errors='replace')),
-                        "source": "object_data",
-                    }
-                    entries.append(entry_record)
-            except Exception as e:
-                LOGGER.debug("Failed to parse object_data table: %s", e)
-
-        # Fallback: Parse old-style object_data_* tables (if no modern tables)
-        if not entries:
-            for table in tables:
-                if table.startswith("object_data"):
-                    try:
-                        cursor.execute(f"SELECT key, data FROM {table}")
-                        for row in cursor:
-                            key = row["key"]
-                            data = row["data"]
-
-                            if isinstance(data, bytes):
-                                value_str = data[:excerpt_size].decode('utf-8', errors='replace')
-                            else:
-                                value_str = str(data) if data else ""
-
-                            entry_record = {
-                                "run_id": run_id,
-                                "object_store": table,
-                                "key": str(key) if key else "",
-                                "value": value_str[:excerpt_size] if len(value_str) > excerpt_size else value_str,
-                                "value_type": classify_value_type(value_str),
-                                "value_size": len(value_str.encode('utf-8', errors='replace')),
-                                "source": "legacy_table",
-                                "notes": "source=legacy_table",
-                            }
-                            entries.append(entry_record)
-                    except Exception as e:
-                        LOGGER.debug("Failed to parse table %s: %s", table, e)
-
-        db_record["total_entries"] = len(entries)
-        results.append((db_record, bindable_entries(entries)))
-        conn.close()
-
-    except Exception as e:
-        LOGGER.warning("Failed to parse IndexedDB: %s", e)
-        if warning_collector:
-            warning_collector.add_file_corrupt(
-                filename=str(sqlite_path),
-                error=str(e),
-                artifact_type="indexeddb",
+    if not old_tables or has_table(conn, "object_data"):
+        found = False
+        try:
+            require_tables(conn, "object_data")
+            for record in read_rows(
+                conn, "SELECT object_store_id, key, data FROM object_data", "object_data",
+                lambda row: entry(
+                    row, stores.get(id_key(row["object_store_id"])) or f"object_store_{row['object_store_id']}"
+                ),
+                limit=limit, unread=unread, part=_OBJECT_DATA,
+            ):
+                found = True
+                yield record
+        except PartNotRead as error:
+            if unread is None:
+                raise
+            unread.add(_OBJECT_DATA, error)
+        if found:
+            return
+    for table in old_tables:
+        quoted = '"' + table.replace('"', '""') + '"'
+        try:
+            yield from read_rows(
+                conn, f"SELECT key, data FROM {quoted}", table,
+                lambda row, table=table: entry(row, table, notes="source=legacy_table"),
+                limit=limit, unread=unread, part=_OBJECT_DATA,
             )
-        if on_error:
-            on_error(f"Could not read {source_file}", str(e))
-
-    return results
+        except PartNotRead as error:
+            if unread is None:
+                raise
+            unread.add(table, error)
 
 
 # Index rows handed over at once: a database can have several for each record
@@ -814,6 +622,7 @@ def read_index_entries(
     run_id: str,
     excerpt_size: int,
     unread: UnreadParts,
+    stores: Optional[Dict[str, str]] = None,
 ) -> Iterator[List[Dict]]:
     """
     The index rows of a Firefox IndexedDB file, in batches of entries for
@@ -835,25 +644,23 @@ def read_index_entries(
         run_id: Extraction run ID
         excerpt_size: Bytes or characters of a key and of a value that are kept
         unread: Takes the rows, tables and names that could not be read
+        stores: Names of the object stores as ``parse_indexeddb_sqlite`` read
+            them (and reported what it could not read); None: read them here
     """
     try:
         with open_copy(sqlite_path) as conn:
-            names: Dict[Any, str] = {}
-            try:
-                names = _index_names(conn, unread)
-            except PartNotRead as error:
-                unread.add("names of the indexes", error)
+            limit = TextLimit.of(conn)
+            names = _index_names(conn, _store_names(conn, unread) if stores is None else stores, unread)
             for table in INDEXEDDB_INDEX_TABLES:
                 batch: List[Dict] = []
                 try:
-                    if not has_table(conn, table):
-                        continue
+                    require_tables(conn, table)
                     for entry in read_rows(
                         conn, f"SELECT index_id, value, object_data_key FROM {table}", table,
                         lambda row, notes=f"source={table}": _index_entry(
                             row, names, run_id, excerpt_size, f"{notes}; {INDEX_ENCODING_NOTE}"
                         ),
-                        unread=unread, part=table,
+                        limit=limit, unread=unread, part=table,
                     ):
                         batch.append(entry)
                         if len(batch) >= INDEX_ROWS_PER_BATCH:
@@ -868,7 +675,7 @@ def read_index_entries(
 
 
 def _index_entry(
-    row: Dict[str, Any], names: Dict[Any, str], run_id: str, excerpt_size: int, notes: str
+    row: Dict[str, Any], names: Dict[str, str], run_id: str, excerpt_size: int, notes: str
 ) -> Dict[str, Any]:
     """The entry of a row of ``index_data`` or ``unique_index_data``."""
     index_id, value, object_key = row["index_id"], row["value"], row["object_data_key"]
@@ -878,7 +685,7 @@ def _index_entry(
     text = _stored_text(value, excerpt_size)
     return bindable_record({
         "run_id": run_id,
-        "object_store": names.get(index_id) or f"index_{_cut_name(index_id)}",
+        "object_store": names.get(id_key(index_id)) or f"index_{_cut_name(index_id)}",
         "key": _stored_text(object_key, excerpt_size),
         "value": text,
         "value_type": "blob" if is_blob else classify_value_type(text),
@@ -887,33 +694,23 @@ def _index_entry(
     })
 
 
-def _index_names(conn: sqlite3.Connection, unread: UnreadParts) -> Dict[Any, str]:
+def _index_names(conn: sqlite3.Connection, stores: Dict[str, str], unread: UnreadParts) -> Dict[str, str]:
     """Id of an index -> its object store and its name, as one text."""
-    if not has_table(conn, "object_store_index"):
-        return {}
-    stores: Dict[Any, Any] = {}
-    if has_table(conn, "object_store"):
-        stores = dict(read_all(
-            read_rows(
-                conn, "SELECT id, name FROM object_store", "object_store",
-                lambda row: (row["id"], row["name"]), texts=("name",),
-                unread=unread, part="names of the object stores",
-            ),
-            "names of the object stores", unread,
-        ))
+    part = "names of the indexes"
 
-    def index_name(row: Dict[str, Any]) -> Tuple[Any, str]:
+    def index_name(row: Dict[str, Any]) -> Tuple[str, str]:
         store_id = row["object_store_id"]
-        store = stores.get(store_id) or f"object_store_{store_id}"
-        return row["id"], f"{_cut_name(store)} (index {_cut_name(row['name'])})"
+        store = stores.get(id_key(store_id)) or f"object_store_{store_id}"
+        return id_key(row["id"]), f"{_cut_name(store)} (index {_cut_name(row['name'])})"
 
-    return dict(read_all(
-        read_rows(
+    def rows() -> Iterator[Tuple[str, str]]:
+        require_tables(conn, "object_store_index")
+        yield from read_rows(
             conn, "SELECT id, object_store_id, name FROM object_store_index", "object_store_index",
-            index_name, texts=("name",), unread=unread, part="names of the indexes",
-        ),
-        "names of the indexes", unread,
-    ))
+            index_name, texts=("name",), unread=unread, part=part,
+        )
+
+    return dict(read_all(rows(), part, unread))
 
 
 def _cut_name(name: Any) -> str:

@@ -21,6 +21,8 @@ from app.common.screen_fit import limit_to_screen
 from app.common.web_links import connect_open_url_button
 from app.common.widgets import add_dialog_body
 
+from .storage_keys_model import unread_value_note
+
 
 class StoredSiteDetailsDialog(QDialog):
     """Dialog showing storage summary and key previews for a site.
@@ -274,9 +276,10 @@ class StoredSiteDetailsDialog(QDialog):
 
         for i, row in enumerate(rows):
             key = row.get("key") or ""
-            value = row.get("value") or ""
+            not_read = unread_value_note(row)
+            value = row.get("value") or not_read
             value_type = row.get("value_type") or ""
-            value_size = row.get("value_size") or len(value)
+            value_size = row.get("value_size") or ("" if not_read else len(value))
 
             # Truncate value for display
             display_value = value[:100] + "..." if len(value) > 100 else value

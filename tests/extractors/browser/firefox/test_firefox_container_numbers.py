@@ -74,14 +74,14 @@ def test_site_data_has_the_number_of_its_container(tmp_path, monkeypatch):
     with sqlite3.connect(tmp_path / "webappsstore.sqlite") as conn:
         conn.execute("UPDATE webappsstore2 SET originAttributes = '^userContextId=5' WHERE key = 'k2'")
     conn.close()
-    old = parse_webappsstore(tmp_path / "webappsstore.sqlite", _location("webappsstore.sqlite"), "run", 1, 100)
-    assert {row["key"]: row["user_context_id"] for row in old} == {"k1": 0, "k2": 5}
+    old = parse_webappsstore(tmp_path / "webappsstore.sqlite", _location("webappsstore.sqlite"), "run", 100)
+    assert {row["key"]: row["user_context_id"] for row, _value in old} == {"k1": 0, "k2": 5}
 
     folder = "storage/default/https+++a.example^userContextId=2"
-    new = parse_modern_localstorage(tmp_path / "data.sqlite", _location(f"{folder}/ls/data.sqlite"), "run", 1, 100)
-    assert {row["user_context_id"] for row in new} == {2}
-    databases = parse_indexeddb_sqlite(tmp_path / "idb.sqlite", _location(f"{folder}/idb/1.sqlite"), "run", 1, 100)
-    assert [database["user_context_id"] for database, _entries in databases] == [2]
+    new = parse_modern_localstorage(tmp_path / "data.sqlite", _location(f"{folder}/ls/data.sqlite"), "run", 100)
+    assert {row["user_context_id"] for row, _value in new} == {2}
+    database = parse_indexeddb_sqlite(tmp_path / "idb.sqlite", _location(f"{folder}/idb/1.sqlite"), "run", 100)
+    assert database.record["user_context_id"] == 2
 
 
 def test_old_webappsstore_without_origin_attributes(tmp_path):
@@ -89,5 +89,5 @@ def test_old_webappsstore_without_origin_attributes(tmp_path):
         conn.execute("CREATE TABLE webappsstore2 (scope TEXT, key TEXT, value TEXT, secure INTEGER, owner TEXT)")
         conn.execute("INSERT INTO webappsstore2 VALUES ('moc.elpmaxe.:https:443', 'k', 'v', 0, '')")
     conn.close()
-    [row] = parse_webappsstore(tmp_path / "old.sqlite", _location("webappsstore.sqlite"), "run", 1, 100)
+    [(row, _value)] = parse_webappsstore(tmp_path / "old.sqlite", _location("webappsstore.sqlite"), "run", 100)
     assert row["user_context_id"] is None

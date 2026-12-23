@@ -15,6 +15,8 @@ from app.common.gui_text import PlainLabel, RichLabel, markup, shown_text
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
 
+from .storage_keys_model import unread_value_note
+
 
 class StorageKeyDetailsDialog(QDialog):
     """Dialog showing full details for a storage key-value pair."""
@@ -82,11 +84,18 @@ class StorageKeyDetailsDialog(QDialog):
 
         # Value size
         value = self.row_data.get("value") or ""
+        not_read = unread_value_note(self.row_data)
         value_size = self.row_data.get("value_size") or len(value)
-        form.addRow("Value Size:", PlainLabel(f"{value_size:,} bytes"))
+        size_known = value_size or not not_read
+        form.addRow("Value Size:", PlainLabel(f"{value_size:,} bytes" if size_known else "not known"))
 
-        value_type = self.row_data.get("value_type") or "string"
+        value_type = self.row_data.get("value_type") or ("not read" if not_read else "string")
         form.addRow("Value Type:", PlainLabel(value_type))
+        notes = self.row_data.get("notes")
+        if notes:
+            notes_label = PlainLabel(notes)
+            notes_label.setWordWrap(True)
+            form.addRow("Notes:", notes_label)
 
         form.addRow("", PlainLabel(""))  # Spacer
 

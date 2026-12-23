@@ -69,6 +69,10 @@ KNOWN_MODERN_LS_DATA_COLUMNS: Set[str] = {
     "compression_type",
     "last_access_time",
     "value",
+    # Firefox 68 to about 95 (version 4 of the database)
+    "utf16Length",
+    "compressed",
+    "lastAccessTime",
 }
 
 # Combined for quick lookup
@@ -153,15 +157,17 @@ INDEXEDDB_TABLE_PATTERNS = ["object", "index", "database", "store", "data"]
 # =============================================================================
 
 # LSValue::CompressionType enum from Firefox source
+COMPRESSION_SNAPPY = 1
 COMPRESSION_TYPES: Dict[int, str] = {
     0: "UNCOMPRESSED",
-    1: "SNAPPY",
+    COMPRESSION_SNAPPY: "SNAPPY",
 }
 
 # LSValue::ConversionType enum from Firefox source
+CONVERSION_UTF8 = 1
 CONVERSION_TYPES: Dict[int, str] = {
-    0: "UTF16_UTF16",  # No conversion
-    1: "UTF16_UTF8",   # Converted from UTF16 to UTF8
+    0: "UTF16_UTF16",  # No conversion: a text with half a surrogate pair
+    CONVERSION_UTF8: "UTF16_UTF8",   # Converted from UTF16 to UTF8
 }
 
 

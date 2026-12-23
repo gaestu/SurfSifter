@@ -22,7 +22,9 @@ Architecture:
 - _discovery.py: Multi-partition discovery using file_list
 - _parsers.py: SQLite parsing with schema warnings
 - _schemas.py: Known tables, columns, and enums
+- _snappy.py: Decompression of Local Storage values
 - analyzer.py: Deep value analysis for forensic artifacts
+- _value_search.py: Runs the analysis over the values of a file and writes the finds
 
 Complete refactor - split into modules, multi-partition discovery,
         schema warnings, removed URL/email deduplication, removed IndexedDB limit
@@ -33,9 +35,11 @@ Modern LocalStorage support, Snappy decompression
 from __future__ import annotations
 
 import json
+from collections import Counter
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
-from typing import Dict, Any, Optional, List, TYPE_CHECKING
+from typing import Dict, Any, Iterator, List, Optional
 
 from PySide6.QtWidgets import QWidget
 
@@ -43,6 +47,7 @@ from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.sqlite_companions import companion_stored_paths
 from ...._shared.extracted_paths import (
+    inventory_path,
     missing_files,
     report_missing_files,
     resolve_stored_path,
@@ -68,16 +73,16 @@ from ._parsers import (
     parse_indexeddb_sqlite,
     read_index_entries,
 )
+from ._value_search import ValueSearch
+from .analyzer import StorageValueAnalyzer
 
+from core.database.helpers.sql_utils import bindable_value
 from core.logging import get_logger
 from core.output_paths import OutputNames
 from core.statistics_collector import StatisticsCollector
 from ...._shared.recorded_options import log_recorded_options
 from ...._shared.run_id import run_id_for
-from ...._shared.unread_parts import UnreadParts
-
-if TYPE_CHECKING:
-    from extractors._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.unread_parts import PartNotRead, UnreadParts, read_all
 
 LOGGER = get_logger("extractors.browser.firefox.storage")
 
@@ -90,6 +95,9 @@ EXTRACT_URLS = True
 EXTRACT_EMAILS = True
 DETECT_TOKENS = True
 EXTRACT_IDENTIFIERS = True
+
+# Rows of Local Storage written at once
+ROWS_PER_BATCH = 10_000
 
 
 class FirefoxStorageExtractor(BaseExtractor):
@@ -105,6 +113,7 @@ class FirefoxStorageExtractor(BaseExtractor):
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
     ingestion_tables = (
+        "browser_cache_inventory",
         "emails",
         "indexeddb_databases",
         "indexeddb_entries",
@@ -116,6 +125,21 @@ class FirefoxStorageExtractor(BaseExtractor):
     )
     # The names it writes into discovered_by
     ingestion_discovered_by = ("firefox_browser_storage", "firefox_storage", "firefox_storage_indexeddb")
+    # What versions up to v0.5.1-beta stored otherwise (#233): a compressed
+    # value as a placeholder and half a surrogate pair as U+FFFD; the time of a
+    # find, any of several; the type, the hash and the claims of a token from its
+    # first 4096 characters; the name of a database without one, from its copy.
+    # ``is_expired`` changes between two ingestions
+    ingestion_not_compared = {
+        "local_storage": ("value", "value_type", "value_size", "notes"),
+        "urls": ("first_seen_utc", "last_seen_utc"),
+        "storage_identifiers": ("first_seen_utc", "last_seen_utc"),
+        "storage_tokens": (
+            "token_type", "risk_level", "token_hash", "issuer", "subject", "audience", "associated_email",
+            "associated_user_id", "issued_at_utc", "expires_at_utc", "is_expired", "notes",
+        ),
+        "indexeddb_databases": ("database_name",),
+    }
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -287,6 +311,7 @@ class FirefoxStorageExtractor(BaseExtractor):
                                 LOGGER.error(error_msg, exc_info=True)
                                 manifest_data["notes"].append(error_msg)
                                 manifest_data["status"] = "partial"
+                                callbacks.on_error(f"Failed to extract {loc['logical_path']}", str(e))
                                 if stats:
                                     stats.report_failed(evidence_id, self.metadata.name, files=1)
                 except PartitionUnavailable as exc:
@@ -322,6 +347,7 @@ class FirefoxStorageExtractor(BaseExtractor):
             extractor_version=self.metadata.version,
             manifest_data=manifest_data,
             callbacks=callbacks,
+            files_key="storage_locations",
         )
 
         LOGGER.info(
@@ -340,7 +366,7 @@ class FirefoxStorageExtractor(BaseExtractor):
         evidence_id: int,
         config: Dict[str, Any],
         callbacks: ExtractorCallbacks
-    ) -> Dict[str, int]:
+    ) -> Dict[str, Any]:
         """Parse extracted storage and ingest into database."""
         from core.database import (
             insert_local_storages,
@@ -348,10 +374,8 @@ class FirefoxStorageExtractor(BaseExtractor):
             insert_urls, insert_emails,
             insert_storage_tokens,
             insert_storage_identifiers,
+            insert_browser_inventory, update_inventory_ingestion_status,
         )
-        from core.database.helpers.transactions import write_transaction
-        from extractors._shared.log_text import log_safe
-        from .analyzer import StorageValueAnalyzer
         from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
         callbacks.on_step("Reading manifest")
@@ -424,20 +448,17 @@ class FirefoxStorageExtractor(BaseExtractor):
                 detect_tokens=DETECT_TOKENS,
                 extract_identifiers=EXTRACT_IDENTIFIERS,
             )
+        insert_finds = {
+            "urls": insert_urls,
+            "emails": insert_emails,
+            "storage_tokens": insert_storage_tokens,
+            "storage_identifiers": insert_storage_identifiers,
+        }
 
-        local_count = 0
-        indexeddb_count = 0
-        indexeddb_database_count = 0
-        # Of indexeddb_count, the rows of the indexes (#258)
-        index_row_count = 0
-        # IndexedDB databases that could not be written (#139)
-        failed_databases = 0
-
-        # Accumulators for analyzed artifacts
-        all_urls = []
-        all_emails = []
-        all_tokens = []
-        all_identifiers = []
+        # Rows written; "index_rows" are those of the indexes (#258)
+        counts: Counter = Counter()
+        # Files that could not be read or written in full (#233)
+        failed_files = 0
 
         callbacks.on_progress(0, len(storage_locations), "Parsing storage data")
 
@@ -453,211 +474,219 @@ class FirefoxStorageExtractor(BaseExtractor):
                 continue
 
             storage_type = loc.get("storage_type", "")
-            storage_format = loc.get("storage_format", "")
             browser = loc.get("browser", "firefox")
-            profile = loc.get("profile", "")
-            origin = loc.get("origin", "")
+            logical_path = loc.get("logical_path", "")
 
             callbacks.on_progress(i + 1, len(storage_locations), f"Parsing {browser} {storage_type}")
 
+            if not loc.get("extracted_path"):
+                callbacks.on_log("Skipping an entry without a file", "warning")
+                continue
+            # The stored path is relative to the output folder; one of an
+            # earlier version is absolute and is mapped to it (#174)
+            extracted_path = resolve_stored_path(loc["extracted_path"], output_dir)
+
+            inventory_id = None
             try:
-                if not loc.get("extracted_path"):
-                    continue
-                # The stored path is relative to the output folder; one of an
-                # earlier version is absolute and is mapped to it (#174)
-                extracted_path = resolve_stored_path(loc["extracted_path"], output_dir)
+                inventory_id = insert_browser_inventory(
+                    evidence_conn,
+                    evidence_id,
+                    browser,
+                    storage_type,
+                    run_id,
+                    inventory_path(extracted_path, output_dir),
+                    "ok",  # extraction_status
+                    manifest_data.get("extraction_timestamp_utc", datetime.now(timezone.utc).isoformat()),
+                    logical_path,
+                    profile=loc.get("profile"),
+                    partition_index=loc.get("partition_index"),
+                    fs_type=loc.get("fs_type"),
+                    file_size_bytes=loc.get("file_size_bytes", 0),
+                    file_md5=loc.get("md5"),
+                    file_sha256=loc.get("sha256"),
+                    forensic_path=loc.get("forensic_path"),
+                    extraction_tool=manifest_data.get("extraction_tool"),
+                )
 
-                if not extracted_path.exists():
-                    continue
-
-                if storage_type == "local_storage":
-                    if storage_format == "modern_ls":
-                        records = parse_modern_localstorage(
-                            extracted_path, loc, run_id, evidence_id, excerpt_size,
-                            warning_collector=warning_collector,
-                            on_error=callbacks.on_error,
+                is_indexeddb = storage_type == "indexeddb"
+                unread = UnreadParts(
+                    "Firefox IndexedDB" if is_indexeddb else "Firefox Local Storage", logical_path, extracted_path
+                )
+                # The rows of a file, what the search of its values found and
+                # its status are one unit: all of them or none
+                with file_unit(evidence_conn) as unit_conn:
+                    search = None
+                    if analyzer:
+                        search = ValueSearch(
+                            unit_conn, evidence_id, insert_finds, analyzer,
+                            loc=loc, copy_path=extracted_path, run_id=run_id, storage_type=storage_type,
+                            discovered_by="firefox_storage_indexeddb" if is_indexeddb else "firefox_storage",
+                            unread=unread,
+                        )
+                    if is_indexeddb:
+                        written = self._ingest_indexeddb(
+                            unit_conn, evidence_id, extracted_path, loc, run_id, excerpt_size, search,
+                            insert_database=insert_indexeddb_database, insert_entries=insert_indexeddb_entries,
+                            warning_collector=warning_collector, unread=unread, callbacks=callbacks,
                         )
                     else:
-                        records = parse_webappsstore(
-                            extracted_path, loc, run_id, evidence_id, excerpt_size,
-                            warning_collector=warning_collector,
-                            on_error=callbacks.on_error,
+                        written = self._ingest_local_storage(
+                            unit_conn, evidence_id, extracted_path, loc, run_id, excerpt_size, search,
+                            insert_rows=insert_local_storages,
+                            warning_collector=warning_collector, unread=unread, callbacks=callbacks,
                         )
-
-                    if records:
-                        # An error takes back the rows of the file
-                        with file_unit(evidence_conn) as unit_conn:
-                            local_count += insert_local_storages(unit_conn, evidence_id, records)
-
-                        # Analyze values for forensic artifacts
-                        if analyzer:
-                            self._analyze_storage_records(
-                                records, analyzer, loc, run_id, browser, profile,
-                                "local_storage", all_urls, all_emails, all_tokens, all_identifiers
-                            )
-
-                elif storage_type == "indexeddb":
-                    db_results = parse_indexeddb_sqlite(
-                        extracted_path, loc, run_id, evidence_id, excerpt_size,
-                        warning_collector=warning_collector,
-                        on_error=callbacks.on_error,
+                    if search:
+                        search.finish()
+                        written.update(search.written)
+                    # A file read in part is not "ok" (#233)
+                    update_inventory_ingestion_status(
+                        unit_conn,
+                        inventory_id=inventory_id,
+                        status=unread.status,
+                        urls_parsed=written["urls"],
+                        records_parsed=written["local_storage"] + written["indexeddb"],
+                        notes=unread.note,
                     )
-
-                    for db_record, entries in db_results:
-                        db_origin = db_record.get("origin") or origin or ""
-                        # A database row and its entries are one unit:
-                        # both or neither (#139)
-                        try:
-                            with write_transaction(evidence_conn):
-                                db_id = insert_indexeddb_database(
-                                    evidence_conn,
-                                    evidence_id,
-                                    browser=db_record.get("browser") or browser,
-                                    origin=db_origin,
-                                    database_name=db_record.get("database_name") or "",
-                                    profile=db_record.get("profile") or profile,
-                                    version=db_record.get("database_version"),
-                                    object_stores=db_record.get("object_stores"),
-                                    total_entries=db_record.get("total_entries", len(entries)),
-                                    run_id=run_id,
-                                    source_path=db_record.get("source_path") or "",
-                                    partition_index=db_record.get("partition_index"),
-                                    user_context_id=db_record.get("user_context_id"),
-                                    fs_type=db_record.get("fs_type"),
-                                    logical_path=db_record.get("logical_path"),
-                                    forensic_path=db_record.get("forensic_path"),
-                                    notes=db_record.get("notes"),
-                                )
-                                for entry in entries:
-                                    entry["database_id"] = db_id
-                                written = insert_indexeddb_entries(
-                                    evidence_conn, evidence_id, entries, commit=False
-                                )
-                                # The rows of the indexes, after the records.
-                                # They are not analysed below: the text of
-                                # their encoded keys would give false finds
-                                unread = UnreadParts(
-                                    "Firefox IndexedDB indexes", db_record.get("source_path"), extracted_path
-                                )
-                                index_rows = 0
-                                for batch in read_index_entries(
-                                    extracted_path, run_id, excerpt_size, unread
-                                ):
-                                    for entry in batch:
-                                        entry["database_id"] = db_id
-                                    index_rows += insert_indexeddb_entries(
-                                        evidence_conn, evidence_id, batch, commit=False
-                                    )
-                        except Exception as e:
-                            # write_transaction took back the rows of the database
-                            LOGGER.error("Failed to insert IndexedDB: %s", e)
-                            failed_databases += 1
-                            callbacks.on_error(
-                                "IndexedDB database not written",
-                                f"{log_safe(db_origin)} / {log_safe(db_record.get('database_name'))} "
-                                f"({log_safe(db_record.get('source_path'))}, partition "
-                                f"{db_record.get('partition_index')}): {log_safe(e)}",
-                            )
-                            continue
-                        indexeddb_database_count += 1
-                        indexeddb_count += written + index_rows
-                        index_row_count += index_rows
-                        for reason in unread.reasons:
-                            LOGGER.warning(
-                                "%s %s (copy %s): %s",
-                                unread.what, unread.source_path, unread.copy_path, reason,
-                            )
-
-                        # Analyze IndexedDB values (no limit!)
-                        if analyzer and entries:
-                            self._analyze_indexeddb_entries(
-                                entries, analyzer, loc, run_id, browser, profile,
-                                db_origin,
-                                all_urls, all_emails, all_tokens, all_identifiers
-                            )
+                unread.report(callbacks, LOGGER)
+                counts.update(written)
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                LOGGER.error("Failed to parse storage %s: %s", loc.get("extracted_path"), e)
-                callbacks.on_error(f"Failed to ingest {storage_type} {loc.get('extracted_path')}", str(e))
+                if isinstance(e, PartNotRead):
+                    warning_collector.add_file_corrupt(
+                        filename=logical_path, error=str(e), artifact_type=storage_type,
+                    )
+                error_msg = f"Failed to ingest {logical_path} (copy {loc['extracted_path']}): {e}"
+                LOGGER.error(error_msg, exc_info=True)
+                callbacks.on_error(error_msg, "")
+                failed_files += 1
 
-        # Insert analyzed artifacts
-        url_count = 0
-        email_count = 0
-        token_count = 0
-        identifier_count = 0
+                if inventory_id is not None:
+                    update_inventory_ingestion_status(
+                        evidence_conn,
+                        inventory_id=inventory_id,
+                        status="error",
+                        notes=bindable_value(str(e)),
+                    )
 
-        if all_urls:
-            callbacks.on_step(f"Ingesting {len(all_urls)} extracted URLs")
-            insert_urls(evidence_conn, evidence_id, all_urls)
-            url_count = len(all_urls)
-
-        if all_emails:
-            callbacks.on_step(f"Ingesting {len(all_emails)} extracted emails")
-            insert_emails(evidence_conn, evidence_id, all_emails)
-            email_count = len(all_emails)
-
-        if all_tokens:
-            callbacks.on_step(f"Ingesting {len(all_tokens)} detected tokens")
-            token_count = insert_storage_tokens(evidence_conn, evidence_id, all_tokens)
-
-        if all_identifiers:
-            callbacks.on_step(f"Ingesting {len(all_identifiers)} identifiers")
-            identifier_count = insert_storage_identifiers(evidence_conn, evidence_id, all_identifiers)
-
-        # Flush schema warnings to database
-        warning_count = warning_collector.flush_to_database(evidence_conn)
-        if warning_count > 0:
-            LOGGER.info("Recorded %d extraction warnings for schema discovery", warning_count)
+        # Flush schema warnings to database; warnings that cannot be written
+        # are reported and none of them is kept
+        try:
+            with file_unit(evidence_conn) as unit_conn:
+                warning_count = warning_collector.flush_to_database(unit_conn)
+            if warning_count > 0:
+                LOGGER.info("Recorded %d extraction warnings for schema discovery", warning_count)
+        except Exception as e:
+            LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            callbacks.on_error("Could not write the extraction warnings", str(e))
 
         evidence_conn.commit()
 
-        total = local_count + indexeddb_count
+        result = {
+            "local_storage": counts["local_storage"],
+            "indexeddb": counts["indexeddb"],
+            "urls": counts["urls"],
+            "emails": counts["emails"],
+            "tokens": counts["storage_tokens"],
+            "identifiers": counts["storage_identifiers"],
+        }
 
         if stats:
             stats.report_ingested(
                 evidence_id, self.metadata.name,
-                records=total,
-                local_storage=local_count,
-                indexeddb=indexeddb_count,
-                indexeddb_databases=indexeddb_database_count,
-                urls=url_count,
-                emails=email_count,
-                tokens=token_count,
-                identifiers=identifier_count,
+                records=counts["local_storage"] + counts["indexeddb"],
+                indexeddb_databases=counts["indexeddb_databases"],
+                **result,
             )
-            if failed_databases:
-                stats.report_failed(
-                    evidence_id, self.metadata.name, indexeddb_databases=failed_databases
-                )
-            stats.finish_run(
-                evidence_id, self.metadata.name, "partial" if failed_databases else "success"
-            )
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, "partial" if failed_files else "success")
 
-        if indexeddb_database_count or indexeddb_count:
+        if counts["indexeddb_databases"]:
             callbacks.on_log(
-                f"Ingested {indexeddb_database_count} IndexedDB databases with "
-                f"{indexeddb_count - index_row_count} entries and {index_row_count} index rows",
+                f"Ingested {counts['indexeddb_databases']} IndexedDB databases with "
+                f"{counts['indexeddb'] - counts['index_rows']} entries and {counts['index_rows']} index rows",
                 "info",
-            )
-        if failed_databases:
-            callbacks.on_log(
-                f"{failed_databases} IndexedDB databases could not be written (see the errors above)",
-                "warning",
             )
 
         callbacks.on_log(
-            f"Analyzed: {url_count} URLs, {email_count} emails, {token_count} tokens, {identifier_count} identifiers",
+            f"Analyzed: {result['urls']} URLs, {result['emails']} emails, "
+            f"{result['tokens']} tokens, {result['identifiers']} identifiers",
             "info"
         )
 
-        return {
-            "local_storage": local_count,
-            "indexeddb": indexeddb_count,
-            "urls": url_count,
-            "emails": email_count,
-            "tokens": token_count,
-            "identifiers": identifier_count,
-        }
+        # The ingestion frame ends a run with failed files "partial"
+        return {**result, "failed_files": failed_files}
+
+    def _ingest_local_storage(
+        self, conn, evidence_id: int, path: Path, loc: Dict[str, Any], run_id: str, excerpt_size: int,
+        search: Optional[ValueSearch], *, insert_rows, warning_collector, unread: UnreadParts, callbacks,
+    ) -> Counter:
+        """Write the rows of one file of Local Storage; the number of them.
+        ``PartNotRead`` when something was not read and there is no row."""
+        parse = parse_modern_localstorage if loc.get("storage_format") == "modern_ls" else parse_webappsstore
+        written: Counter = Counter()
+
+        def rows() -> Iterator[Dict[str, Any]]:
+            for record, value in parse(
+                path, loc, run_id, excerpt_size,
+                warning_collector=warning_collector, unread=unread, callbacks=callbacks,
+            ):
+                if search:
+                    # The whole value, not the part that is stored
+                    search.search(record["key"], value, record["origin"])
+                yield record
+
+        records = rows()
+        while True:
+            # (``read_all`` ends early when reading stops: that is in ``unread``)
+            batch = read_all(islice(records, ROWS_PER_BATCH), "Local Storage", unread)
+            if not batch:
+                break
+            written["local_storage"] += insert_rows(conn, evidence_id, batch)
+        unread.raise_if_nothing(written["local_storage"])
+        return written
+
+    def _ingest_indexeddb(
+        self, conn, evidence_id: int, path: Path, loc: Dict[str, Any], run_id: str, excerpt_size: int,
+        search: Optional[ValueSearch], *, insert_database, insert_entries, warning_collector,
+        unread: UnreadParts, callbacks,
+    ) -> Counter:
+        """Write the database of one file of IndexedDB, its records and the
+        rows of its indexes; the number of them. ``PartNotRead`` when
+        something was not read and nothing of the file was."""
+        database = parse_indexeddb_sqlite(
+            path, loc, run_id, excerpt_size,
+            warning_collector=warning_collector, unread=unread, callbacks=callbacks,
+        )
+        values = dict(database.record)
+        database_id = insert_database(
+            conn, evidence_id,
+            browser=values.pop("browser"),
+            origin=values.pop("origin"),
+            database_name=values.pop("database_name"),
+            version=values.pop("database_version"),
+            **values,
+        )
+
+        def write(entries: List[Dict[str, Any]]) -> int:
+            for entry in entries:
+                entry["database_id"] = database_id
+            return insert_entries(conn, evidence_id, entries, commit=False)
+
+        written: Counter = Counter(indexeddb_databases=1)
+        written["indexeddb"] = write(database.entries)
+        if search:
+            for entry in database.entries:
+                search.search(entry["key"], entry["value"], database.record["origin"])
+        # The rows of the indexes, after the records. They are not searched:
+        # the text of their encoded keys would give false finds
+        for batch in read_index_entries(path, run_id, excerpt_size, unread, database.stores):
+            written["index_rows"] += write(batch)
+        written["indexeddb"] += written["index_rows"]
+        unread.raise_if_nothing(database.details, database.stores, written["indexeddb"])
+        return written
 
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
@@ -689,170 +718,3 @@ class FirefoxStorageExtractor(BaseExtractor):
         except ImportError:
             pytsk_version = "unknown"
         return f"pytsk3:{pytsk_version}"
-
-    def _analyze_storage_records(
-        self,
-        records: List[Dict],
-        analyzer,
-        loc: Dict,
-        run_id: str,
-        browser: str,
-        profile: str,
-        storage_type: str,
-        all_urls: List,
-        all_emails: List,
-        all_tokens: List,
-        all_identifiers: List,
-    ) -> None:
-        """Analyze storage records and collect forensic artifacts."""
-        for record in records:
-            key = record.get("key", "")
-            value = record.get("value", "")
-            rec_origin = record.get("origin", "")
-
-            result = analyzer.analyze_value(key, value, rec_origin)
-
-            # Collect URLs
-            for url in result.urls:
-                all_urls.append({
-                    "url": url.url,
-                    "discovered_by": "firefox_storage",
-                    "source_path": loc.get("logical_path"),
-                    "first_seen_utc": url.first_seen_utc,
-                    "last_seen_utc": url.last_seen_utc,
-                    "context": url.context,
-                    "run_id": run_id,
-                })
-
-            # Collect emails
-            for email in result.emails:
-                all_emails.append({
-                    "email": email.email,
-                    "discovered_by": "firefox_storage",
-                    "source_path": loc.get("logical_path"),
-                    "context": email.context,
-                    "run_id": run_id,
-                })
-
-            # Collect tokens
-            for token in result.tokens:
-                all_tokens.append({
-                    "run_id": run_id,
-                    "browser": browser,
-                    "profile": profile,
-                    "origin": rec_origin,
-                    "storage_type": storage_type,
-                    "storage_key": key,
-                    "token_type": token.token_type,
-                    "token_value": token.token_value,
-                    "token_hash": token.token_hash,
-                    "issuer": token.issuer,
-                    "subject": token.subject,
-                    "audience": token.audience,
-                    "associated_email": token.associated_email,
-                    "associated_user_id": token.associated_user_id,
-                    "issued_at_utc": token.issued_at_utc,
-                    "expires_at_utc": token.expires_at_utc,
-                    "risk_level": token.risk_level,
-                    "is_expired": 1 if token.is_expired else 0,
-                    "source_path": loc.get("logical_path"),
-                    "notes": token.notes,
-                })
-
-            # Collect identifiers
-            for ident in result.identifiers:
-                all_identifiers.append({
-                    "run_id": run_id,
-                    "browser": browser,
-                    "profile": profile,
-                    "origin": rec_origin,
-                    "storage_type": storage_type,
-                    "storage_key": key,
-                    "identifier_type": ident.identifier_type,
-                    "identifier_name": ident.identifier_name,
-                    "identifier_value": ident.identifier_value,
-                    "first_seen_utc": ident.first_seen_utc,
-                    "last_seen_utc": ident.last_seen_utc,
-                    "source_path": loc.get("logical_path"),
-                })
-
-    def _analyze_indexeddb_entries(
-        self,
-        entries: List[Dict],
-        analyzer,
-        loc: Dict,
-        run_id: str,
-        browser: str,
-        profile: str,
-        origin: str,
-        all_urls: List,
-        all_emails: List,
-        all_tokens: List,
-        all_identifiers: List,
-    ) -> None:
-        """Analyze IndexedDB entries and collect forensic artifacts."""
-        for entry in entries:
-            key = entry.get("key", "")
-            value = entry.get("value", "")
-
-            result = analyzer.analyze_value(str(key), value, origin)
-
-            for url in result.urls:
-                all_urls.append({
-                    "url": url.url,
-                    "discovered_by": "firefox_storage_indexeddb",
-                    "source_path": loc.get("logical_path"),
-                    "first_seen_utc": url.first_seen_utc,
-                    "last_seen_utc": url.last_seen_utc,
-                    "context": url.context,
-                    "run_id": run_id,
-                })
-
-            for email in result.emails:
-                all_emails.append({
-                    "email": email.email,
-                    "discovered_by": "firefox_storage_indexeddb",
-                    "source_path": loc.get("logical_path"),
-                    "context": email.context,
-                    "run_id": run_id,
-                })
-
-            for token in result.tokens:
-                all_tokens.append({
-                    "run_id": run_id,
-                    "browser": browser,
-                    "profile": profile,
-                    "origin": origin,
-                    "storage_type": "indexeddb",
-                    "storage_key": str(key),
-                    "token_type": token.token_type,
-                    "token_value": token.token_value,
-                    "token_hash": token.token_hash,
-                    "issuer": token.issuer,
-                    "subject": token.subject,
-                    "audience": token.audience,
-                    "associated_email": token.associated_email,
-                    "associated_user_id": token.associated_user_id,
-                    "issued_at_utc": token.issued_at_utc,
-                    "expires_at_utc": token.expires_at_utc,
-                    "risk_level": token.risk_level,
-                    "is_expired": 1 if token.is_expired else 0,
-                    "source_path": loc.get("logical_path"),
-                    "notes": token.notes,
-                })
-
-            for ident in result.identifiers:
-                all_identifiers.append({
-                    "run_id": run_id,
-                    "browser": browser,
-                    "profile": profile,
-                    "origin": origin,
-                    "storage_type": "indexeddb",
-                    "storage_key": str(key),
-                    "identifier_type": ident.identifier_type,
-                    "identifier_name": ident.identifier_name,
-                    "identifier_value": ident.identifier_value,
-                    "first_seen_utc": ident.first_seen_utc,
-                    "last_seen_utc": ident.last_seen_utc,
-                    "source_path": loc.get("logical_path"),
-                })

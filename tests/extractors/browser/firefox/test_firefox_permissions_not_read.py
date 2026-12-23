@@ -14,6 +14,7 @@ from tests.fixtures.files_not_read import (  # noqa: F401 - not_read_run is a fi
     FORGED,
     assert_one_line_in_every_log,
     assert_tags_stay,
+    damage_last_leaf,
     damage_table,
     execute,
     not_read_run,
@@ -165,18 +166,9 @@ def test_a_number_that_cannot_be_used_keeps_the_permission(run, column: str) -> 
     assert _origins(run) == ALL
 
 
-def _damage_last_leaf(path: Path, text: bytes) -> None:
-    """Overwrite the last page that holds ``text``."""
-    data = path.read_bytes()
-    page = data.rindex(text) // 4096
-    with open(path, "r+b") as handle:
-        handle.seek(page * 4096)
-        handle.write(b"\xff" * 4096)
-
-
 def test_reading_permissions_that_stops_keeps_the_rows_before(run) -> None:
     _permissions(run.copy, rows=300)
-    _damage_last_leaf(run.copy, b"https://site300.example")
+    damage_last_leaf(run.copy, b"https://site300.example")
     run.ingest()
     found = len(_origins(run))
     assert 0 < found < 300
@@ -275,7 +267,7 @@ def test_reading_site_settings_that_stops_keeps_the_rows_before(settings_run) ->
         WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
             INSERT INTO prefs SELECT i, 1, 2, 'value ' || i || '.', 0 FROM n;
     """)
-    _damage_last_leaf(settings_run.copy, b"value 400.")
+    damage_last_leaf(settings_run.copy, b"value 400.")
     settings_run.ingest()
     found = len(_origins(settings_run))
     assert 3 < found < 394

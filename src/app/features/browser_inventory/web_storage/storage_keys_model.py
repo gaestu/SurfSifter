@@ -18,6 +18,16 @@ from core.logging import get_logger
 logger = get_logger(__name__)
 
 
+def unread_value_note(row_data: Dict[str, Any]) -> str:
+    """Why a row has no value, as the extractor noted it ("value not read
+    (120 bytes stored, Snappy)", #233); empty for a value that was read. Such
+    a value must not look like an empty one."""
+    if row_data.get("value") is not None:
+        return ""
+    notes = (row_data.get("notes") or "").split("; ")
+    return next((note for note in notes if note.startswith("value not read")), "")
+
+
 class StorageKeysTableModel(QAbstractTableModel):
     """
     Qt model for unified storage keys view.
@@ -329,13 +339,15 @@ class StorageKeysTableModel(QAbstractTableModel):
     def _get_display_value(self, row_data: Dict[str, Any], col_name: str) -> str:
         """Get display string for a cell."""
         if col_name == "value":
-            value = row_data.get("value") or ""
+            value = row_data.get("value") or unread_value_note(row_data)
             if len(value) > self.MAX_VALUE_DISPLAY:
                 return value[:self.MAX_VALUE_DISPLAY] + "..."
             return value
         elif col_name == "value_size":
             size = row_data.get("value_size")
             if size is None:
+                if unread_value_note(row_data):
+                    return ""
                 value = row_data.get("value") or ""
                 size = len(value)
             return str(size)

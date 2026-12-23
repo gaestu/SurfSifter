@@ -38,6 +38,7 @@ from extractors._shared.unread_parts import (
     read_rows,
     require_tables,
     table_columns,
+    text_encoding,
     value_not_read,
 )
 from ._schemas import (
@@ -347,7 +348,7 @@ def _parse_annotation_downloads(
 def _annotation_names(conn: sqlite3.Connection, limit: TextLimit) -> Iterator[Tuple[Any, Optional[str]]]:
     """Id and name of the annotations; None for a name that is not a text in
     the encoding of the database."""
-    [encoding] = read_rows(conn, "PRAGMA encoding", "the encoding", lambda row: row["encoding"])
+    encoding = text_encoding(conn)
 
     def id_and_name(row: Dict[str, Any]) -> Tuple[Any, Optional[str]]:
         try:

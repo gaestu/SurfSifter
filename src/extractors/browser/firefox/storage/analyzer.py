@@ -20,10 +20,12 @@ import base64
 import hashlib
 import json
 import re
+import string
 import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from functools import lru_cache
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from core.logging import get_logger
 
@@ -90,6 +92,9 @@ class ExtractedIdentifier:
     source_key: str = ""
 
 
+Find = Union[ExtractedUrl, ExtractedEmail, ExtractedToken, ExtractedIdentifier]
+
+
 @dataclass
 class AnalysisResult:
     """Complete analysis result for a storage value."""
@@ -100,13 +105,6 @@ class AnalysisResult:
 
     def is_empty(self) -> bool:
         return not (self.urls or self.emails or self.tokens or self.identifiers)
-
-    def merge(self, other: "AnalysisResult") -> None:
-        """Merge another result into this one."""
-        self.urls.extend(other.urls)
-        self.emails.extend(other.emails)
-        self.tokens.extend(other.tokens)
-        self.identifiers.extend(other.identifiers)
 
 
 # =============================================================================
@@ -120,14 +118,22 @@ URL_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# Email pattern
+# Email pattern, for a text that starts with an address. To search a text use
+# ``find_emails``: this pattern starts again at every letter, which takes hours
+# on a value of some MB without a break (a picture in base64)
 EMAIL_PATTERN = re.compile(
     r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}',
     re.IGNORECASE
 )
+_EMAIL_DOMAIN = re.compile(r'[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', re.IGNORECASE)
+# What EMAIL_PATTERN takes before the @; the last four are letters to
+# re.IGNORECASE
+_EMAIL_NAME_CHARACTERS = string.ascii_letters + string.digits + '._%+-' + '\u0130\u0131\u017f\u212a'
 
-# JWT pattern (base64url encoded header starting with {"alg":...)
-JWT_PATTERN = re.compile(r'eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*')
+# JWT (base64url encoded header starting with {"alg":...): what follows the
+# header. ``find_jwt`` searches one, in one pass as ``find_emails``
+_JWT_AFTER_HEADER = re.compile(r'\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*')
+_BASE64URL_CHARACTERS = string.ascii_letters + string.digits + '_-'
 
 # Microsoft OAuth tokens (EwA/EwB prefix)
 MS_OAUTH_PATTERN = re.compile(r'Ew[AB][A-Za-z0-9+/=_-]{50,}')
@@ -146,14 +152,16 @@ UUID_PATTERN = re.compile(
 # Timestamp Fields to Look For
 # =============================================================================
 
-TIMESTAMP_FIELDS = {
+# In this order: the first field with a time gives the time of an object. A set
+# has another order in every run of the program
+TIMESTAMP_FIELDS = (
     'time', 'timestamp', 'date', 'created', 'modified',
     'previousRequestTime', 'lastActiveTime', 'lastUpdated',
     'visitTime', 'accessTime', 'requestTime', 'expiration',
     'exp', 'iat', 'nbf', 'createdAt', 'updatedAt', 'lastUsed',
     'created_at', 'updated_at', 'last_used', 'expiresAt', 'issuedAt',
     'expires_at', 'issued_at', 'lastAccess', 'last_access',
-}
+)
 
 URL_FIELDS = {
     'url', 'href', 'link', 'redirect', 'referrer', 'pageUrl', 'uri',
@@ -187,6 +195,59 @@ IDENTIFIER_FIELDS = {
     # Session IDs
     'session_id': 'session_id', 'sessionId': 'session_id', 'sid': 'session_id',
 }
+
+
+# Firefox gives a site 5 MB of Local Storage. A longer text is not taken apart
+# as JSON: the objects of one made for it take many times its size in memory
+MAX_JSON_LENGTH = 5 * 1024 * 1024
+# Characters kept of the key or the path in the context of a find
+MAX_CONTEXT_LENGTH = 4096
+# The longest URL Firefox takes (network.standard-url.max-length)
+MAX_URL_LENGTH = 1024 * 1024
+# The longest host name that is not ASCII: ``urllib.parse`` normalises it, and
+# a Python without the fix of CVE-2026-3276 takes hours for a long one that is
+# made for it. A real host name has at most 253 characters
+MAX_HOST_LENGTH = 4096
+_HOST = re.compile(r'https?://([^/?#]*)')
+# ``urllib.parse`` keeps the last URLs and their parts; longer ones are not
+# left there
+_CACHED_URL_LENGTH = 8192
+# Claims of a JSON Web Token that are read; a server takes some KB at most
+MAX_CLAIMS_LENGTH = 64 * 1024
+# What ``strptime`` could read as a date: most texts are none, and trying the
+# formats takes long
+_DATE_START = re.compile(r'\d{4}-\d{1,2}-[ \d]')
+
+
+def find_emails(text: str) -> Iterator[str]:
+    """What ``EMAIL_PATTERN`` finds in ``text``, in one pass over it."""
+    start = 0
+    while (at := text.find('@', start)) >= 0:
+        name = text[start:at]
+        begin = start + len(name.rstrip(_EMAIL_NAME_CHARACTERS))
+        domain = _EMAIL_DOMAIN.match(text, at + 1) if begin < at else None
+        start = domain.end() if domain else at + 1
+        if domain:
+            yield text[begin:start]
+
+
+def find_jwt(text: str) -> Optional[str]:
+    """The first JSON Web Token in ``text``, found in one pass over it."""
+    start = 0
+    while (dot := text.find('.eyJ', start)) >= 0:
+        before = text[start:dot]
+        header = before[len(before.rstrip(_BASE64URL_CHARACTERS)):]
+        begin = header.find('eyJ')
+        if 0 <= begin < len(header) - 3:
+            rest = _JWT_AFTER_HEADER.match(text, dot)
+            if rest:
+                return header[begin:] + rest.group()
+        start = dot + 1
+    return None
+
+
+def _cut_context(text: str) -> str:
+    return text if len(text) <= MAX_CONTEXT_LENGTH else text[:MAX_CONTEXT_LENGTH]
 
 
 # =============================================================================
@@ -223,115 +284,154 @@ class StorageValueAnalyzer:
 
         Returns:
             AnalysisResult with extracted artifacts
+
+        Raises:
+            ValueError, RecursionError: As ``finds``
         """
         result = AnalysisResult()
+        for find in self.finds(key, value):
+            if isinstance(find, ExtractedUrl):
+                result.urls.append(find)
+            elif isinstance(find, ExtractedEmail):
+                result.emails.append(find)
+            elif isinstance(find, ExtractedToken):
+                result.tokens.append(find)
+            else:
+                result.identifiers.append(find)
+        return result
 
+    def finds(self, key: str, value: str) -> Iterator[Find]:
+        """
+        The artifacts of a value, one after the other: a value of some MB can
+        hold very many.
+
+        A token is given once per value: an identical one says nothing more.
+        URLs, e-mail addresses and identifiers are all given, also one that
+        the JSON fields and the search of the text both find: each place can
+        matter (another context, time or key).
+
+        Raises:
+            ValueError, RecursionError: The value is JSON that cannot be
+                taken apart (too long, nested too deep, a number of thousands
+                of digits), or holds a URL that is too long. The first of
+                them is raised at the end: what else is found is given before.
+        """
         if not value:
-            return result
+            return
 
-        # Try to parse as JSON first for structured extraction
+        errors: List[Exception] = []
         json_data = None
         try:
-            json_data = json.loads(value)
+            json_data = self._load_json(value)
+        except (ValueError, RecursionError) as error:
+            errors.append(error)
+
+        seen_tokens = set()
+        for finds in (
+            self._json_finds(key, json_data, errors),
+            # Always: a search of the text, for what the fields do not give
+            self._text_finds(key, value, errors),
+        ):
+            for find in finds:
+                if isinstance(find, ExtractedToken):
+                    if find.token_hash in seen_tokens:
+                        continue
+                    seen_tokens.add(find.token_hash)
+                yield find
+
+        if errors:
+            raise errors[0]
+
+    @staticmethod
+    def _load_json(value: str) -> Any:
+        """The JSON of a value; None for a text that is no JSON."""
+        if len(value) > MAX_JSON_LENGTH:
+            if value.lstrip()[:1] not in ('{', '['):
+                return None
+            raise ValueError(f"a text of {len(value)} characters is too long to be read as JSON")
+        try:
+            return json.loads(value)
         except (json.JSONDecodeError, TypeError):
-            pass
+            return None
 
-        if json_data is not None:
-            # Structured JSON analysis
-            json_result = self._analyze_json(key, json_data, origin)
-            result.merge(json_result)
-
-        # Always do regex-based extraction for things JSON parsing might miss
-        regex_result = self._analyze_with_regex(key, value, origin)
-        result.merge(regex_result)
-
-        # Deduplicate results
-        self._deduplicate(result)
-
-        return result
-
-    def _analyze_json(
-        self,
-        key: str,
-        data: Any,
-        origin: str,
-        path: str = "",
-    ) -> AnalysisResult:
-        """Recursively analyze JSON data for artifacts."""
-        result = AnalysisResult()
-
-        if isinstance(data, dict):
-            # First pass: find timestamp in this object
-            timestamp = self._find_timestamp_in_dict(data)
-
-            # Second pass: extract artifacts
-            for field_name, field_value in data.items():
-                current_path = f"{path}.{field_name}" if path else field_name
-
-                if isinstance(field_value, str):
-                    field_name_lower = field_name.lower()
-                    # Check for URLs
-                    if self.extract_urls and field_name_lower in URL_FIELDS_LOWER:
-                        url = self._clean_url(field_value)
-                        if url:
-                            result.urls.append(ExtractedUrl(
-                                url=url,
-                                first_seen_utc=timestamp,
-                                last_seen_utc=timestamp,
-                                context=f"json:{current_path}",
-                                source_key=key,
-                            ))
-
-                    # Check for emails
-                    if self.extract_emails and field_name_lower in EMAIL_FIELDS_LOWER:
-                        if EMAIL_PATTERN.match(field_value):
-                            result.emails.append(ExtractedEmail(
-                                email=field_value.lower(),
-                                context=f"json:{current_path}",
-                                source_key=key,
-                            ))
-
-                    # Check for identifiers
-                    if self.extract_identifiers and field_name in IDENTIFIER_FIELDS:
-                        id_type = IDENTIFIER_FIELDS[field_name]
-                        result.identifiers.append(ExtractedIdentifier(
-                            identifier_type=id_type,
-                            identifier_name=field_name,
-                            identifier_value=field_value,
-                            first_seen_utc=timestamp,
-                            last_seen_utc=timestamp,
-                            source_key=key,
-                        ))
-
-                    # Check for tokens
-                    if self.detect_tokens:
-                        token = self._detect_token(field_name, field_value, data)
-                        if token:
-                            token.source_key = key
-                            result.tokens.append(token)
-
-                elif isinstance(field_value, (dict, list)):
-                    # Recurse into nested structures
-                    nested = self._analyze_json(key, field_value, origin, current_path)
-                    result.merge(nested)
-
-        elif isinstance(data, list):
-            for i, item in enumerate(data):
-                current_path = f"{path}[{i}]"
+    def _json_finds(self, key: str, data: Any, errors: List[Exception]) -> Iterator[Find]:
+        """The artifacts in the fields of JSON data, in the order of the text."""
+        # The objects and lists that are open, the innermost last
+        open_items = [self._items(data, "")]
+        while open_items:
+            for path, name, item, parent, time_of in open_items[-1]:
                 if isinstance(item, (dict, list)):
-                    nested = self._analyze_json(key, item, origin, current_path)
-                    result.merge(nested)
+                    if not item:
+                        continue
+                    open_items.append(self._items(item, path))
+                    break
+                if parent is not None and isinstance(item, str):
+                    yield from self._field_finds(key, path, name, item, parent, time_of, errors)
+            else:
+                open_items.pop()
 
-        return result
+    def _items(
+        self, data: Any, path: str
+    ) -> Iterator[Tuple[str, str, Any, Optional[Dict[str, Any]], Optional[Callable[[], Optional[str]]]]]:
+        """Path, name and value of every item of an object or a list; for an
+        object also the object itself and what gives its time. The time is
+        looked for once, and only for an object with a find."""
+        if isinstance(data, dict):
+            time_of = lru_cache(maxsize=1)(lambda: self._find_timestamp_in_dict(data))
+            for name, item in data.items():
+                yield _cut_context(f"{path}.{name}" if path else name), name, item, data, time_of
+        elif isinstance(data, list):
+            for index, item in enumerate(data):
+                yield _cut_context(f"{path}[{index}]"), "", item, None, None
 
-    def _analyze_with_regex(
-        self,
-        key: str,
-        value: str,
-        origin: str,
-    ) -> AnalysisResult:
-        """Extract artifacts using regex patterns."""
-        result = AnalysisResult()
+    def _field_finds(
+        self, key: str, path: str, name: str, value: str, data: Dict[str, Any],
+        time_of: Callable[[], Optional[str]], errors: List[Exception],
+    ) -> Iterator[Find]:
+        """The artifacts in a text field ``name`` of the object ``data``."""
+        name_lower = name.lower()
+        # Check for URLs
+        if self.extract_urls and name_lower in URL_FIELDS_LOWER:
+            url = self._clean_url(value, errors)
+            if url:
+                yield ExtractedUrl(
+                    url=url,
+                    first_seen_utc=time_of(),
+                    last_seen_utc=time_of(),
+                    context=f"json:{path}",
+                    source_key=key,
+                )
+
+        # Check for emails
+        if self.extract_emails and name_lower in EMAIL_FIELDS_LOWER:
+            if EMAIL_PATTERN.match(value):
+                yield ExtractedEmail(
+                    email=value.lower(),
+                    context=f"json:{path}",
+                    source_key=key,
+                )
+
+        # Check for identifiers
+        if self.extract_identifiers and name in IDENTIFIER_FIELDS:
+            yield ExtractedIdentifier(
+                identifier_type=IDENTIFIER_FIELDS[name],
+                identifier_name=name,
+                identifier_value=value,
+                first_seen_utc=time_of(),
+                last_seen_utc=time_of(),
+                source_key=key,
+            )
+
+        # Check for tokens
+        if self.detect_tokens:
+            token = self._detect_token(name, value, data, errors)
+            if token:
+                token.source_key = key
+                yield token
+
+    def _text_finds(self, key: str, value: str, errors: List[Exception]) -> Iterator[Find]:
+        """The artifacts a search of the text finds."""
+        context = f"regex:key={_cut_context(key)}"
 
         # Extract URLs
         if self.extract_urls:
@@ -343,29 +443,29 @@ class StorageValueAnalyzer:
                 or "%3a%2f%2f" in value
             ):
                 for match in URL_PATTERN.finditer(value):
-                    url = self._clean_url(match.group())
+                    url = self._clean_url(match.group(), errors)
                     if url:
                         # Try to find a nearby timestamp
                         timestamp = self._find_nearby_timestamp(value, match.start())
-                        result.urls.append(ExtractedUrl(
+                        yield ExtractedUrl(
                             url=url,
                             first_seen_utc=timestamp,
                             last_seen_utc=timestamp,
-                            context=f"regex:key={key}",
+                            context=context,
                             source_key=key,
-                        ))
+                        )
 
         # Extract emails
-        if self.extract_emails and "@" in value:
-            for match in EMAIL_PATTERN.finditer(value):
-                email = match.group().lower()
+        if self.extract_emails:
+            for found in find_emails(value):
+                email = found.lower()
                 # Filter out common false positives
                 if not self._is_false_positive_email(email):
-                    result.emails.append(ExtractedEmail(
+                    yield ExtractedEmail(
                         email=email,
-                        context=f"regex:key={key}",
+                        context=context,
                         source_key=key,
-                    ))
+                    )
 
         # Detect tokens based on key name patterns
         if self.detect_tokens:
@@ -376,27 +476,22 @@ class StorageValueAnalyzer:
             ])
 
             if is_token_key:
-                token = self._detect_token(key, value, {})
+                token = self._detect_token(key, value, {}, errors)
                 if token:
                     token.source_key = key
-                    result.tokens.append(token)
-
-        return result
+                    yield token
 
     def _find_timestamp_in_dict(self, data: Dict[str, Any]) -> Optional[str]:
         """Find and parse a timestamp from a dictionary."""
+        in_lower_case: Dict[str, List[str]] = {}
+        for name in data:
+            in_lower_case.setdefault(name.lower(), []).append(name)
         for field in TIMESTAMP_FIELDS:
-            if field in data:
-                ts = self._parse_timestamp(data[field])
+            # The field as it is written, then in any case
+            for name in sorted(in_lower_case.get(field.lower(), ()), key=lambda name: name != field):
+                ts = self._parse_timestamp(data[name])
                 if ts:
                     return ts
-            # Also check lowercase version
-            if field.lower() in {k.lower() for k in data.keys()}:
-                for k, v in data.items():
-                    if k.lower() == field.lower():
-                        ts = self._parse_timestamp(v)
-                        if ts:
-                            return ts
         return None
 
     def _find_nearby_timestamp(self, value: str, position: int) -> Optional[str]:
@@ -434,18 +529,14 @@ class StorageValueAnalyzer:
         try:
             if isinstance(value, str):
                 # ISO 8601 format
-                if 'T' in value or '-' in value:
-                    # Try parsing as ISO
-                    for fmt in [
-                        '%Y-%m-%dT%H:%M:%S.%fZ',
-                        '%Y-%m-%dT%H:%M:%SZ',
-                        '%Y-%m-%dT%H:%M:%S.%f',
-                        '%Y-%m-%dT%H:%M:%S',
-                        '%Y-%m-%d %H:%M:%S',
-                        '%Y-%m-%d',
-                    ]:
+                if _DATE_START.match(value):
+                    if 'T' in value or 't' in value:
+                        formats = ['%Y-%m-%dT%H:%M:%S.%f' if '.' in value else '%Y-%m-%dT%H:%M:%S']
+                    else:
+                        formats = ['%Y-%m-%d %H:%M:%S', '%Y-%m-%d']
+                    for fmt in formats:
                         try:
-                            dt = datetime.strptime(value.replace('+00:00', 'Z').rstrip('Z'), fmt.rstrip('Z'))
+                            dt = datetime.strptime(value.replace('+00:00', 'Z').rstrip('Z'), fmt)
                             return dt.replace(tzinfo=timezone.utc).isoformat()
                         except ValueError:
                             continue
@@ -477,17 +568,28 @@ class StorageValueAnalyzer:
 
         return None
 
-    def _clean_url(self, url: str) -> Optional[str]:
-        """Clean and validate a URL."""
+    def _clean_url(self, url: str, errors: List[Exception]) -> Optional[str]:
+        """Clean and validate a URL. One that is too long goes into ``errors``."""
         if not url:
             return None
 
+        encoded = '%3A%2F%2F' in url or '%3a%2f%2f' in url
+        if len(url) > MAX_URL_LENGTH:
+            if encoded or url.startswith(('http://', 'https://')):
+                errors.append(ValueError(f"a URL of {len(url)} characters is too long"))
+            return None
+
         # URL decode if needed
-        if '%3A%2F%2F' in url or '%3a%2f%2f' in url:
+        if encoded:
             url = urllib.parse.unquote(url)
 
         # Basic validation
         if not url.startswith(('http://', 'https://')):
+            return None
+
+        host = _HOST.match(url).group(1)
+        if len(host) > MAX_HOST_LENGTH and not host.isascii():
+            errors.append(ValueError(f"a URL with a host name of {len(host)} characters"))
             return None
 
         # Remove trailing garbage
@@ -502,6 +604,9 @@ class StorageValueAnalyzer:
             return urllib.parse.urlunparse(parsed)
         except Exception:
             return None
+        finally:
+            if len(url) > _CACHED_URL_LENGTH:
+                urllib.parse.clear_cache()
 
     def _is_false_positive_email(self, email: str) -> bool:
         """Check if an email is likely a false positive."""
@@ -532,8 +637,10 @@ class StorageValueAnalyzer:
         key: str,
         value: str,
         context_data: Dict[str, Any],
+        errors: List[Exception],
     ) -> Optional[ExtractedToken]:
-        """Detect and parse authentication tokens."""
+        """Detect and parse authentication tokens. Claims that are too long
+        go into ``errors``."""
         if not value or len(value) < 20:
             return None
 
@@ -550,20 +657,22 @@ class StorageValueAnalyzer:
         notes = ""
 
         # JWT detection
-        jwt_match = JWT_PATTERN.search(value)
-        if jwt_match:
+        jwt_token = find_jwt(value)
+        if jwt_token:
             token_type = "jwt"
             risk_level = "high"
-            jwt_token = jwt_match.group()
 
             # Try to decode JWT claims (without verification)
             claims = self._decode_jwt_claims(jwt_token)
+            if claims is None and len(jwt_token.split('.', 2)[1]) > MAX_CLAIMS_LENGTH:
+                notes = "claims not read: they are too long"
+                errors.append(ValueError("the claims of a token are too long"))
             if claims:
                 issuer = claims.get('iss')
                 subject = claims.get('sub')
                 audience = claims.get('aud')
                 if isinstance(audience, list):
-                    audience = ', '.join(audience)
+                    audience = ', '.join(map(str, audience))
 
                 if 'iat' in claims:
                     issued_at = self._parse_timestamp(claims['iat'])
@@ -621,7 +730,8 @@ class StorageValueAnalyzer:
             return None
 
         # Generate hash for deduplication
-        token_hash = hashlib.sha256(value.encode()).hexdigest()
+        # (JSON can hold half a surrogate pair)
+        token_hash = hashlib.sha256(value.encode('utf-8', 'surrogatepass')).hexdigest()
 
         return ExtractedToken(
             token_type=token_type,
@@ -648,6 +758,8 @@ class StorageValueAnalyzer:
 
             # Decode payload (second part)
             payload = parts[1]
+            if len(payload) > MAX_CLAIMS_LENGTH:
+                return None
             # Add padding if needed
             padding = 4 - len(payload) % 4
             if padding != 4:
@@ -657,98 +769,7 @@ class StorageValueAnalyzer:
             payload = payload.replace('-', '+').replace('_', '/')
 
             decoded = base64.b64decode(payload)
-            return json.loads(decoded)
+            claims = json.loads(decoded)
+            return claims if isinstance(claims, dict) else None
         except Exception:
             return None
-
-    def _deduplicate(self, result: AnalysisResult) -> None:
-        """Remove duplicate tokens from result.
-
-        Note: URLs, emails, and identifiers are NOT deduplicated as each
-        occurrence may have forensic value (different contexts, timestamps,
-        storage keys). Only tokens are deduplicated by hash since identical
-        tokens provide no additional forensic information.
-        """
-        # Dedupe tokens by hash (tokens ARE deduplicated - identical tokens have same forensic value)
-        seen_hashes = set()
-        unique_tokens = []
-        for token in result.tokens:
-            if token.token_hash not in seen_hashes:
-                seen_hashes.add(token.token_hash)
-                unique_tokens.append(token)
-        result.tokens = unique_tokens
-
-
-# =============================================================================
-# Convenience Functions
-# =============================================================================
-
-def analyze_storage_value(
-    key: str,
-    value: str,
-    origin: str = "",
-    extract_urls: bool = True,
-    extract_emails: bool = True,
-    detect_tokens: bool = True,
-    extract_identifiers: bool = True,
-) -> AnalysisResult:
-    """Convenience function to analyze a single storage value.
-
-    Args:
-        key: Storage key name
-        value: Storage value string
-        origin: Site origin (e.g., https://example.com)
-        extract_urls: Whether to extract URLs
-        extract_emails: Whether to extract email addresses
-        detect_tokens: Whether to detect auth tokens
-        extract_identifiers: Whether to extract identifiers
-
-    Returns:
-        AnalysisResult with extracted artifacts
-    """
-    analyzer = StorageValueAnalyzer(
-        extract_urls=extract_urls,
-        extract_emails=extract_emails,
-        detect_tokens=detect_tokens,
-        extract_identifiers=extract_identifiers,
-    )
-    return analyzer.analyze_value(key, value, origin)
-
-
-def batch_analyze_storage(
-    records: List[Dict[str, Any]],
-    key_field: str = "key",
-    value_field: str = "value",
-    origin_field: str = "origin",
-    **analyzer_kwargs,
-) -> Tuple[AnalysisResult, int]:
-    """Analyze multiple storage records in batch.
-
-    Args:
-        records: List of storage record dicts
-        key_field: Field name for storage key
-        value_field: Field name for storage value
-        origin_field: Field name for origin
-        **analyzer_kwargs: Arguments passed to StorageValueAnalyzer
-
-    Returns:
-        Tuple of (combined AnalysisResult, number of records analyzed)
-    """
-    analyzer = StorageValueAnalyzer(**analyzer_kwargs)
-    combined = AnalysisResult()
-    count = 0
-
-    for record in records:
-        key = record.get(key_field, "")
-        value = record.get(value_field, "")
-        origin = record.get(origin_field, "")
-
-        if value:
-            result = analyzer.analyze_value(key, value, origin)
-            combined.merge(result)
-            count += 1
-
-    # Final deduplication
-    analyzer._deduplicate(combined)
-
-    return combined, count

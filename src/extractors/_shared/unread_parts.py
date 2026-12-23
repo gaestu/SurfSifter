@@ -62,6 +62,7 @@ __all__ = [
     "read_rows",
     "require_tables",
     "table_columns",
+    "text_encoding",
     "value_not_read",
 ]
 
@@ -308,9 +309,17 @@ class TextLimit:
         self._take(sum(map(len, texts)) + len(separator) * max(len(texts) - 1, 0))
         return separator.join(texts)
 
+    def take_size(self, length: int) -> None:
+        """Count a text of any length, also a short one, before it is made:
+        for texts that are longer than what the file holds of them (a value
+        that is decompressed), so that many short ones count too."""
+        self._count(length)
+
     def _take(self, length: int) -> None:
-        if length <= _LONG_TEXT:
-            return
+        if length > _LONG_TEXT:
+            self._count(length)
+
+    def _count(self, length: int) -> None:
         if length > self._left:
             self._refused += length
             raise ValueError(f"the long texts of the file are together more than {self.limit} characters")
@@ -352,6 +361,14 @@ def table_columns(conn: sqlite3.Connection, table: str) -> Set[str]:
     except sqlite3.Error as error:
         raise PartNotRead(f"the columns of {table} could not be read: {error}") from error
     return {row[0].lower() for row in rows if isinstance(row[0], str)}
+
+
+def text_encoding(conn: sqlite3.Connection) -> str:
+    """The encoding of the texts of the database, as SQLite and Python name it
+    (``UTF-8``, ``UTF-16le``): ``CAST(… AS BLOB)`` gives the bytes of a text
+    in it. Raises ``PartNotRead`` when it cannot be read."""
+    [encoding] = read_rows(conn, "PRAGMA encoding", "the encoding", lambda row: row["encoding"])
+    return encoding
 
 
 def column_list(

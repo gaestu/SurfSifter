@@ -313,7 +313,7 @@ def browser_storage(out: Path, mp):
       compression_type INTEGER, last_access_time INTEGER, value BLOB);
     INSERT INTO database(origin) VALUES ('https://a.example');
     """)
-    for key, value in (("token", JWT), ("email", "user@example.com"), ("link", "https://tracker.example/path"),
+    for key, value in (("token", JWT), ("email", "anna@mail.test"), ("link", "https://tracker.example/path"),
                        ("plain", "hello")):
         conn.execute("INSERT INTO data VALUES (?,?,1,0,1700000000000000,?)", (key, len(value), value.encode()))
     conn.commit()
@@ -336,6 +336,8 @@ def browser_storage(out: Path, mp):
     CREATE TABLE object_data (object_store_id INTEGER, key BLOB, index_data_values BLOB, file_ids TEXT, data BLOB);
     CREATE TABLE index_data (index_id INTEGER, value BLOB, object_data_key BLOB, object_store_id INTEGER,
       value_locale BLOB, unknown_column TEXT);  -- unknown_column gives an extraction warning
+    CREATE TABLE unique_index_data (index_id INTEGER, value BLOB, object_store_id INTEGER, object_data_key BLOB,
+      value_locale BLOB);
     CREATE TABLE object_store_index (id INTEGER PRIMARY KEY, object_store_id INTEGER, name TEXT, key_path TEXT,
       unique_index INTEGER, multientry INTEGER, locale TEXT, is_auto_locale BOOLEAN);
     INSERT INTO database(name,origin,version) VALUES ('mydb','https://a.example',1);
@@ -440,7 +442,8 @@ FIXTURES = {
     "firefox_sessions": ReingestFixture(sessions, ("session_tabs", "urls")),
     "firefox_browser_storage": ReingestFixture(
         browser_storage,
-        ("local_storage", "indexeddb_databases", "indexeddb_entries", "urls", "extraction_warnings"),
+        ("local_storage", "indexeddb_databases", "indexeddb_entries", "urls", "emails", "storage_tokens",
+         "browser_cache_inventory", "extraction_warnings"),
     ),
     "firefox_extensions": ReingestFixture(extensions, ("browser_extensions",)),
     "tor_state": ReingestFixture(tor_state, ("tor_state", "extraction_warnings")),

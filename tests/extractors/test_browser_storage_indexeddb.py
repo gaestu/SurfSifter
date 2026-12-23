@@ -364,6 +364,17 @@ def test_firefox_copy_of_a_file_without_origin(tmp_path):
 
 
 # ---------------------------------------------------------------- failures
+def assert_database_reported(name, callbacks, reason):
+    if name == "firefox_browser_storage":
+        [error] = callbacks.errors
+        assert error.startswith("Failed to ingest ") and "/idb.sqlite (copy idb.sqlite)" in error and reason in error
+    else:
+        reason = reason.replace("<", "\\x3c").replace(">", "\\x3e")
+        warnings = callbacks.warnings()
+        assert any("IndexedDB database not written" in message and "mydb" in message
+                   and reason in message for message in warnings), warnings
+
+
 @pytest.mark.parametrize("name", EXTRACTORS)
 def test_a_database_that_cannot_be_written_is_reported(name, tmp_path, evidence_db, monkeypatch, collector):
     """Neither the database row nor any of its entries is left; the run log
@@ -382,10 +393,10 @@ def test_a_database_that_cannot_be_written_is_reported(name, tmp_path, evidence_
     assert rows(evidence_db, "SELECT * FROM local_storage") != []
     assert result.counts["indexeddb"] == 0
 
-    warnings = callbacks.warnings()
-    assert any("IndexedDB database not written" in message and "mydb" in message
-               and "disk \\x3cfull\\x3e" in message for message in warnings), warnings
-    assert collector.report_failed.call_args.kwargs["indexeddb_databases"] == 1
+    assert_database_reported(name, callbacks, "disk <full>")
+    # Firefox has one database per file, and the file is the unit that failed
+    failed = "files" if name == "firefox_browser_storage" else "indexeddb_databases"
+    assert collector.report_failed.call_args.kwargs[failed] == 1
     assert finish_status(collector) == "partial"
 
 
@@ -427,4 +438,4 @@ def test_a_half_written_database_is_taken_back(name, tmp_path, evidence_db, monk
     assert rows(evidence_db, "SELECT * FROM indexeddb_databases") == []
     assert rows(evidence_db, "SELECT * FROM indexeddb_entries") == []
     assert rows(evidence_db, "SELECT * FROM local_storage") != []
-    assert any("IndexedDB database not written" in message for message in callbacks.warnings())
+    assert_database_reported(name, callbacks, "disk I/O error")

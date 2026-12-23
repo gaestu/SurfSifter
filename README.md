@@ -220,6 +220,7 @@ All artifact-parsing libraries are installed automatically:
 - brotli, zstandard (Chromium cache decompression)
 - olefile, LnkParse3 (Windows Jump Lists)
 - ccl-chromium-reader (browser storage databases)
+- ccl-simplesnappy (compressed values of Firefox Local Storage)
 - libesedb-python (IE/Edge ESE parsing)
 - libfwnt-python (files that Windows stores compressed, WOF)
 - libfwsi-python, libfwps-python (shell items of the Shellbags: Registry Reader)

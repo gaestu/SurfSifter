@@ -17,7 +17,7 @@ import pytest
 
 from core.database import get_extractor_statistics_by_name
 from core.database.helpers.tags import insert_tag, insert_tag_association
-from core.logging import OneLineFormatter
+from core.logging import CONTINUATION_INDENT, OneLineFormatter
 from core.statistics_collector import StatisticsCollector
 
 RUN_ID = "20260101T000000_run00233"
@@ -38,6 +38,15 @@ def damage_table(path: Path, table: str) -> None:
     with open(path, "r+b") as handle:
         handle.seek((root_page - 1) * page_size)
         handle.write(b"\xff" * page_size)
+
+
+def damage_last_leaf(path: Path, text: bytes) -> None:
+    """Overwrite the last page that holds ``text``, one of the last rows."""
+    data = path.read_bytes()
+    page = data.rindex(text) // 4096
+    with open(path, "r+b") as handle:
+        handle.seek(page * 4096)
+        handle.write(b"\xff" * 4096)
 
 
 def set_value(path: Path, table: str, column: str, value: Any, row_id: int) -> None:
@@ -102,13 +111,14 @@ class NotReadRun:
         StatisticsCollector.reset()
         self.collector = StatisticsCollector.install(db_manager=case_context.manager)
 
-    def manifest(self, *entries: Dict[str, Any]) -> None:
+    def manifest(self, *entries: Dict[str, Any], files_key: str = "files") -> None:
         """``manifest.json``; an entry needs the name of the copy and the
-        path in the evidence under the keys of the extractor."""
+        path in the evidence under the keys of the extractor. ``files_key``:
+        where the extractor has its files."""
         (self.output_dir / "manifest.json").write_text(json.dumps({
             "run_id": RUN_ID,
             "extraction_timestamp_utc": "2026-12-22T00:00:00+00:00",
-            "files": [
+            files_key: [
                 {"browser": "chrome", "profile": "Default", "user": "alice", "partition_index": 1,
                  "md5": "0" * 32, "sha256": "0" * 64, "copy_status": "ok", **entry}
                 for entry in entries
@@ -260,7 +270,7 @@ def assert_one_line_in_every_log(run: NotReadRun, marker: str) -> None:
 
     written = [
         line for record in run.caplog.records if marker in record.getMessage()
-        for line in [OneLineFormatter("%(levelname)s %(message)s").format(record).split("\nTraceback")[0]]
+        for line in [OneLineFormatter("%(levelname)s %(message)s").format(record).split(f"\n{CONTINUATION_INDENT}Traceback")[0]]
     ]
     assert written
     lines = [message for message in shown if marker in message]
