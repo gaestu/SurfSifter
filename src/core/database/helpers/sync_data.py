@@ -57,7 +57,7 @@ def insert_sync_data(
         "profile": kwargs.get("profile"),
         "account_email": account_email,
         "account_id": kwargs.get("account_id"),
-        "sync_enabled": kwargs.get("sync_enabled"),
+        "sync_enabled": kwargs.get("sync_enabled", 0),
         "last_sync_utc": kwargs.get("last_sync_utc"),
         "sync_types": kwargs.get("sync_types"),  # JSON array
         "run_id": kwargs.get("run_id"),

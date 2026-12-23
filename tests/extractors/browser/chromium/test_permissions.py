@@ -384,8 +384,8 @@ class TestParsePreferencesIPv6:
         """Regression: urlparse raises ValueError on invalid IPv6 brackets.
 
         Chromium Preferences may contain origins with malformed IPv6 addresses
-        (e.g. from browser extensions or corrupt data). The parser must skip
-        these gracefully instead of aborting the whole file.
+        (e.g. from browser extensions or corrupt data). The parser must store
+        them without a domain instead of aborting the whole file.
         """
         prefs = {
             "profile": {
@@ -435,11 +435,12 @@ class TestParsePreferencesIPv6:
                 callbacks=mock_callbacks,
             )
 
-        # Should not raise — malformed origin skipped, valid ones still parsed
+        # Should not raise — valid ones still parsed
         assert count >= 0
-        # url_list should contain only entries from valid origins
+        # The malformed URL is kept, without domain and scheme (#233)
         urls = [u["url"] for u in url_list]
-        assert "https://[malformed::ipv6:" not in urls
+        [malformed] = [u for u in url_list if u["url"] == "https://[malformed::ipv6:"]
+        assert malformed["domain"] is None and malformed["scheme"] is None
         # At least one valid URL should be collected
         valid_urls = [u for u in urls if "example.com" in u or "good.com" in u]
         assert len(valid_urls) >= 1

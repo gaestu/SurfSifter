@@ -20,7 +20,8 @@ Architecture
     1. Parse each ``debug.log`` using ``_debuglog`` parser
     2. Extract unique URLs
     3. Insert into ``urls`` table with ``discovered_by = "embedded_debuglog"``
-    4. Log the operation via ``process_log``
+    4. Give each file its Browser Inventory row: how its ingestion ended
+    5. Log the operation via ``process_log``
 
 Forensic Value
 --------------
@@ -43,11 +44,13 @@ from PySide6.QtWidgets import QWidget
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import (
+    inventory_path,
     missing_files,
     report_missing_files,
     resolve_stored_path,
     stored_path,
 )
+from ...._shared.file_unit import file_unit
 from ...._shared.file_list_discovery import (
     abort_on_discovery_error,
     discover_from_file_list,
@@ -61,6 +64,7 @@ from ...._shared.file_list_discovery import (
 )
 from ...._shared.listed_file_read import read_listed_file
 from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
+from ...._shared.unread_parts import RowsNotRead
 from .._embedded_discovery import (
     discover_embedded_roots,
     EmbeddedRoot,
@@ -72,8 +76,10 @@ from core.logging import get_logger
 from core.output_paths import OutputNames
 from core.database.helpers.sql_utils import escape_like
 from core.database import (
+    insert_browser_inventory,
     insert_urls,
     insert_process_log,
+    update_inventory_ingestion_status,
 )
 from ...._shared.run_id import run_id_for
 
@@ -89,7 +95,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
-    ingestion_tables = ("urls",)
+    ingestion_tables = ("urls", "browser_cache_inventory")
     # The names it writes into discovered_by
     ingestion_discovered_by = ("chromium_embedded_artifacts", "embedded_debuglog")
 
@@ -414,6 +420,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
 
         total_urls = 0
         total_entries = 0
+        failed_files = 0
 
         for i, file_entry in enumerate(files):
             if callbacks.is_cancelled():
@@ -433,10 +440,29 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                     f"Extracted file missing: {extracted_path}", "warning"
                 )
                 callbacks.on_error("Extracted file missing", str(extracted_path))
+                failed_files += 1
                 continue
 
+            inventory_id = None
             try:
-                entries = parse_debuglog(extracted_path)
+                inventory_id = insert_browser_inventory(
+                    evidence_conn,
+                    evidence_id=evidence_id,
+                    browser="chromium_embedded",
+                    artifact_type="debug_log",
+                    run_id=run_id,
+                    extracted_path=inventory_path(extracted_path, output_dir),
+                    extraction_status="ok",
+                    extraction_timestamp_utc=manifest.get("extraction_timestamp_utc"),
+                    logical_path=logical_path,
+                    partition_index=partition_index,
+                    file_size_bytes=file_entry.get("file_size_bytes"),
+                    file_md5=file_entry.get("md5"),
+                    file_sha256=file_entry.get("sha256"),
+                )
+
+                before_first = RowsNotRead()
+                entries = parse_debuglog(extracted_path, before_first=before_first)
                 url_records = extract_urls(entries)
                 total_entries += len(entries)
 
@@ -445,9 +471,6 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                     f"{len(url_records)} unique URLs",
                     "info",
                 )
-
-                if not url_records:
-                    continue
 
                 # Build URL dicts for the urls table
                 discovered_by = (
@@ -461,14 +484,36 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                     partition_index=partition_index,
                 )
 
-                insert_urls(evidence_conn, evidence_id, db_records, run_id=run_id)
+                # A file that fails leaves no row
+                with file_unit(evidence_conn) as conn:
+                    if db_records:
+                        insert_urls(conn, evidence_id, db_records, run_id=run_id)
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status="ok",
+                        urls_parsed=len(db_records),
+                        records_parsed=len(entries),
+                        # A log can be cut off at its start: named, no fault
+                        notes=(
+                            f"{before_first.count} line(s) before the first log entry not read"
+                            if before_first.count else None
+                        ),
+                    )
                 total_urls += len(db_records)
 
             except Exception as exc:
-                error_msg = f"Failed to parse {extracted_path.name}: {exc}"
-                LOGGER.warning(error_msg, exc_info=True)
-                callbacks.on_log(error_msg, "error")
+                failed_files += 1
+                error_msg = f"Failed to ingest {logical_path} (copy {extracted_path}): {exc}"
+                LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
+                if inventory_id is not None:
+                    update_inventory_ingestion_status(
+                        evidence_conn,
+                        inventory_id=inventory_id,
+                        status="error",
+                        notes=str(exc),
+                    )
 
         # Write process_log entry (forensic audit trail)
         try:
@@ -491,6 +536,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
                     "log_entries_parsed": total_entries,
                     "unique_urls_ingested": total_urls,
                     "files_processed": len(files),
+                    "files_failed": failed_files,
                 }),
             )
         except Exception as exc:
@@ -500,7 +546,7 @@ class ChromiumEmbeddedArtifactsExtractor(BaseExtractor):
             f"Ingestion complete: {total_urls} URLs from {total_entries} log entries",
             "info",
         )
-        return {"urls": total_urls}
+        return {"urls": total_urls, "failed_files": failed_files}
 
     # ─────────────────────────────────────────────────────────────────
     # Helpers

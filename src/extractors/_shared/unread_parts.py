@@ -10,7 +10,8 @@ two apart, the same way for every extractor:
   the part belongs to the file. A table that this or an older version of the
   browser does not have is no such case.
 - ``UnreadParts`` collects what of one file was not read: whole parts
-  (``add``), single rows, and single values of rows that are kept (``rows``).
+  (``add``), single rows (``rows``), and single values of rows that are kept
+  (``values``).
   The extractor stores what was read, writes the warnings (``report``), gives
   the Browser Inventory row ``status`` and ``note``, and counts the file as
   failed when the object is true, so that the run does not end ``success``.
@@ -26,6 +27,8 @@ can miss what was not read.
     visits = read_all(parse_history_visits(local_path, unread=unread), "visits", unread)
     unread.raise_if_nothing(visits)
     unread.report(callbacks, LOGGER)
+
+The pieces for a JSON file are in ``unread_json``.
 """
 from __future__ import annotations
 
@@ -37,7 +40,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import (
     Any, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar,
+    Union,
 )
+
+from core.database.helpers.sql_utils import bindable_value
 
 from .log_text import EVIDENCE_TEXT_LIMIT
 from .sqlite_helpers import SQLiteReadError, open_copy_readonly, table_exists
@@ -124,6 +130,11 @@ class UnreadParts:
         when something else is counted ("record(s)", "URL chain(s)")."""
         return self._rows.setdefault((part, unit), RowsNotRead())
 
+    def values(self, part: str, unit: str = "row(s)") -> RowsNotRead:
+        """The counter of the values of ``part`` that could not be used and
+        whose row is kept without them."""
+        return self.rows(part, f"value(s) of kept {unit}")
+
     @property
     def reasons(self) -> List[str]:
         """One text per part and per counter that has a row; after
@@ -146,12 +157,14 @@ class UnreadParts:
 
     @property
     def note(self) -> Optional[str]:
-        """Note of the Browser Inventory row; None when all was read."""
-        return "; ".join(self.reasons) or None
+        """Note of the Browser Inventory row; None when all was read. A name
+        of the evidence in it can hold characters SQLite cannot store."""
+        return bindable_value("; ".join(self.reasons)) or None
 
-    def raise_if_nothing(self, *records: Collection[Any]) -> None:
+    def raise_if_nothing(self, *records: Union[Collection[Any], int]) -> None:
         """Raise ``PartNotRead`` with the note when something was not read
-        and none of ``records``, all that was read of the file, has a row."""
+        and none of ``records``, all that was read of the file or the number
+        of it, has a row."""
         if self and not any(records):
             raise PartNotRead(self.note or "")
 
@@ -369,7 +382,7 @@ def read_rows(
                     unread.rows(part, unit).add(error)
                     continue
                 for error in unusable:
-                    unread.rows(part, f"value(s) of kept {unit}").add(error)
+                    unread.values(part, unit).add(error)
                 rows_read += 1
                 yield record
             return

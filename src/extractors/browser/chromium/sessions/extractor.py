@@ -86,7 +86,8 @@ from ...._shared.extraction_warnings import (
 from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns, get_browser_display_name
 from extractors._shared.file_unit import file_unit
-from .._parsers import detect_browser_from_path, extract_profile_from_path
+from extractors._shared.unread_parts import PartNotRead, UnreadParts
+from .._parsers import detect_browser_from_path, domain_and_scheme, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     EmbeddedRootPathIndex,
@@ -455,6 +456,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
 
         total_windows = 0
         total_tabs = 0
+        failed_files = 0
 
         # Accumulator for URL records across all session files (no deduplication)
         all_url_data: List[Dict] = []
@@ -498,6 +500,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
                 )
 
                 # A file that fails leaves no row
+                unread = UnreadParts("Chromium Sessions", file_entry["logical_path"], db_path)
                 with file_unit(evidence_conn) as conn:
                     counts, file_url_data = self._parse_snss_file(
                         db_path,
@@ -507,12 +510,16 @@ class ChromiumSessionsExtractor(BaseExtractor):
                         conn,
                         callbacks,
                         warning_collector=warning_collector,
+                        unread=unread,
                     )
+                    # A file read in part is not "ok" (#233)
+                    empty = db_path.stat().st_size == 0
                     update_inventory_ingestion_status(
                         conn,
                         inventory_id=inventory_id,
-                        status="ok",
+                        status=unread.status,
                         records_parsed=counts.get("tabs", 0),
+                        notes="the file is empty (0 bytes)" if empty else unread.note,
                     )
 
                 total_windows += counts.get("windows", 0)
@@ -520,9 +527,15 @@ class ChromiumSessionsExtractor(BaseExtractor):
 
                 # Accumulate URL data (no deduplication - all events preserved)
                 all_url_data.extend(file_url_data)
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
+                failed_files += 1
+                error_msg = (
+                    f"Failed to ingest {file_entry['logical_path']} "
+                    f"(copy {file_entry['extracted_path']}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
@@ -555,9 +568,11 @@ class ChromiumSessionsExtractor(BaseExtractor):
                 records=total_tabs,
                 tabs=total_tabs,
             )
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, status="partial" if failed_files else "success")
 
-        return {"windows": total_windows, "tabs": total_tabs}
+        return {"windows": total_windows, "tabs": total_tabs, "failed_files": failed_files}
 
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
@@ -838,6 +853,7 @@ class ChromiumSessionsExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: UnreadParts,
     ) -> tuple[Dict[str, int], List[Dict]]:
         """
         Parse Chromium SNSS session file using proper command-based parsing.
@@ -853,6 +869,10 @@ class ChromiumSessionsExtractor(BaseExtractor):
         - Encrypted files
         - Parse errors
         - Unknown command IDs
+
+        What of the commands could not be read is added to ``unread`` and
+        reported. Raises ``PartNotRead`` for a file that is no session file
+        this parser can read; an empty file has no rows and is no fault.
 
         Returns:
             Tuple of (counts dict, list of URL data dicts for cross-posting)
@@ -878,8 +898,13 @@ class ChromiumSessionsExtractor(BaseExtractor):
             # Reported by the caller as a file that could not be ingested
             raise
 
+        if not data:
+            return counts, url_data_for_aggregation
+
         # Parse using the proper SNSS parser (now returns extended info)
-        parse_result = parse_snss_data(data)
+        file_type = file_entry.get("file_type", "session")
+        kind = "tabs" if "tabs" in file_type else None if file_type == "unknown" else "session"
+        parse_result = parse_snss_data(data, kind=kind, unread=unread)
 
         # Report schema warnings from parse result
         if warning_collector:
@@ -934,13 +959,12 @@ class ChromiumSessionsExtractor(BaseExtractor):
                 )
 
         if not parse_result.is_valid:
-            for error in parse_result.errors:
-                LOGGER.warning("SNSS parse error in %s: %s", file_path, error)
-            return counts, url_data_for_aggregation
+            raise PartNotRead("; ".join(parse_result.errors))
+        unread.raise_if_nothing(parse_result.tabs, parse_result.windows)
+        unread.report(callbacks, LOGGER)
 
         browser = file_entry["browser"]
         profile = file_entry.get("profile", "Default")
-        file_type = file_entry.get("file_type", "session")
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
         normalized_logical_path = normalize_evidence_path(file_entry["logical_path"])
 
@@ -1141,8 +1165,6 @@ class ChromiumSessionsExtractor(BaseExtractor):
         Each URL+timestamp represents a distinct visit event.
         Deduplication/aggregation can be done at query or report level.
         """
-        from urllib.parse import urlparse
-
         normalized_logical_path = normalize_evidence_path(file_entry["logical_path"])
         url_data = []
 
@@ -1152,11 +1174,11 @@ class ChromiumSessionsExtractor(BaseExtractor):
             if not url or url.startswith(("about:", "chrome:", "chrome-extension:", "javascript:", "data:")):
                 continue
 
-            parsed = urlparse(url)
+            domain, scheme = domain_and_scheme(url)
             url_data.append({
                 "url": url,
-                "domain": parsed.netloc or None,
-                "scheme": parsed.scheme or None,
+                "domain": domain,
+                "scheme": scheme,
                 "discovered_by": discovered_by,
                 "run_id": run_id,
                 "source_path": normalized_logical_path,
@@ -1170,11 +1192,11 @@ class ChromiumSessionsExtractor(BaseExtractor):
             if not url or url.startswith(("about:", "chrome:", "chrome-extension:", "javascript:", "data:")):
                 continue
 
-            parsed = urlparse(url)
+            domain, scheme = domain_and_scheme(url)
             url_data.append({
                 "url": url,
-                "domain": parsed.netloc or None,
-                "scheme": parsed.scheme or None,
+                "domain": domain,
+                "scheme": scheme,
                 "discovered_by": discovered_by,
                 "run_id": run_id,
                 "source_path": normalized_logical_path,

@@ -48,6 +48,8 @@ from pathlib import Path
 
 from core.logging import get_logger
 
+from ...._shared.unread_parts import PartNotRead, UnreadParts, read_all
+
 LOGGER = get_logger("extractors.browser.chromium.sessions.snss_parser")
 
 # File signature (SSNS = Sessions)
@@ -138,6 +140,26 @@ KNOWN_COMMAND_IDS = {
     CMD_INITIAL_STATE_MARKER,
 }
 
+# The command that holds the navigation entries, per kind of file
+NAVIGATION_COMMANDS = {
+    "session": frozenset({CMD_UPDATE_TAB_NAVIGATION}),
+    "tabs": frozenset({CMD_TAB_UPDATE_TAB_NAVIGATION}),
+}
+
+# Smallest payload of the commands of fixed size, as the parse_* functions
+# read them. The ids are those of a Session_* file; in a Tabs_* file they
+# stand for other commands.
+SESSION_COMMAND_SIZES = {
+    CMD_SET_TAB_WINDOW: 8,
+    CMD_SET_TAB_INDEX_IN_WINDOW: 8,
+    CMD_SET_SELECTED_NAVIGATION_INDEX: 8,
+    CMD_SET_SELECTED_TAB_IN_INDEX: 8,
+    CMD_SET_PINNED_STATE: 5,
+    CMD_TAB_CLOSED: 12,
+    CMD_WINDOW_CLOSED: 12,
+    CMD_LAST_ACTIVE_TIME: 16,
+}
+
 # Windows epoch offset (microseconds from 1601-01-01 to 1970-01-01)
 WINDOWS_EPOCH_OFFSET_MICROS = 11644473600000000
 
@@ -207,11 +229,40 @@ class PickleReader:
     - Integers: 4 bytes (int32)
     - Int64: 8 bytes
     - Bool: 1 byte (but aligned)
+
+    A value that is not there is None. When a value does not fit into the
+    data, ``damaged`` says so, and every later read gives None, as in
+    Chromium: what follows would be read from the wrong place (#233).
     """
 
     def __init__(self, data: bytes):
         self.data = data
         self.pos = 0
+        self.damaged: Optional[str] = None
+
+    def _does_not_fit(self, reason: str) -> None:
+        if self.damaged is None and self.remaining > 0:
+            self.damaged = reason
+        self.pos = len(self.data)
+
+    def _read_number(self, code: str, size: int) -> Optional[int]:
+        if self.remaining < size:
+            self._does_not_fit("a number is cut off")
+            return None
+        value = struct.unpack_from(code, self.data, self.pos)[0]
+        self.pos += size
+        return value
+
+    def _read_text(self, size: int, encoding: str) -> Optional[str]:
+        """A text of ``size`` bytes, padded to 4."""
+        if not 0 <= size <= self.remaining:
+            # Also when nothing follows the length
+            self.damaged = self.damaged or f"a text of {size} byte(s) does not fit"
+            self.pos = len(self.data)
+            return None
+        value = self.data[self.pos:self.pos + size].decode(encoding, errors="replace")
+        self.pos += size + (4 - size % 4) % 4
+        return value
 
     @property
     def remaining(self) -> int:
@@ -219,27 +270,15 @@ class PickleReader:
 
     def read_int32(self) -> Optional[int]:
         """Read a 4-byte signed integer."""
-        if self.remaining < 4:
-            return None
-        value = struct.unpack_from('<i', self.data, self.pos)[0]
-        self.pos += 4
-        return value
+        return self._read_number('<i', 4)
 
     def read_uint32(self) -> Optional[int]:
         """Read a 4-byte unsigned integer."""
-        if self.remaining < 4:
-            return None
-        value = struct.unpack_from('<I', self.data, self.pos)[0]
-        self.pos += 4
-        return value
+        return self._read_number('<I', 4)
 
     def read_int64(self) -> Optional[int]:
         """Read an 8-byte signed integer."""
-        if self.remaining < 8:
-            return None
-        value = struct.unpack_from('<q', self.data, self.pos)[0]
-        self.pos += 8
-        return value
+        return self._read_number('<q', 8)
 
     def read_bool(self) -> Optional[bool]:
         """Read a boolean (aligned to 4 bytes in pickle)."""
@@ -252,42 +291,13 @@ class PickleReader:
     def read_string(self) -> Optional[str]:
         """Read a length-prefixed UTF-8 string."""
         length = self.read_int32()
-        if length is None or length < 0:
-            return None
-        if length == 0:
-            return ""
-        if self.remaining < length:
-            return None
-        try:
-            value = self.data[self.pos:self.pos + length].decode('utf-8', errors='replace')
-        except Exception:
-            value = ""
-        self.pos += length
-        # Align to 4 bytes
-        padding = (4 - (length % 4)) % 4
-        self.pos += padding
-        return value
+        return None if length is None else self._read_text(length, 'utf-8')
 
     def read_string16(self) -> Optional[str]:
         """Read a length-prefixed UTF-16LE string."""
         # Length is number of char16_t, so byte length is 2x
         char_count = self.read_int32()
-        if char_count is None or char_count < 0:
-            return None
-        if char_count == 0:
-            return ""
-        byte_length = char_count * 2
-        if self.remaining < byte_length:
-            return None
-        try:
-            value = self.data[self.pos:self.pos + byte_length].decode('utf-16-le', errors='replace')
-        except Exception:
-            value = ""
-        self.pos += byte_length
-        # Align to 4 bytes
-        padding = (4 - (byte_length % 4)) % 4
-        self.pos += padding
-        return value
+        return None if char_count is None else self._read_text(char_count * 2, 'utf-16-le')
 
 
 def _windows_time_to_datetime(microseconds: int) -> Optional[datetime]:
@@ -304,7 +314,9 @@ def _windows_time_to_datetime(microseconds: int) -> Optional[datetime]:
         return None
 
 
-def parse_navigation_entry(payload: bytes, tab_id: int) -> Optional[tuple[int, NavigationEntry]]:
+def parse_navigation_entry(
+    payload: bytes, tab_id: int, errors: Optional[List[Exception]] = None
+) -> Optional[tuple[int, NavigationEntry]]:
     """
     Parse a navigation entry from UpdateTabNavigation command payload.
 
@@ -319,9 +331,13 @@ def parse_navigation_entry(payload: bytes, tab_id: int) -> Optional[tuple[int, N
       - 4 bytes: transition_type
       - ... optional fields
 
-    Returns (tab_id, NavigationEntry) or None on error.
+    Returns (tab_id, NavigationEntry) or None on error: the URL could not be
+    read. ``errors`` takes the reason, also for an entry of which the end
+    could not be read: the fields from there on are empty.
     """
+    errors = [] if errors is None else errors
     if len(payload) < 16:  # Minimum: header + tab_id + index + url_len
+        errors.append(ValueError(f"the command has only {len(payload)} byte(s)"))
         return None
 
     reader = PickleReader(payload)
@@ -344,6 +360,7 @@ def parse_navigation_entry(payload: bytes, tab_id: int) -> Optional[tuple[int, N
     # virtual_url (this is the actual URL)
     url = reader.read_string()
     if url is None:
+        errors.append(ValueError(reader.damaged or "the command has no URL"))
         return None
     entry.url = url
 
@@ -353,7 +370,7 @@ def parse_navigation_entry(payload: bytes, tab_id: int) -> Optional[tuple[int, N
         entry.title = title
 
     # encoded_page_state (skip it, can be large)
-    page_state = reader.read_string()
+    reader.read_string()
 
     # transition_type
     transition = reader.read_int32()
@@ -398,6 +415,10 @@ def parse_navigation_entry(payload: bytes, tab_id: int) -> Optional[tuple[int, N
         if status_code is not None:
             entry.http_status_code = status_code
 
+    if reader.damaged or transition is None:
+        # Chromium writes the fields up to the transition always
+        errors.append(ValueError(reader.damaged or "the entry ends before the transition"))
+
     return (payload_tab_id, entry)
 
 
@@ -409,7 +430,7 @@ def parse_last_active_time(payload: bytes) -> Optional[tuple[int, datetime]]:
     - 4 bytes: padding/unknown (always 0)
     - 8 bytes: timestamp (Windows epoch microseconds)
     """
-    if len(payload) < 16:  # 4 bytes tab_id + 4 bytes padding + 8 bytes timestamp
+    if len(payload) < SESSION_COMMAND_SIZES[CMD_LAST_ACTIVE_TIME]:
         return None
 
     tab_id = struct.unpack_from('<i', payload, 0)[0]
@@ -424,7 +445,7 @@ def parse_last_active_time(payload: bytes) -> Optional[tuple[int, datetime]]:
 
 def parse_set_tab_window(payload: bytes) -> Optional[tuple[int, int]]:
     """Parse SetTabWindow command payload. Returns (window_id, tab_id)."""
-    if len(payload) < 8:
+    if len(payload) < SESSION_COMMAND_SIZES[CMD_SET_TAB_WINDOW]:
         return None
     window_id = struct.unpack_from('<i', payload, 0)[0]
     tab_id = struct.unpack_from('<i', payload, 4)[0]
@@ -433,7 +454,7 @@ def parse_set_tab_window(payload: bytes) -> Optional[tuple[int, int]]:
 
 def parse_set_tab_index_in_window(payload: bytes) -> Optional[tuple[int, int]]:
     """Parse SetTabIndexInWindow command payload. Returns (tab_id, index)."""
-    if len(payload) < 8:
+    if len(payload) < SESSION_COMMAND_SIZES[CMD_SET_TAB_INDEX_IN_WINDOW]:
         return None
     tab_id = struct.unpack_from('<i', payload, 0)[0]
     index = struct.unpack_from('<i', payload, 4)[0]
@@ -442,7 +463,7 @@ def parse_set_tab_index_in_window(payload: bytes) -> Optional[tuple[int, int]]:
 
 def parse_set_pinned_state(payload: bytes) -> Optional[tuple[int, bool]]:
     """Parse SetPinnedState command payload. Returns (tab_id, is_pinned)."""
-    if len(payload) < 5:
+    if len(payload) < SESSION_COMMAND_SIZES[CMD_SET_PINNED_STATE]:
         return None
     tab_id = struct.unpack_from('<i', payload, 0)[0]
     is_pinned = payload[4] != 0
@@ -451,7 +472,7 @@ def parse_set_pinned_state(payload: bytes) -> Optional[tuple[int, bool]]:
 
 def parse_selected_navigation_index(payload: bytes) -> Optional[tuple[int, int]]:
     """Parse SetSelectedNavigationIndex command payload. Returns (tab_id, index)."""
-    if len(payload) < 8:
+    if len(payload) < SESSION_COMMAND_SIZES[CMD_SET_SELECTED_NAVIGATION_INDEX]:
         return None
     tab_id = struct.unpack_from('<i', payload, 0)[0]
     index = struct.unpack_from('<i', payload, 4)[0]
@@ -460,7 +481,7 @@ def parse_selected_navigation_index(payload: bytes) -> Optional[tuple[int, int]]
 
 def parse_selected_tab_in_index(payload: bytes) -> Optional[tuple[int, int]]:
     """Parse SetSelectedTabInIndex command payload. Returns (window_id, index)."""
-    if len(payload) < 8:
+    if len(payload) < SESSION_COMMAND_SIZES[CMD_SET_SELECTED_TAB_IN_INDEX]:
         return None
     window_id = struct.unpack_from('<i', payload, 0)[0]
     index = struct.unpack_from('<i', payload, 4)[0]
@@ -469,7 +490,7 @@ def parse_selected_tab_in_index(payload: bytes) -> Optional[tuple[int, int]]:
 
 def parse_closed(payload: bytes) -> Optional[tuple[int, Optional[datetime]]]:
     """Parse TabClosed/WindowClosed command payload. Returns (id, close_time)."""
-    if len(payload) < 12:
+    if len(payload) < SESSION_COMMAND_SIZES[CMD_TAB_CLOSED]:
         return None
     item_id = struct.unpack_from('<i', payload, 0)[0]
     # close_time is at offset 4, but there may be padding
@@ -478,34 +499,38 @@ def parse_closed(payload: bytes) -> Optional[tuple[int, Optional[datetime]]]:
     return (item_id, close_time)
 
 
-def _read_commands(data: bytes) -> Iterator[tuple[int, bytes]]:
+def _read_commands(data: bytes, pos: int = 0) -> Iterator[tuple[int, bytes]]:
     """
-    Read commands from SNSS file data (after header).
+    Read commands from SNSS file data, from ``pos`` (after the header).
 
-    Yields (command_id, payload) tuples.
+    Yields (command_id, payload) tuples. Raises ``PartNotRead`` when the
+    commands do not go to the end of the data (#233).
     """
-    pos = 0
+    commands = 0
+
+    def stopped(reason: str) -> PartNotRead:
+        return PartNotRead(f"read to byte {start} of {len(data)}: {reason}", rows_read=commands)
 
     while pos < len(data):
+        start = pos
         # Command size (2 bytes)
         if pos + 2 > len(data):
-            break
+            raise stopped("the size of the next command is cut off")
         command_size = struct.unpack_from('<H', data, pos)[0]
         pos += 2
 
         if command_size == 0:
-            # Empty command indicates end or error
-            break
+            raise stopped("the next command has the size 0")
 
         if pos + command_size > len(data):
-            # Incomplete command
-            break
+            raise stopped(f"the next command has {command_size} byte(s) and is cut off")
 
         # Command ID is first byte of payload
         command_id = data[pos]
         payload = data[pos + 1:pos + command_size]
 
         pos += command_size
+        commands += 1
 
         yield (command_id, payload)
 
@@ -531,17 +556,29 @@ def parse_snss_file(file_path: Path) -> SNSSParseResult:
     return parse_snss_data(data)
 
 
-def parse_snss_data(data: bytes) -> SNSSParseResult:
+def parse_snss_data(
+    data: bytes, *, kind: Optional[str] = None, unread: Optional[UnreadParts] = None
+) -> SNSSParseResult:
     """
     Parse SNSS data from bytes.
 
     Args:
         data: Raw SNSS file data
+        kind: ``session`` or ``tabs``, the kind of the file: a command that
+            cannot be read is counted only when the kind says what it is.
+            Without it only the navigation entries are counted.
+        unread: Takes what of the commands could not be read (#233). Without
+            it this parser does not raise, unlike the others: the reasons are
+            in ``errors`` of the result
 
     Returns:
-        SNSSParseResult with parsed data
+        SNSSParseResult with parsed data. ``is_valid`` is false when no
+        command can be read at all; ``errors`` then has the reason
     """
     result = SNSSParseResult()
+    parts = UnreadParts("SNSS", "", "") if unread is None else unread
+    navigation_commands = NAVIGATION_COMMANDS.get(kind or "", frozenset().union(*NAVIGATION_COMMANDS.values()))
+    command_sizes = SESSION_COMMAND_SIZES if kind == "session" else {}
 
     if len(data) < 8:
         result.errors.append("File too small for header")
@@ -573,20 +610,28 @@ def parse_snss_data(data: bytes) -> SNSSParseResult:
     all_navigation_entries: List[NavigationEntry] = []
     unknown_commands: set = set()
 
-    # Parse commands
-    command_data = data[8:]  # Skip header
-
-    for command_id, payload in _read_commands(command_data):
+    # Parse commands (skip header)
+    for command_id, payload in read_all(_read_commands(data, 8), "session commands", parts):
         result.total_commands += 1
 
         # Track unknown command IDs for schema warnings
         if command_id not in KNOWN_COMMAND_IDS:
             unknown_commands.add(command_id)
 
+        if len(payload) < command_sizes.get(command_id, 0):
+            parts.rows("session commands", "command(s)").add(
+                ValueError(f"command {command_id} has only {len(payload)} byte(s)")
+            )
+            continue
+
         try:
             # Navigation entries: command 6 in Session_* files, command 1 in Tabs_* files
             if command_id in (CMD_UPDATE_TAB_NAVIGATION, CMD_TAB_UPDATE_TAB_NAVIGATION):
-                parsed = parse_navigation_entry(payload, 0)
+                errors: List[Exception] = []
+                parsed = parse_navigation_entry(payload, 0, errors)
+                if errors and command_id in navigation_commands:
+                    counter = parts.values if parsed else parts.rows
+                    counter("navigation entries", "entry(s)").add(errors[0])
                 if parsed:
                     tab_id, entry = parsed
                     if tab_id not in tabs:
@@ -658,13 +703,15 @@ def parse_snss_data(data: bytes) -> SNSSParseResult:
                     windows.pop(window_id, None)
 
         except Exception as e:
-            LOGGER.debug("Error parsing command %d: %s", command_id, e)
+            parts.rows("session commands", "command(s)").add(e)
 
     # Convert to lists and populate result
     result.tabs = list(tabs.values())
     result.windows = list(windows.values())
     result.navigation_entries = all_navigation_entries
     result.unknown_commands = unknown_commands
+    if unread is None:
+        result.errors.extend(parts.reasons)
 
     return result
 

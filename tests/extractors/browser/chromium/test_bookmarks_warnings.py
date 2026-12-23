@@ -17,6 +17,7 @@ import json
 import pytest
 from unittest.mock import MagicMock
 
+from extractors._shared.unread_parts import PartNotRead, UnreadParts
 from extractors.browser.chromium.bookmarks._parser import (
     parse_bookmarks_json,
     get_bookmark_stats,
@@ -384,29 +385,28 @@ class TestEdgeCases:
         )
 
     def test_empty_roots_no_warnings(self, warning_collector):
-        """Empty roots should not cause warnings."""
+        """Empty roots are an error of the file (#233), not a schema warning."""
         data = {"checksum": "abc", "roots": {}, "version": 1}
 
-        bookmarks = list(parse_bookmarks_json(
-            data,
-            warning_collector=warning_collector,
-            source_file="Bookmarks",
-        ))
+        with pytest.raises(PartNotRead):
+            list(parse_bookmarks_json(
+                data,
+                warning_collector=warning_collector,
+                source_file="Bookmarks",
+            ))
 
-        assert bookmarks == []
         assert len(warning_collector._warnings) == 0
 
-    def test_missing_roots_no_crash(self, warning_collector):
-        """Missing roots key should not crash."""
+    def test_missing_roots_is_an_error(self, warning_collector):
+        """A file without the root folders is an error (#233)."""
         data = {"checksum": "abc", "version": 1}
 
-        bookmarks = list(parse_bookmarks_json(
-            data,
-            warning_collector=warning_collector,
-            source_file="Bookmarks",
-        ))
-
-        assert bookmarks == []
+        with pytest.raises(PartNotRead):
+            list(parse_bookmarks_json(
+                data,
+                warning_collector=warning_collector,
+                source_file="Bookmarks",
+            ))
 
     def test_deeply_nested_folders(self, warning_collector):
         """Handle deeply nested folder structures."""
@@ -463,13 +463,16 @@ class TestEdgeCases:
             "version": 1,
         }
 
+        unread = UnreadParts("Chromium Bookmarks", "Bookmarks", "copy")
         bookmarks = list(parse_bookmarks_json(
             data,
             warning_collector=warning_collector,
             source_file="Bookmarks",
+            unread=unread,
         ))
 
-        # Should still parse, just with None timestamp
+        # Should still parse, just with None timestamp; the value is counted
+        assert unread
         assert len(bookmarks) == 1
         assert bookmarks[0].date_added is None
         assert bookmarks[0].date_added_iso is None

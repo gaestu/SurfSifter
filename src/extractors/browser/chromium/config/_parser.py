@@ -6,7 +6,11 @@ import json
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from core.database.helpers.sql_utils import bindable_record
 from core.logging import get_logger
+
+from ...._shared.unread_json import json_object, json_type
+from ...._shared.unread_parts import PartNotRead, UnreadParts
 
 LOGGER = get_logger("extractors.browser.chromium.config.parser")
 
@@ -88,8 +92,13 @@ def parse_preferences_config(
     logical_path: Optional[str] = None,
     forensic_path: Optional[str] = None,
     warning_collector: Optional[Any] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
-    """Extract allowlisted profile-level Chromium Preferences records."""
+    """Extract allowlisted profile-level Chromium Preferences records.
+
+    ``unread`` takes the settings that could not be read; without it the
+    first one raises ``PartNotRead`` (#233).
+    """
     return _parse_config_specs(
         preferences_data,
         PREFERENCES_CONFIG_SPECS,
@@ -102,6 +111,7 @@ def parse_preferences_config(
         logical_path=logical_path,
         forensic_path=forensic_path,
         warning_collector=warning_collector,
+        unread=unread,
         artifact_type="preferences",
     )
 
@@ -117,8 +127,10 @@ def parse_local_state_config(
     logical_path: Optional[str] = None,
     forensic_path: Optional[str] = None,
     warning_collector: Optional[Any] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
-    """Extract allowlisted user-data-root Chromium Local State records."""
+    """Extract allowlisted user-data-root Chromium Local State records
+    (``unread`` as for ``parse_preferences_config``)."""
     return _parse_config_specs(
         local_state_data,
         LOCAL_STATE_CONFIG_SPECS,
@@ -131,6 +143,7 @@ def parse_local_state_config(
         logical_path=logical_path,
         forensic_path=forensic_path,
         warning_collector=warning_collector,
+        unread=unread,
         artifact_type="local_state",
     )
 
@@ -148,6 +161,7 @@ def _parse_config_specs(
     logical_path: Optional[str],
     forensic_path: Optional[str],
     warning_collector: Optional[Any],
+    unread: Optional[UnreadParts],
     artifact_type: str,
 ) -> List[Dict[str, Any]]:
     if not isinstance(data, dict):
@@ -159,16 +173,23 @@ def _parse_config_specs(
             item_value=type(data).__name__,
             expected="dict",
         )
-        return []
+    json_object(data, "the content of the file")
 
     records: List[Dict[str, Any]] = []
+    blocked = set()
     seen_keys: Dict[Tuple[str, str], Tuple[str, Optional[str]]] = {}
     for spec in specs:
-        found, value = _get_nested(data, spec.path)
+        try:
+            found, value = _get_nested(data, spec.path)
+        except _PathBlocked as error:
+            if unread is None:
+                raise
+            if error.path not in blocked:
+                blocked.add(error.path)
+                unread.add(f"settings under {error.path}", error)
+            continue
         if not found:
             continue
-
-        serialized_value = None if value is None else _serialize_config_value(value)
 
         if value is not None and not isinstance(value, spec.expected_types):
             _add_type_warning(
@@ -179,7 +200,13 @@ def _parse_config_specs(
                 item_value=type(value).__name__,
                 expected="|".join(t.__name__ for t in spec.expected_types),
             )
+            error = PartNotRead(f"{spec.path} is {json_type(value)}")
+            if unread is None:
+                raise error
+            unread.rows("settings", "setting(s)").add(error)
             continue
+
+        serialized_value = None if value is None else _serialize_config_value(value)
 
         key = (spec.config_type, spec.config_key)
         if key in seen_keys:
@@ -198,7 +225,8 @@ def _parse_config_specs(
             continue
         seen_keys[key] = (spec.path, serialized_value)
 
-        records.append({
+        # A JSON text can hold characters SQLite cannot store
+        records.append(bindable_record({
             "run_id": run_id,
             "browser": browser,
             "profile": profile,
@@ -212,15 +240,30 @@ def _parse_config_specs(
             "logical_path": logical_path or source_path,
             "forensic_path": forensic_path,
             "notes": spec.notes,
-        })
+        }))
 
     return records
 
 
+class _PathBlocked(PartNotRead):
+    """What should be an object with settings is something else."""
+
+    def __init__(self, path: str, value: object) -> None:
+        super().__init__(f"{path} is {json_type(value)}, not an object")
+        self.path = path
+
+
 def _get_nested(data: dict, path: str) -> Tuple[bool, Any]:
+    """Whether ``path`` is in the file, and its value. ``_PathBlocked`` when
+    something on the way to it is neither an object nor null."""
     current: Any = data
-    for part in path.split("."):
-        if not isinstance(current, dict) or part not in current:
+    parts = path.split(".")
+    for depth, part in enumerate(parts):
+        if current is None:
+            return False, None
+        if not isinstance(current, dict):
+            raise _PathBlocked(".".join(parts[:depth]), current)
+        if part not in current:
             return False, None
         current = current[part]
     return True, current

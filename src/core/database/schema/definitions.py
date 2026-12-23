@@ -139,9 +139,12 @@ def _platform_detections_pre_insert(record: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _coerce_truthy(record: Dict[str, Any], keys: List[str]) -> Dict[str, Any]:
+    """1 or 0; a key that is not there is 0. None is a value that could not
+    be read (#233): it stays NULL."""
     updated = dict(record)
     for key in keys:
-        updated[key] = 1 if updated.get(key) else 0
+        value = updated.get(key, 0)
+        updated[key] = None if value is None else 1 if value else 0
     return updated
 
 

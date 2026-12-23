@@ -18,7 +18,7 @@ Initial implementation for schema warning support
 
 from __future__ import annotations
 
-from typing import Dict, Set
+from typing import Dict, FrozenSet, Set
 
 
 # =============================================================================
@@ -187,8 +187,33 @@ CHROMIUM_PERMISSION_TYPES: Dict[str, str] = {
     "flash_data": "flash",
 }
 
+# The types whose "setting" is one number, the permission (the registry of
+# components/content_settings/core/browser/content_settings_registry.cc,
+# versions 80 and 130). The other types of the same object hold data of a
+# site (engagement, client hints, ...) as an object or a list: an entry of
+# theirs without a permission is no fault.
+CONTENT_SETTING_TYPES: FrozenSet[str] = frozenset({
+    "3pcd_heuristics_grants", "3pcd_support", "access_to_get_all_screens_media_in_session",
+    "accessibility_events", "anti_abuse", "ar", "auto_dark_web_content", "auto_picture_in_picture",
+    "automatic_downloads", "automatic_fullscreen", "autoplay", "background_sync", "bluetooth_guard",
+    "bluetooth_scanning", "camera_pan_tilt_zoom", "captured_surface_control", "clipboard", "cookies",
+    "direct_sockets", "display_media_system_audio", "durable_storage",
+    "file_system_access_extended_permission", "file_system_access_restore_permission",
+    "file_system_read_guard", "file_system_write_guard", "geolocation", "hand_tracking", "hid_guard",
+    "idle_detection", "images", "insecure_private_network", "javascript", "javascript_jit",
+    "javascript_optimizer", "keyboard_lock", "legacy_cookie_access", "local_fonts", "media_stream_camera",
+    "media_stream_mic", "midi_sysex", "mixed_script", "native_file_system_write_guard", "nfc", "nfc_devices",
+    "notifications", "payment_handler", "periodic_background_sync", "plugins", "pointer_lock", "popups",
+    "ppapi_broker", "private_network_guard", "protected_media_identifier", "protocol_handler",
+    "request_desktop_site", "sensors", "serial_guard", "smart_card_guard", "sound", "speaker_selection",
+    "storage_access", "storage_access_header_origin_trial", "subresource_filter",
+    "third_party_storage_partitioning", "top_level_3pcd_origin_trial", "top_level_3pcd_support",
+    "top_level_storage_access", "tracking_protection", "usb_guard", "vr", "web_app_installation",
+    "web_printing", "webid_api", "webid_auto_reauthn", "window_placement",
+})
+
 # Known permission type keys (for detecting unknowns)
-KNOWN_EXCEPTION_KEYS: Set[str] = set(CHROMIUM_PERMISSION_TYPES.keys())
+KNOWN_EXCEPTION_KEYS: Set[str] = set(CHROMIUM_PERMISSION_TYPES) | CONTENT_SETTING_TYPES
 
 
 # =============================================================================

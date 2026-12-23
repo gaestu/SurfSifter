@@ -395,7 +395,7 @@ class TestIngestionSamePathOnTwoPartitions:
         counts = extractor.run_ingestion(output_dir, evidence_db, evidence_id, {}, mock_callbacks()).counts
 
         rows = get_hsts_entries(evidence_db, evidence_id)
-        assert counts == {"hsts_entries": 4}
+        assert counts == {"hsts_entries": 4, "failed_files": 0}
         assert len(rows) == 4
         shared = sorted(
             (r["partition_index"], r["expiry"], r["include_subdomains"], r["entry_type"])

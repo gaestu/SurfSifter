@@ -445,7 +445,7 @@ def _icon_rows(conn: sqlite3.Connection, unread: Optional[UnreadParts]) -> Itera
             error = ValueError("the table favicons has no row for the icon of a picture")
             if unread is None:
                 raise error
-            unread.rows("icons", "value(s) of kept row(s)").add(error)
+            unread.values("icons").add(error)
         # 0 is an icon without a type
         return {**row, "icon_type": 1 if row["icon_type"] == 0 else row["icon_type"]}
 

@@ -405,6 +405,5 @@ def report_read_state(
         ),
         context_json={"partition_index": partition_index, "kind": state.kind, **state.record()},
     )
-    collector.make_bindable()
     collector.flush_to_database(evidence_conn, commit=False)
     return state

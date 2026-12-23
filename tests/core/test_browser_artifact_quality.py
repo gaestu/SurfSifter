@@ -454,17 +454,22 @@ class TestBrowserConfigParser:
         """Unexpected allowlisted value types should be warned and skipped."""
         from unittest.mock import Mock
 
+        from extractors._shared.unread_parts import UnreadParts
         from extractors.browser.chromium.config._parser import parse_preferences_config
 
         warning_collector = Mock()
+        unread = UnreadParts("Browser Config", "/Preferences", "copy")
         records = parse_preferences_config(
             {"session": {"startup_urls": "https://not-a-list.example"}},
             "chrome", "Default", "/Preferences", run_id="run_42",
-            warning_collector=warning_collector,
+            warning_collector=warning_collector, unread=unread,
         )
 
         assert records == []
         warning_collector.add_warning.assert_called_once()
+        assert unread.reasons == [
+            "settings: 1 setting(s) not read, the first: session.startup_urls is a text"
+        ]
 
     def test_numeric_values_are_serialized(self):
         """Numeric allowlisted values should be stored as deterministic strings."""

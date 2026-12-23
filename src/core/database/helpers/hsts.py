@@ -46,7 +46,7 @@ def insert_hsts_entry(
         "profile": kwargs.get("profile"),
         "domain": domain,
         "expiry_utc": kwargs.get("expiry_utc"),
-        "include_subdomains": kwargs.get("include_subdomains"),
+        "include_subdomains": kwargs.get("include_subdomains", 0),
         "mode": kwargs.get("mode"),
         "entry_type": kwargs.get("entry_type"),
         "run_id": kwargs.get("run_id"),

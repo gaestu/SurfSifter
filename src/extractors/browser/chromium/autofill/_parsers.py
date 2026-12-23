@@ -821,7 +821,7 @@ def parse_edge_autofill_block_list(
                 error = ValueError("date_created is a text and not a time")
                 if unread is None:
                     raise error
-                unread.rows(part, "value(s) of kept row(s)").add(error)
+                unread.values(part).add(error)
         if date_created and isinstance(date_created, (int, float)):
             dt = unix_to_datetime(date_created)
             date_created_utc = dt.isoformat() if dt else None

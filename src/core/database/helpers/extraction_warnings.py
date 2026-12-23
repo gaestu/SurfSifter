@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
+from .sql_utils import bindable_value
+
 if TYPE_CHECKING:
     import sqlite3
 
@@ -129,6 +131,11 @@ def insert_extraction_warnings(
     """
     Insert multiple extraction warnings in a batch.
 
+    Names and values of the warnings come from the evidence: what SQLite
+    cannot store is written as text (``bindable_value``), so that one such
+    warning does not cost the others or the rows of the same transaction
+    (#134, #233).
+
     Each warning dict should have:
         - run_id: str
         - extractor_name: str
@@ -157,7 +164,7 @@ def insert_extraction_warnings(
     rows = []
     for w in warnings:
         context_str = json.dumps(w.get("context_json")) if w.get("context_json") else None
-        rows.append((
+        rows.append(tuple(bindable_value(value) for value in (
             evidence_id,
             w["run_id"],
             w["extractor_name"],
@@ -169,7 +176,7 @@ def insert_extraction_warnings(
             w["item_name"],
             w.get("item_value"),
             context_str,
-        ))
+        )))
 
     conn.executemany(
         """

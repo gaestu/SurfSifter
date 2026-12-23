@@ -551,9 +551,6 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                 stats.finish_run(evidence_id, self.metadata.name, status="cancelled")
             return {"accounts": 0, "devices": 0}
 
-        # The texts of the schema warnings come from the evidence too (#134)
-        warning_collector.make_bindable()
-
         callbacks.on_step("Writing sync data")
         try:
             results = self._replace_run_rows(

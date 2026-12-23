@@ -26,7 +26,6 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
-from urllib.parse import urlparse
 
 from PySide6.QtWidgets import QWidget
 
@@ -50,12 +49,14 @@ from ...._shared.file_list_discovery import (
     record_discovery_notes,
     record_skipped_partition,
 )
-from ...._shared.timestamps import webkit_to_datetime
+from ...._shared.timestamps import webkit_to_iso
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from extractors._shared.file_unit import file_unit
-from .._parsers import detect_browser_from_path, extract_profile_from_path
+from extractors._shared.unread_json import JsonEntry, load_json_object, object_at, part_at, read_entries
+from extractors._shared.unread_parts import UnreadParts
+from .._parsers import detect_browser_from_path, domain_and_scheme, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     EmbeddedRootPathIndex,
@@ -74,6 +75,7 @@ from core.database import (
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
+from core.database.helpers.sql_utils import bindable_record
 from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.site_engagement")
@@ -351,6 +353,7 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
 
         total_site_engagement = 0
         total_media_engagement = 0
+        failed_files = 0
         url_records = []  # Collect URLs for unified urls table
 
         # Create warning collector for schema warnings
@@ -400,6 +403,7 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
                     )
 
                     # A file that fails leaves no row
+                    unread = UnreadParts("Site Engagement", file_entry["logical_path"], db_path)
                     with file_unit(evidence_conn) as conn:
                         site_count, media_count, urls = self._parse_preferences_file(
                             db_path,
@@ -409,22 +413,30 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
                             conn,
                             callbacks,
                             warning_collector=warning_collector,
+                            unread=unread,
                         )
+                        # A file read in part is not "ok" (#233)
                         update_inventory_ingestion_status(
                             conn,
                             inventory_id=inventory_id,
-                            status="ok",
+                            status=unread.status,
                             records_parsed=site_count + media_count,
+                            notes=unread.note,
                         )
 
                     total_site_engagement += site_count
                     total_media_engagement += media_count
+                    if unread:
+                        failed_files += 1
 
                     # Collect URLs for cross-posting
                     url_records.extend(urls)
 
                 except Exception as e:
-                    error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
+                    failed_files += 1
+                    error_msg = (
+                        f"Failed to ingest {file_entry['logical_path']} (copy {file_entry['extracted_path']}): {e}"
+                    )
                     LOGGER.error(error_msg, exc_info=True)
                     callbacks.on_error(error_msg, "")
 
@@ -461,7 +473,9 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
                 site_engagement=total_site_engagement,
                 media_engagement=total_media_engagement,
             )
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, status="partial" if failed_files else "success")
 
         callbacks.on_log(
             f"Ingested {total_site_engagement} site engagement + {total_media_engagement} media engagement = {total_records} total",
@@ -473,6 +487,7 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
             "site_engagement": total_site_engagement,
             "media_engagement": total_media_engagement,
             "urls_table": urls_table_count,
+            "failed_files": failed_files,
         }
 
     # =========================================================================
@@ -656,8 +671,13 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: Optional[UnreadParts] = None,
     ) -> Tuple[int, int, List[Dict]]:
         """Parse Chromium Preferences JSON for engagement data.
+
+        What cannot be read is added to ``unread`` and reported, the rest is
+        stored; ``PartNotRead`` is raised when nothing could be read (#233),
+        and without ``unread`` for the first thing that cannot be read.
 
         Args:
             file_path: Path to extracted Preferences file
@@ -667,6 +687,7 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
             evidence_conn: Database connection
             callbacks: Extraction callbacks
             warning_collector: Optional warning collector for schema warnings
+            unread: Takes what of the file could not be read
 
         Returns:
             Tuple of (site_engagement_count, media_engagement_count, url_list)
@@ -675,184 +696,69 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
             raise FileNotFoundError(f"Preferences file not found: {file_path}")
 
         # A file that cannot be read is reported by the caller
-        prefs = json.loads(file_path.read_text(encoding='utf-8', errors='replace'))
+        prefs = load_json_object(file_path)
 
         browser = file_entry["browser"]
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
         profile = file_entry.get("profile", "Default")
         source_file = file_entry.get("logical_path", file_path.name)
 
-        site_records = []
-        media_records = []
-        url_list = []
+        source = {
+            "browser": browser,
+            "profile": profile,
+            "run_id": run_id,
+            "source_path": file_entry["logical_path"],
+            "discovered_by": discovered_by,
+            "partition_index": file_entry.get("partition_index"),
+            "fs_type": file_entry.get("fs_type"),
+            "logical_path": file_entry["logical_path"],
+            "forensic_path": file_entry.get("forensic_path"),
+        }
 
-        # Navigate to content_settings.exceptions
-        content_settings = prefs.get("profile", {}).get("content_settings", {})
-        exceptions = content_settings.get("exceptions", {})
-
+        # A profile without a visit has no such entries
+        exceptions = object_at(prefs, "profile", "content_settings", "exceptions")
+        found: Dict[str, List[Dict[str, Any]]] = {}
         for engagement_type in self.ENGAGEMENT_TYPES:
-            origins = exceptions.get(engagement_type, {})
-            if not isinstance(origins, dict):
-                continue
+            part = engagement_type.replace("_", " ")
 
-            for origin, entry in origins.items():
-                if not isinstance(entry, dict):
-                    continue
-
-                # Track unknown entry keys
+            def record(origin: str, entry: JsonEntry) -> Dict[str, Any]:
                 if warning_collector:
-                    for key in entry.keys():
-                        if key not in ENGAGEMENT_SETTING_KEYS:
-                            warning_collector.add_warning(
-                                warning_type="json_unknown_key",
-                                item_name=f"exceptions.{engagement_type}.{key}",
-                                severity="info",
-                                category="json",
-                                artifact_type="site_engagement",
-                                source_file=source_file,
-                                item_value=str(type(entry[key]).__name__),
-                            )
+                    self._discover_unknown_keys(entry, engagement_type, source_file, warning_collector)
+                return self._engagement_record(origin, entry, engagement_type)
 
-                # Get the setting dict
-                setting = entry.get("setting", {})
-                if not isinstance(setting, dict):
-                    # Some entries have scalar setting values - skip
-                    continue
+            origins = part_at(object_at, exceptions, engagement_type, part=part, unread=unread)
+            found[engagement_type] = read_entries(origins.items(), record, part=part, unread=unread)
+        site_records, media_records = (found[name] for name in self.ENGAGEMENT_TYPES)
+        if unread is not None:
+            unread.raise_if_nothing(site_records, media_records)
+            unread.report(callbacks, LOGGER)
 
-                # Track unknown setting fields
-                if warning_collector:
-                    for key in setting.keys():
-                        if key not in ALL_ENGAGEMENT_SETTING_FIELDS:
-                            warning_collector.add_warning(
-                                warning_type="json_unknown_key",
-                                item_name=f"exceptions.{engagement_type}.setting.{key}",
-                                severity="info",
-                                category="json",
-                                artifact_type="site_engagement",
-                                source_file=source_file,
-                                item_value=str(type(setting[key]).__name__),
-                            )
-
-                # Parse timestamps
-                last_modified = entry.get("last_modified")
-                last_modified_utc = None
-                if last_modified:
-                    try:
-                        dt = webkit_to_datetime(int(last_modified))
-                        last_modified_utc = dt.isoformat() if dt else None
-                    except (ValueError, TypeError, OSError, OverflowError):
-                        pass
-
-                expiration = entry.get("expiration")
-                expiration_utc = None
-                if expiration:
-                    try:
-                        dt = webkit_to_datetime(int(expiration))
-                        expiration_utc = dt.isoformat() if dt else None
-                    except (ValueError, TypeError, OSError, OverflowError):
-                        pass
-
-                # Build base record
-                base_record = {
-                    "browser": browser,
-                    "profile": profile,
-                    "origin": origin,
-                    "engagement_type": engagement_type,
-                    "last_modified_webkit": last_modified,
-                    "expiration": expiration_utc,
-                    "model": entry.get("model"),
+        # Collect origin URLs for cross-posting
+        url_list = []
+        for row in [*site_records, *media_records]:
+            first_seen = row.pop("last_modified_utc")
+            origin_url = row["origin"].split(",")[0]
+            if origin_url.startswith(("http://", "https://")):
+                domain, scheme = domain_and_scheme(origin_url)
+                url_list.append(bindable_record({
+                    "url": origin_url,
+                    "domain": domain,
+                    "scheme": scheme,
+                    "discovered_by": discovered_by,
                     "run_id": run_id,
                     "source_path": file_entry["logical_path"],
-                    "discovered_by": discovered_by,
-                    "partition_index": file_entry.get("partition_index"),
-                    "fs_type": file_entry.get("fs_type"),
-                    "logical_path": file_entry["logical_path"],
-                    "forensic_path": file_entry.get("forensic_path"),
-                }
-
-                if engagement_type == "site_engagement":
-                    # Site engagement specific fields
-                    raw_score = setting.get("rawScore")
-
-                    last_engagement_time = setting.get("lastEngagementTime")
-                    last_engagement_utc = None
-                    if last_engagement_time:
-                        try:
-                            dt = webkit_to_datetime(int(last_engagement_time))
-                            last_engagement_utc = dt.isoformat() if dt else None
-                        except (ValueError, TypeError, OSError, OverflowError):
-                            pass
-
-                    last_shortcut_time = setting.get("lastShortcutLaunchTime")
-                    last_shortcut_utc = None
-                    if last_shortcut_time:
-                        try:
-                            dt = webkit_to_datetime(int(last_shortcut_time))
-                            last_shortcut_utc = dt.isoformat() if dt else None
-                        except (ValueError, TypeError, OSError, OverflowError):
-                            pass
-
-                    record = {
-                        **base_record,
-                        "raw_score": raw_score,
-                        "points_added_today": setting.get("pointsAddedToday"),
-                        "last_engagement_time_utc": last_engagement_utc,
-                        "last_shortcut_launch_time_utc": last_shortcut_utc,
-                        "has_high_score": setting.get("hasHighScore"),
-                        # Media-specific fields are null for site engagement
-                        "media_playbacks": None,
-                        "visits": None,
-                        "last_media_playback_time_utc": None,
-                    }
-                    site_records.append(record)
-
-                else:  # media_engagement
-                    # Media engagement specific fields
-                    last_playback_time = setting.get("lastMediaPlaybackTime")
-                    last_playback_utc = None
-                    if last_playback_time:
-                        try:
-                            dt = webkit_to_datetime(int(last_playback_time))
-                            last_playback_utc = dt.isoformat() if dt else None
-                        except (ValueError, TypeError, OSError, OverflowError):
-                            pass
-
-                    record = {
-                        **base_record,
-                        "media_playbacks": setting.get("mediaPlaybacks"),
-                        "visits": setting.get("visits"),
-                        "last_media_playback_time_utc": last_playback_utc,
-                        "has_high_score": setting.get("hasHighScore"),
-                        # Site-specific fields are null for media engagement
-                        "raw_score": None,
-                        "points_added_today": None,
-                        "last_engagement_time_utc": None,
-                        "last_shortcut_launch_time_utc": None,
-                    }
-                    media_records.append(record)
-
-                # Collect origin URL for cross-posting
-                origin_url = origin.split(",")[0] if "," in origin else origin
-                if origin_url and origin_url.startswith(("http://", "https://")):
-                    parsed = urlparse(origin_url)
-                    url_list.append({
-                        "url": origin_url,
-                        "domain": parsed.netloc or None,
-                        "scheme": parsed.scheme or None,
-                        "discovered_by": discovered_by,
-                        "run_id": run_id,
-                        "source_path": file_entry["logical_path"],
-                        "context": f"{engagement_type}:{browser}:{profile}",
-                        "first_seen_utc": last_modified_utc,
-                    })
+                    "context": f"{row['engagement_type']}:{browser}:{profile}",
+                    "first_seen_utc": first_seen,
+                }))
 
         # Insert records
         site_count = 0
         media_count = 0
 
-        all_records = site_records + media_records
+        # A JSON text can hold characters SQLite cannot store
+        all_records = [bindable_record({**source, **row}) for row in site_records + media_records]
         if all_records:
-            count = insert_site_engagements(evidence_conn, evidence_id, all_records)
+            insert_site_engagements(evidence_conn, evidence_id, all_records)
             site_count = len(site_records)
             media_count = len(media_records)
             LOGGER.debug(
@@ -861,3 +767,59 @@ class ChromiumSiteEngagementExtractor(BaseExtractor):
             )
 
         return site_count, media_count, url_list
+
+    @staticmethod
+    def _engagement_record(origin: str, entry: JsonEntry, engagement_type: str) -> Dict[str, Any]:
+        """The values of one entry; ``last_modified_utc`` is for the URL."""
+        setting = entry.object("setting")
+        row = {
+            "origin": origin,
+            "engagement_type": engagement_type,
+            "last_modified_webkit": entry.integer("last_modified"),
+            "last_modified_utc": None,
+            "expiration": entry.webkit_iso("expiration"),
+            "model": entry.number("model"),
+            "has_high_score": setting.flag("hasHighScore"),
+            # Each kind has values of its own; those of the other are null
+            "raw_score": None,
+            "points_added_today": None,
+            "last_engagement_time_utc": None,
+            "last_shortcut_launch_time_utc": None,
+            "media_playbacks": None,
+            "visits": None,
+            "last_media_playback_time_utc": None,
+        }
+        if row["last_modified_webkit"] is not None:
+            row["last_modified_utc"] = webkit_to_iso(row["last_modified_webkit"])
+        if engagement_type == "site_engagement":
+            row["raw_score"] = setting.number("rawScore")
+            row["points_added_today"] = setting.number("pointsAddedToday")
+            row["last_engagement_time_utc"] = setting.webkit_iso("lastEngagementTime")
+            row["last_shortcut_launch_time_utc"] = setting.webkit_iso("lastShortcutLaunchTime")
+        else:
+            row["media_playbacks"] = setting.number("mediaPlaybacks")
+            row["visits"] = setting.number("visits")
+            row["last_media_playback_time_utc"] = setting.webkit_iso("lastMediaPlaybackTime")
+        return row
+
+    @staticmethod
+    def _discover_unknown_keys(
+        entry: JsonEntry, engagement_type: str, source_file: str, warning_collector: ExtractionWarningCollector
+    ) -> None:
+        """Schema warnings for keys that are not known."""
+        setting = entry.data.get("setting")
+        for name, values, known in (
+            (engagement_type, entry.data, ENGAGEMENT_SETTING_KEYS),
+            (f"{engagement_type}.setting", setting if isinstance(setting, dict) else {}, ALL_ENGAGEMENT_SETTING_FIELDS),
+        ):
+            for key, value in values.items():
+                if key not in known:
+                    warning_collector.add_warning(
+                        warning_type="json_unknown_key",
+                        item_name=f"exceptions.{name}.{key}",
+                        severity="info",
+                        category="json",
+                        artifact_type="site_engagement",
+                        source_file=source_file,
+                        item_value=str(type(value).__name__),
+                    )

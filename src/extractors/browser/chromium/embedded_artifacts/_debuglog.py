@@ -9,8 +9,10 @@ Log Format (Chromium ``base/logging.h``):
     Old (CefSharp ≤ 75):
         [MMDD/HHMMSS:SEVERITY:source(line)] message
 
-    New (Chromium 76+):
-        [MMDD/HHMMSS.mmm:PID:TID:SEVERITY:source(line)] message
+    New (Chromium 76+), the ids only when the application asks for them:
+        [PID:TID:MMDD/HHMMSS.mmm:SEVERITY:source(line)] message
+
+The ids are also accepted between the time and the severity.
 
 CONSOLE entries additionally include::
 
@@ -22,28 +24,32 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, TextIO, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, TextIO, Tuple
+
+from ...._shared.unread_parts import PartNotRead, RowsNotRead
 
 # ---------------------------------------------------------------------------
 # Regex patterns
 # ---------------------------------------------------------------------------
 
-# Match the header of a Chromium log line.
-# Captures:  1=MMDD  2=HHMMSS  3=milliseconds(opt)
-#            4=PID(opt)  5=TID(opt)  6=SEVERITY  7=source(line)
+# Match the header of a Chromium log line. A number is limited: int() refuses
+# one with thousands of digits, and the texts are those of a web page.
 _LOG_HEADER_RE = re.compile(
-    r"^\[(\d{4})/(\d{6})"    # [MMDD/HHMMSS
-    r"(?:\.(\d+))?"           # optional .mmm (milliseconds)
-    r":"                       # separator
-    r"(?:(\d+):(\d+):)?"      # optional PID:TID:
-    r"(\w+)"                   # SEVERITY
-    r":([^\]]+)"               # source(line)
-    r"\]\s?"                   # ] and optional space
+    r"^\["
+    r"(?:(?P<pid>\d{1,10}):(?P<tid>\d{1,10}):)?"           # optional PID:TID:
+    r"(?P<date>\d{4})/(?P<time>\d{6})"           # MMDD/HHMMSS
+    r"(?:\.(?P<ms>\d+))?"                        # optional .mmm (milliseconds)
+    r":"                                          # separator
+    r"(?:(?P<pid_after>\d{1,10}):(?P<tid_after>\d{1,10}):)?"
+    r"(?P<severity>\w+)"
+    r":(?P<source>[^\]]+)"                        # source(line)
+    r"\]\s?"                                      # ] and optional space
 )
 
-# "source: URL (line)" at end of CONSOLE entries (with optional leading comma).
+# "source: URL (line)" at end of CONSOLE entries. What stands before it is not
+# in the pattern: a long run of spaces there would be tried from every one.
 _CONSOLE_SOURCE_RE = re.compile(
-    r",?\s*source:\s+(https?://\S+)\s+\((\d+)\)\s*$"
+    r"source:\s+(https?://\S+)\s+\((\d{1,10})\)\s*$"
 )
 
 # HTTP(S) URLs anywhere in text.  Terminates at typical delimiters.
@@ -83,13 +89,16 @@ class DebugLogEntry:
 # Low-level helpers
 # ---------------------------------------------------------------------------
 
-def _iter_raw_entries(lines: Iterator[str]) -> Iterator[Tuple[int, str]]:
+def _iter_raw_entries(
+    lines: Iterable[str], before_first: Optional[RowsNotRead] = None
+) -> Iterator[Tuple[int, str]]:
     """
     Yield ``(line_number, full_text)`` for each log entry.
 
     Chromium log entries start with ``[MMDD/HHMMSS…`` and may span multiple
     lines.  Continuation lines (those that do *not* start with a new header)
-    are appended to the current entry.
+    are appended to the current entry. ``before_first`` counts the lines with
+    a text before the first entry.
     """
     current_line_no: Optional[int] = None
     current_text: Optional[str] = None
@@ -104,7 +113,8 @@ def _iter_raw_entries(lines: Iterator[str]) -> Iterator[Tuple[int, str]]:
         elif current_text is not None:
             # Continuation of current entry
             current_text += "\n" + line.rstrip("\n\r")
-        # Lines before the first log header are silently skipped.
+        elif before_first is not None and not line.isspace():
+            before_first.add("not the header of a log entry")
 
     # Flush the last accumulated entry
     if current_text is not None:
@@ -128,16 +138,18 @@ def parse_entry(line_number: int, text: str) -> Optional[DebugLogEntry]:
 
     message = text[m.end():]
 
+    pid = m["pid"] or m["pid_after"]
+    tid = m["tid"] or m["tid_after"]
     entry = DebugLogEntry(
         line_number=line_number,
-        date_code=m.group(1),
-        time_code=m.group(2),
-        severity=m.group(6),
-        source_location=m.group(7),
+        date_code=m["date"],
+        time_code=m["time"],
+        severity=m["severity"],
+        source_location=m["source"],
         message=message,
-        milliseconds=m.group(3),
-        pid=int(m.group(4)) if m.group(4) else None,
-        tid=int(m.group(5)) if m.group(5) else None,
+        milliseconds=m["ms"],
+        pid=int(pid) if pid else None,
+        tid=int(tid) if tid else None,
     )
 
     # For CONSOLE entries, extract the ``source:`` URL directive
@@ -164,38 +176,42 @@ def parse_entry(line_number: int, text: str) -> Optional[DebugLogEntry]:
 # File-level parser
 # ---------------------------------------------------------------------------
 
-def _parse_stream(stream: TextIO) -> List[DebugLogEntry]:
+def _parse_stream(stream: TextIO, before_first: RowsNotRead) -> List[DebugLogEntry]:
     """Parse all log entries from an open text stream."""
-    entries: List[DebugLogEntry] = []
-    for line_no, text in _iter_raw_entries(iter(stream)):
-        entry = parse_entry(line_no, text)
-        if entry is not None:
-            entries.append(entry)
+    entries = [
+        entry
+        for line_no, text in _iter_raw_entries(stream, before_first)
+        if (entry := parse_entry(line_no, text)) is not None
+    ]
+    if before_first.count and not entries:
+        raise PartNotRead("no log entry recognised")
     return entries
 
 
-def parse_debuglog(source: "TextIO | Path | str") -> List[DebugLogEntry]:
+def parse_debuglog(
+    source: "TextIO | Path | str", *, before_first: Optional[RowsNotRead] = None
+) -> List[DebugLogEntry]:
     """
     Parse a Chromium ``debug.log`` file or stream.
 
     Args:
         source: File path (str or *Path*), or an already-open text stream.
+        before_first: Counts the lines with a text before the first entry.
+            They are no fault: a log can be cut off at its start (#233).
 
     Returns:
         List of parsed *DebugLogEntry* objects.
+
+    Raises:
+        PartNotRead: The file has content, but no log entry. An empty log is
+            no fault.
     """
+    before_first = RowsNotRead() if before_first is None else before_first
     if isinstance(source, (str, Path)):
-        path = Path(source)
-        # Try UTF-8 first; fall back to latin-1 for binary-ish content.
-        for encoding in ("utf-8", "latin-1"):
-            try:
-                with open(path, "r", encoding=encoding, errors="replace") as f:
-                    return _parse_stream(f)
-            except UnicodeDecodeError:
-                continue
-        return []
-    else:
-        return _parse_stream(source)
+        # A log can begin with a byte order mark
+        with open(source, "r", encoding="utf-8-sig", errors="replace") as stream:
+            return _parse_stream(stream, before_first)
+    return _parse_stream(source, before_first)
 
 
 # ---------------------------------------------------------------------------

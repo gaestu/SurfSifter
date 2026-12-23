@@ -9,7 +9,7 @@ Extracted from extractor.py, added partition tracking and warning support
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from .._patterns import (
     CHROMIUM_BROWSERS,
@@ -20,7 +20,10 @@ from .._patterns import (
 )
 from .._parsers import extract_profile_from_path as _extract_profile_from_path_shared
 from .._search_failures import report_failed_patterns
-from ...._shared.listed_file_read import read_listed_file
+from ...._shared.listed_file_read import ListedRead, read_listed_file
+from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
+from ...._shared.unread_json import JsonEntry, json_object
+from ...._shared.unread_parts import UnreadParts
 from ._schemas import (
     EXTENSION_MANIFEST_PATTERN,
     PATH_SEPARATOR,
@@ -36,6 +39,16 @@ if TYPE_CHECKING:
 
 LOGGER = get_logger("extractors.browser.chromium.extensions.discovery")
 
+# Browser, path, error, what was read -> what the ``files`` entry says of the copy
+CopyUnread = Callable[[str, str, str, ListedRead], Dict[str, Any]]
+
+# How a line about a manifest begins; the key is whether the extension is
+# listed all the same (#233)
+UNREAD_MANIFEST_MESSAGE = {
+    False: "The extension is missing, its manifest could not be read:",
+    True: "The extension manifest could not be read in full:",
+}
+
 
 def discover_extensions(
     evidence_fs,
@@ -45,6 +58,8 @@ def discover_extensions(
     embedded_roots: Optional[List[str]] = None,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
     discovery_notes: Optional[List[str]] = None,
+    unread_manifests: Optional[Dict[str, Dict[str, Any]]] = None,
+    copy_unread: Optional[CopyUnread] = None,
 ) -> List[Dict[str, Any]]:
     """
     Discover all Chromium browser extensions from evidence.
@@ -63,6 +78,15 @@ def discover_extensions(
             whose patterns could not all be searched is added here, for
             ``record_discovery_notes`` (the run becomes partial); without it
             the note goes to the run log as a warning (#232)
+        unread_manifests: If given, each manifest that could not be read, or
+            not in full, is added here under its path: ``error``,
+            ``in_part`` (the extension is in the list, without the values
+            that could not be used) and ``copy`` (what ``copy_unread``
+            returned; None: the file could not be read). Without it they go
+            to the run log as warnings (#233)
+        copy_unread: Writes the copy of a manifest that was read and not
+            parsed, called with the browser, the path, the error and what was
+            read. The content is not kept
 
     Returns:
         List of extension info dicts with metadata and forensic provenance
@@ -91,6 +115,8 @@ def discover_extensions(
                 warning_collector=warning_collector,
                 search=search,
                 discovery_notes=discovery_notes,
+                unread_manifests=unread_manifests,
+                copy_unread=copy_unread,
             )
         )
 
@@ -130,6 +156,8 @@ def discover_browser_extensions(
     warning_collector: Optional["ExtractionWarningCollector"] = None,
     search: Optional["PathSearch"] = None,
     discovery_notes: Optional[List[str]] = None,
+    unread_manifests: Optional[Dict[str, Dict[str, Any]]] = None,
+    copy_unread: Optional[CopyUnread] = None,
 ) -> List[Dict[str, Any]]:
     """
     Discover extensions for a specific Chromium browser.
@@ -143,6 +171,7 @@ def discover_browser_extensions(
             ``manifest_patterns(browser, embedded_roots)``
             (``EvidenceFS.search_paths``); without it they are searched here
         discovery_notes: See ``discover_extensions``
+        unread_manifests, copy_unread: See ``discover_extensions``
 
     Returns:
         List of extension info dicts
@@ -179,25 +208,49 @@ def discover_browser_extensions(
     # unknown keys once
     parsed_paths: set[str] = set()
 
+    def report_unread(path: str, error: str, *, in_part: bool, read: Optional[ListedRead] = None) -> None:
+        if unread_manifests is not None:
+            # A browser and an embedded root can find the same file
+            if path in unread_manifests:
+                return
+            copied = copy_unread(browser, path, error, read) if read is not None and copy_unread else None
+            unread_manifests[path] = {"error": error, "in_part": in_part, "copy": copied}
+            return
+        callbacks.on_log(
+            f"{UNREAD_MANIFEST_MESSAGE[in_part]} {log_safe(path, EVIDENCE_TEXT_LIMIT)}: "
+            f"{log_safe(error, EVIDENCE_TEXT_LIMIT)}",
+            "warning",
+        )
+
     for pattern in patterns:
         # A pattern that failed has no paths; it is in the note
         for path_str in search.paths[pattern]:
             if path_str in parsed_paths:
                 continue
             parsed_paths.add(path_str)
+            unread = UnreadParts("Extension manifest", path_str, "")
+            read: Optional[ListedRead] = None
             try:
+                # Found by a search of the partition, not by a file list row:
+                # read by its path (#227)
+                read = read_listed_file(evidence_fs, path_str)
                 ext_info = _parse_extension_manifest(
-                    evidence_fs,
+                    read.content,
                     path_str,
                     browser,
                     warning_collector=warning_collector,
+                    unread=unread,
                 )
                 if ext_info:
                     extensions.append(ext_info)
                     callbacks.on_log(f"Found {browser} extension: {ext_info['name']}", "info")
+                    if unread:
+                        report_unread(path_str, "; ".join(unread.reasons), in_part=True)
 
             except Exception as e:
                 LOGGER.debug("Failed to parse extension at %s: %s", path_str, e)
+                error = str(e) if read is not None else f"the file could not be read: {e}"
+                report_unread(path_str, error, in_part=False, read=read)
                 # Record parse error as warning
                 if warning_collector:
                     warning_collector.add_json_parse_error(
@@ -209,28 +262,36 @@ def discover_browser_extensions(
 
 
 def _parse_extension_manifest(
-    evidence_fs,
+    content: bytes,
     path_str: str,
     browser: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Parse a single extension manifest.json file.
 
     Args:
-        evidence_fs: Evidence filesystem interface
+        content: Content of the file
         path_str: Path to manifest.json in evidence
         browser: Browser key
         warning_collector: Optional warning collector for schema discovery
+        unread: Takes the values that could not be used
 
     Returns:
-        Extension info dict or None if invalid
+        Extension info dict; None when the path is not the one of an
+        extension
+
+    Raises:
+        ``ValueError`` or ``RecursionError`` (not JSON), or ``PartNotRead``:
+        the file holds no object, or without ``unread`` a value that cannot
+        be used
     """
-    # Found by a search of the partition, not by a file list row: read by
-    # its path (#227)
-    content = read_listed_file(evidence_fs, path_str).content
-    manifest = json.loads(content.decode('utf-8', errors='replace'))
+    # A manifest is written by hand and can begin with a byte order mark
+    manifest = json_object(
+        json.loads(content.decode("utf-8-sig", errors="replace")), "the content of the file"
+    )
 
     # Extract info from path
     path_parts = path_str.split(PATH_SEPARATOR)
@@ -256,30 +317,38 @@ def _parse_extension_manifest(
     if not extension_id:
         return None
 
+    # What the rest of the extractor computes with has a type; the other
+    # values are stored as they are
+    entry = JsonEntry(manifest)
+    name = entry.text("name")
+    manifest_version = entry.integer("manifest_version")
+
     # Collect unknown manifest keys for schema warnings
     if warning_collector:
-        _check_unknown_manifest_keys(manifest, path_str, warning_collector)
+        _check_unknown_manifest_keys(manifest, manifest_version, path_str, warning_collector)
 
     # Build extension info dict
     ext_info = {
         "browser": browser,
         "profile": profile,
         "extension_id": extension_id,
-        "version": version or manifest.get("version"),
-        "name": manifest.get("name", "Unknown"),
-        "description": manifest.get("description"),
-        "author": manifest.get("author"),
-        "homepage_url": manifest.get("homepage_url"),
-        "manifest_version": manifest.get("manifest_version"),
-        "permissions": manifest.get("permissions", []),
-        "host_permissions": manifest.get("host_permissions", []),
-        "optional_permissions": manifest.get("optional_permissions", []),
-        "content_scripts": manifest.get("content_scripts"),
-        "background": manifest.get("background"),  # V2: scripts[], V3: service_worker
-        "web_accessible_resources": manifest.get("web_accessible_resources"),
+        "version": version or entry.value("version"),
+        "name": "Unknown" if name is None else name,
+        "description": entry.value("description"),
+        "author": entry.value("author"),
+        "homepage_url": entry.value("homepage_url"),
+        "manifest_version": manifest_version,
+        # Texts, and objects for a permission with parameters
+        # ({"fileSystem": ["write"]})
+        "permissions": entry.list("permissions"),
+        "host_permissions": list(entry.list("host_permissions")),
+        "optional_permissions": entry.list("optional_permissions"),
+        "content_scripts": entry.value("content_scripts"),
+        "background": entry.value("background"),  # V2: scripts[], V3: service_worker
+        "web_accessible_resources": entry.value("web_accessible_resources"),
         # New: Extract CSP and update_url for forensic analysis
-        "content_security_policy": manifest.get("content_security_policy"),
-        "update_url": manifest.get("update_url"),
+        "content_security_policy": entry.value("content_security_policy"),
+        "update_url": entry.text("update_url"),
         # Forensic provenance
         "source_path": path_str,
         "logical_path": path_str,
@@ -289,13 +358,15 @@ def _parse_extension_manifest(
         # the state (#160)
         "enabled": None,
     }
+    entry.hand_over(unread, "manifest", "extension")
 
     # Manifest V2 uses "permissions" for hosts too - separate them
     if ext_info["manifest_version"] == 2:
-        host_patterns = [p for p in ext_info["permissions"] if _is_host_pattern(p)]
+        host_patterns = [p for p in ext_info["permissions"] if isinstance(p, str) and _is_host_pattern(p)]
         ext_info["host_permissions"].extend(host_patterns)
 
     return ext_info
+
 
 def _extract_partition_index(path_parts: List[str]) -> Optional[int]:
     """
@@ -344,6 +415,7 @@ def _is_host_pattern(permission: str) -> bool:
 
 def _check_unknown_manifest_keys(
     manifest: Dict[str, Any],
+    manifest_version: Optional[int],
     source_file: str,
     warning_collector: "ExtractionWarningCollector",
 ) -> None:
@@ -352,6 +424,7 @@ def _check_unknown_manifest_keys(
 
     Args:
         manifest: Parsed manifest.json dict
+        manifest_version: Its version, for the context
         source_file: Source file path for warning context
         warning_collector: Warning collector instance
     """
@@ -370,7 +443,7 @@ def _check_unknown_manifest_keys(
                 source_file=source_file,
                 item_name=key,
                 item_value=str(type(manifest[key]).__name__),
-                context_json={"manifest_version": manifest.get("manifest_version")},
+                context_json={"manifest_version": manifest_version},
             )
 
 

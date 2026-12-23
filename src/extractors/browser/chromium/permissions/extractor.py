@@ -46,12 +46,14 @@ from ...._shared.file_list_discovery import (
     record_discovery_notes,
     record_skipped_partition,
 )
-from ...._shared.timestamps import webkit_to_datetime
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from extractors._shared.file_unit import file_unit
-from .._parsers import detect_browser_from_path, extract_profile_from_path
+from extractors._shared.log_text import EVIDENCE_TEXT_LIMIT
+from extractors._shared.unread_json import JsonEntry, json_type, load_json_object, object_at, part_at, read_entries
+from extractors._shared.unread_parts import UnreadParts
+from .._parsers import detect_browser_from_path, domain_and_scheme, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     EmbeddedRootPathIndex,
@@ -59,6 +61,7 @@ from .._embedded_discovery import (
 from ._schemas import (
     CHROMIUM_PERMISSION_TYPES,
     CHROMIUM_PERMISSION_VALUES,
+    CONTENT_SETTING_TYPES,
     KNOWN_EXCEPTION_KEYS,
     KNOWN_SETTING_KEYS,
     KNOWN_SETTING_VALUES,
@@ -71,6 +74,7 @@ from core.database import (
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
+from core.database.helpers.sql_utils import bindable_record
 from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.permissions")
@@ -342,6 +346,7 @@ class ChromiumPermissionsExtractor(BaseExtractor):
             return {"records": 0, "permissions": 0}
 
         total_permissions = 0
+        failed_files = 0
         url_records = []  # Collect URLs for unified urls table
 
         # Create warning collector for schema warnings
@@ -391,6 +396,7 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                     )
 
                     # A file that fails leaves no row
+                    unread = UnreadParts("Site Permissions", file_entry["logical_path"], db_path)
                     with file_unit(evidence_conn) as conn:
                         count, urls = self._parse_preferences_file(
                             db_path,
@@ -400,15 +406,20 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                             conn,
                             callbacks,
                             warning_collector=warning_collector,
+                            unread=unread,
                         )
+                        # A file read in part is not "ok" (#233)
                         update_inventory_ingestion_status(
                             conn,
                             inventory_id=inventory_id,
-                            status="ok",
+                            status=unread.status,
                             records_parsed=count,
+                            notes=unread.note,
                         )
 
                     total_permissions += count
+                    if unread:
+                        failed_files += 1
 
                     # Collect URLs for cross-posting (insert all, no deduplication)
                     for url_info in urls:
@@ -418,7 +429,10 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                             url_records.append(url_info)
 
                 except Exception as e:
-                    error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
+                    failed_files += 1
+                    error_msg = (
+                        f"Failed to ingest {file_entry['logical_path']} (copy {file_entry['extracted_path']}): {e}"
+                    )
                     LOGGER.error(error_msg, exc_info=True)
                     callbacks.on_error(error_msg, "")
 
@@ -452,9 +466,16 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                 records=total_permissions,
                 permissions=total_permissions,
             )
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, status="partial" if failed_files else "success")
 
-        return {"records": total_permissions, "permissions": total_permissions, "urls_table": urls_table_count}
+        return {
+            "records": total_permissions,
+            "permissions": total_permissions,
+            "urls_table": urls_table_count,
+            "failed_files": failed_files,
+        }
 
     # =========================================================================
     # Helper Methods
@@ -661,8 +682,13 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: Optional[UnreadParts] = None,
     ) -> Tuple[int, List[Dict]]:
         """Parse Chromium Preferences JSON for site permissions.
+
+        What cannot be read is added to ``unread`` and reported, the rest is
+        stored; ``PartNotRead`` is raised when nothing could be read (#233),
+        and without ``unread`` for the first thing that cannot be read.
 
         Args:
             file_path: Path to extracted Preferences file
@@ -672,152 +698,108 @@ class ChromiumPermissionsExtractor(BaseExtractor):
             evidence_conn: Database connection
             callbacks: Extraction callbacks
             warning_collector: Optional warning collector for schema warnings
+            unread: Takes what of the file could not be read
 
         Returns:
             Tuple of (count, url_list)
         """
-        from urllib.parse import urlparse
-
         if not file_path.exists():
             raise FileNotFoundError(f"Preferences file not found: {file_path}")
 
         # A file that cannot be read is reported by the caller
-        prefs = json.loads(file_path.read_text(encoding='utf-8', errors='replace'))
+        prefs = load_json_object(file_path)
 
         browser = file_entry["browser"]
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
         profile = file_entry.get("profile", "Default")
         source_file = file_entry.get("logical_path", file_path.name)
 
-        records = []
-        url_list = []
+        source = {
+            "browser": browser,
+            "profile": profile,
+            "run_id": run_id,
+            "source_path": file_entry["logical_path"],
+            "discovered_by": discovered_by,
+            "partition_index": file_entry.get("partition_index"),
+            "fs_type": file_entry.get("fs_type"),
+            "logical_path": file_entry["logical_path"],
+            "forensic_path": file_entry.get("forensic_path"),
+        }
+
+        records: List[Dict[str, Any]] = []
+        url_list: List[Dict[str, Any]] = []
 
         # Track unknown types/values for warnings
         found_permission_types: set[str] = set()
         found_setting_values: set[int] = set()
 
-        # Navigate to content_settings.exceptions
-        content_settings = prefs.get("profile", {}).get("content_settings", {})
-        exceptions = content_settings.get("exceptions", {})
+        # A profile that never kept a setting has no such entries
+        exceptions = object_at(prefs, "profile", "content_settings", "exceptions")
         skipped_non_permission_entries = 0
         skipped_types: set[str] = set()
 
-        for perm_type, origins in exceptions.items():
-            if not isinstance(origins, dict):
-                continue
-
+        for perm_type in exceptions:
+            part = f"permission type {perm_type}"
+            origins = part_at(object_at, exceptions, perm_type, part=part, unread=unread)
             found_permission_types.add(perm_type)
             normalized_type = CHROMIUM_PERMISSION_TYPES.get(perm_type, perm_type)
 
-            for origin, settings in origins.items():
-                if not isinstance(settings, dict):
-                    continue
-
-                # Track unknown setting keys
+            def record(origin: str, entry: JsonEntry) -> Optional[Dict[str, Any]]:
+                nonlocal skipped_non_permission_entries
                 if warning_collector:
-                    for key in settings.keys():
-                        if key not in KNOWN_SETTING_KEYS:
-                            warning_collector.add_warning(
-                                warning_type="json_unknown_key",
-                                item_name=f"exceptions.{perm_type}.{key}",
-                                severity="info",
-                                category="json",
-                                artifact_type="permissions",
-                                source_file=source_file,
-                                item_value=str(type(settings[key]).__name__),
-                            )
+                    self._discover_unknown_keys(entry, perm_type, source_file, warning_collector)
+                modified_utc = entry.webkit_iso("last_modified")
+                raw_setting = entry.data.get("setting")
+                setting_code = self._coerce_permission_setting_code(raw_setting)
+                is_permission = setting_code is not None or "setting" not in entry
 
-                setting_value_raw = settings.get("setting", 0)
-                setting_code = self._coerce_permission_setting_code(setting_value_raw)
+                # The URL of an entry that is no permission (engagement, etc.;
+                # its data is read by the site_engagement extractor) or whose
+                # permission cannot be used is stored too. A pattern for all
+                # subdomains (https://[*.]example.com) is no URL.
+                origin_url = origin.split(",")[0]
+                if origin_url.startswith(("http://", "https://")) and "[*.]" not in origin_url:
+                    domain, scheme = domain_and_scheme(origin_url)
+                    kind = "permission" if is_permission else "preferences"
+                    url_list.append(bindable_record({
+                        "url": origin_url,
+                        "domain": domain,
+                        "scheme": scheme,
+                        "discovered_by": discovered_by,
+                        "run_id": run_id,
+                        "source_path": file_entry["logical_path"],
+                        # The type is a key of the file, of any length
+                        "context": f"{kind}:{browser}:{profile}:{normalized_type[:EVIDENCE_TEXT_LIMIT]}",
+                        "first_seen_utc": modified_utc,
+                    }))
 
-                # Even if this isn't a standard permission (dict-type settings like engagement),
-                # we should still extract the URL for cross-posting to the urls table
-                # The engagement data itself is handled by the site_engagement extractor
-                origin_url = origin.split(",")[0] if "," in origin else origin
-                last_modified = settings.get("last_modified")
-                modified_utc = None
-                if last_modified:
-                    try:
-                        dt = webkit_to_datetime(int(last_modified))
-                        modified_utc = dt.isoformat() if dt else None
-                    except (ValueError, TypeError, OSError, OverflowError):
-                        pass
-
-                if setting_code is None:
+                if not is_permission:
+                    if perm_type in CONTENT_SETTING_TYPES or not isinstance(raw_setting, (dict, list)):
+                        raise ValueError(f"setting is {json_type(raw_setting)} and not a permission")
                     skipped_non_permission_entries += 1
                     skipped_types.add(perm_type)
-                    # Still collect URL from skipped entries (engagement, etc.)
-                    if origin_url and origin_url.startswith(("http://", "https://")):
-                        try:
-                            parsed = urlparse(origin_url)
-                        except ValueError:
-                            continue
-                        url_list.append({
-                            "url": origin_url,
-                            "domain": parsed.netloc or None,
-                            "scheme": parsed.scheme or None,
-                            "discovered_by": discovered_by,
-                            "run_id": run_id,
-                            "source_path": file_entry["logical_path"],
-                            "context": f"preferences:{browser}:{profile}:{normalized_type}",
-                            "first_seen_utc": modified_utc,
-                        })
-                    continue
+                    return None
 
-                found_setting_values.add(setting_code)
-                permission_value = CHROMIUM_PERMISSION_VALUES.get(setting_code, "unknown")
-
-                # Parse expiration if present
-                expiration = settings.get("expiration")
-                expires_at_utc = None
-                if expiration:
-                    try:
-                        dt = webkit_to_datetime(int(expiration))
-                        expires_at_utc = dt.isoformat() if dt else None
-                    except (ValueError, TypeError, OSError, OverflowError):
-                        pass
-
-                # Use already-parsed modified_utc as granted_at_utc
-                granted_at_utc = modified_utc
-
-                record = {
-                    "browser": browser,
-                    "profile": profile,
+                if setting_code is not None:
+                    found_setting_values.add(setting_code)
+                return {
+                    **source,
                     "origin": origin,
                     "permission_type": normalized_type,
-                    "permission_value": permission_value,
+                    # Without a setting the permission is not known; it is
+                    # not the default (0)
+                    "permission_value": CHROMIUM_PERMISSION_VALUES.get(setting_code, "unknown"),
                     "raw_type": perm_type,
                     "raw_value": setting_code,
-                    "granted_at_utc": granted_at_utc,
-                    "expires_at_utc": expires_at_utc,
-                    "expires_type": "expiring" if expiration else "permanent",
-                    "run_id": run_id,
-                    "source_path": file_entry["logical_path"],
-                    "discovered_by": discovered_by,
-                    "partition_index": file_entry.get("partition_index"),
-                    "fs_type": file_entry.get("fs_type"),
-                    "logical_path": file_entry["logical_path"],
-                    "forensic_path": file_entry.get("forensic_path"),
+                    "granted_at_utc": modified_utc,
+                    "expires_at_utc": entry.webkit_iso("expiration"),
+                    "expires_type": "expiring" if entry.data.get("expiration") else "permanent",
                 }
-                records.append(record)
 
-                # Collect origin URL for cross-posting (origin_url already parsed above)
-                if origin_url and origin_url.startswith(("http://", "https://")):
-                    try:
-                        parsed = urlparse(origin_url)
-                    except ValueError:
-                        pass
-                    else:
-                        url_list.append({
-                            "url": origin_url,
-                            "domain": parsed.netloc or None,
-                            "scheme": parsed.scheme or None,
-                            "discovered_by": discovered_by,
-                            "run_id": run_id,
-                            "source_path": file_entry["logical_path"],
-                            "context": f"permission:{browser}:{profile}:{normalized_type}",
-                            "first_seen_utc": granted_at_utc,
-                        })
+            # A JSON text can hold characters SQLite cannot store
+            records.extend(
+                bindable_record(row) for row in read_entries(origins.items(), record, part=part, unread=unread)
+            )
 
         if skipped_non_permission_entries:
             callbacks.on_log(
@@ -828,7 +810,7 @@ class ChromiumPermissionsExtractor(BaseExtractor):
         # Report unknown permission types and values
         if warning_collector:
             unknown_types = found_permission_types - KNOWN_EXCEPTION_KEYS
-            for unknown_type in unknown_types:
+            for unknown_type in sorted(unknown_types):
                 warning_collector.add_warning(
                     warning_type="unknown_enum_value",
                     item_name="permission_type",
@@ -840,7 +822,7 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                 )
 
             unknown_values = found_setting_values - KNOWN_SETTING_VALUES
-            for unknown_value in unknown_values:
+            for unknown_value in sorted(unknown_values):
                 warning_collector.add_warning(
                     warning_type="unknown_enum_value",
                     item_name="setting_value",
@@ -851,9 +833,30 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                     item_value=str(unknown_value),
                 )
 
+        if unread is not None:
+            unread.raise_if_nothing(records, url_list)
+            unread.report(callbacks, LOGGER)
+
         if records:
             return insert_permissions(evidence_conn, evidence_id, records), url_list
         return 0, url_list
+
+    @staticmethod
+    def _discover_unknown_keys(
+        entry: JsonEntry, perm_type: str, source_file: str, warning_collector: ExtractionWarningCollector
+    ) -> None:
+        """Schema warnings for keys that are not known."""
+        for key, value in entry.data.items():
+            if key not in KNOWN_SETTING_KEYS:
+                warning_collector.add_warning(
+                    warning_type="json_unknown_key",
+                    item_name=f"exceptions.{perm_type}.{key}",
+                    severity="info",
+                    category="json",
+                    artifact_type="permissions",
+                    source_file=source_file,
+                    item_value=str(type(value).__name__),
+                )
 
     def _coerce_permission_setting_code(self, setting_value: Any) -> Optional[int]:
         """

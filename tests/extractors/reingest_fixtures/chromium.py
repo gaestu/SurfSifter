@@ -224,8 +224,9 @@ PREFERENCES = {
         }},
     },
     "homepage": "https://home.example/",
-    # Not a list: a type warning of Browser Config
-    "session": {"startup_urls": "https://start.example/"},
+    "session": {"startup_urls": ["https://start.example/"]},
+    # The two places of one setting disagree: a warning of Browser Config
+    "extensions": {"ui": {"developer_mode": True}, "developer_mode": False},
     "download": {"default_directory": "C:/dl"},
     "account_info": [{"account_id": "acc1", "email": "u@example.com", "full_name": "U", "gaia": "123"}],
     "sync": {"has_setup_completed": True, "bookmarks": True,

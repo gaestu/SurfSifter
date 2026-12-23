@@ -474,27 +474,6 @@ class ExtractionWarningCollector:
 
         return count
 
-    def make_bindable(self) -> None:
-        """
-        Make every text field of the collected warnings safe to store.
-
-        Key names and values come from the evidence. Text SQLite cannot store
-        is written with escapes, other values that cannot be bound become
-        text (``core.database.helpers.sql_utils.bindable_value``). Call it
-        before the warnings are written in one transaction with other rows,
-        so that one such warning cannot make the whole transaction fail
-        (#134).
-        """
-        # Import here to avoid circular imports
-        from core.database.helpers.sql_utils import bindable_value
-
-        for warning in self._warnings:
-            for name in (
-                "warning_type", "item_name", "severity", "category",
-                "artifact_type", "source_file", "item_value",
-            ):
-                setattr(warning, name, bindable_value(getattr(warning, name)))
-
     def clear(self) -> None:
         """Clear all collected warnings without saving."""
         self._warnings.clear()

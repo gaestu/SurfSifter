@@ -218,6 +218,13 @@ def raising(error: Exception):
     return method
 
 
+def counts(case, accounts: int, devices: int, failed_files: int = 0) -> Dict[str, int]:
+    """What the ingestion returns. The Firefox extractor does not count the
+    files it could not read yet (#233, step 3)."""
+    failed = {"failed_files": failed_files} if case.name == "chromium" else {}
+    return {"accounts": accounts, "devices": devices, **failed}
+
+
 def rewrite_manifest(output_dir, change) -> None:
     path = output_dir / "manifest.json"
     manifest = json.loads(path.read_text())
@@ -233,7 +240,7 @@ def test_first_ingestion_writes_the_rows(case, extracted, evidence_db, case_cont
 
     result = ingest(case, output_dir, evidence_db, case_context)
 
-    assert result.counts == {"accounts": 2, "devices": 2}
+    assert result.counts == counts(case, 2, 2)
     rows = run_rows(evidence_db, run_id)
     assert len(rows["sync_data"]) == 2
     assert len(rows["synced_devices"]) == 2
@@ -258,7 +265,7 @@ def test_ingestion_again_replaces_the_rows_of_the_run(
 
     result = ingest(case, output_dir, evidence_db, case_context)
 
-    assert result.counts == {"accounts": 2, "devices": 2}
+    assert result.counts == counts(case, 2, 2)
     again = run_rows(evidence_db, run_id)
     for table in TABLES:
         assert len(again[table]) == len(first[table]), table
@@ -471,7 +478,7 @@ def test_no_files_to_ingest_removes_the_rows_of_the_run(
 
     result = ingest(case, output_dir, evidence_db, case_context)
 
-    assert result.counts == {"accounts": 0, "devices": 0}
+    assert result.counts == counts(case, 0, 0)
     assert run_rows(evidence_db, run_id) == {table: [] for table in TABLES}
     assert_ingested(collector, case, records=0, accounts=0, status="success")
 
@@ -489,7 +496,7 @@ def test_unreadable_manifest_entry_does_not_change_the_inventory_row_of_the_file
 
     result = ingest(case, output_dir, evidence_db, case_context)
 
-    assert result.counts == {"accounts": 2, "devices": 2}
+    assert result.counts == counts(case, 2, 2, failed_files=1)
     statuses = [
         row[0] for row in evidence_db.execute(
             "SELECT ingestion_status FROM browser_cache_inventory WHERE run_id = ? ORDER BY id",
@@ -497,7 +504,7 @@ def test_unreadable_manifest_entry_does_not_change_the_inventory_row_of_the_file
         )
     ]
     assert statuses == ["ok", "ok"]
-    assert_ingested(collector, case, records=4, accounts=2, status="success")
+    assert_ingested(collector, case, records=4, accounts=2, status="partial" if case.name == "chromium" else "success")
 
 
 def test_statistics_on_the_same_connection_do_not_commit_the_transaction(
@@ -583,7 +590,9 @@ CRAFTED = {"chromium": (chrome_crafted, "account_info.k\\ud800"), "firefox": (fi
 def test_values_sqlite_cannot_store_do_not_cost_the_rows_of_the_other_files(
     case, email, stored_email, tmp_path, evidence_db, case_context, collector
 ):
-    """Such values are stored as text; every file of the run is written."""
+    """Every file of the run is written. Such values are stored as text; the
+    Chromium extractor leaves out and reports one that is of another type
+    than the browser writes (#233)."""
     crafted, warning_item = CRAFTED[case.name]
     output_dir, run_id = extract(
         case, {"alice": case.content("alice"), "mallory": crafted(email)},
@@ -603,13 +612,18 @@ def test_values_sqlite_cannot_store_do_not_cost_the_rows_of_the_other_files(
     alice = next(path for path in accounts if "alice" in path)
     mallory = next(path for path in accounts if "mallory" in path)
     assert accounts[alice][0] == "alice@example.com"
-    assert accounts[mallory] == (stored_email, str(BIG))
+    chromium = case.name == "chromium"
+    if chromium:
+        assert accounts[mallory] == (stored_email if isinstance(email, str) else None, None)
+    else:
+        assert accounts[mallory] == (stored_email, str(BIG))
     statuses = [
         row[0] for row in evidence_db.execute(
-            "SELECT ingestion_status FROM browser_cache_inventory WHERE run_id = ?", (run_id,)
+            "SELECT ingestion_status FROM browser_cache_inventory WHERE run_id = ? ORDER BY ingestion_status",
+            (run_id,),
         )
     ]
-    assert statuses == ["ok", "ok"]
+    assert statuses == (["ok", "partial"] if chromium else ["ok", "ok"])
     warnings = [
         row[0] for row in evidence_db.execute(
             "SELECT item_name FROM extraction_warnings WHERE run_id = ?", (run_id,)
@@ -617,4 +631,4 @@ def test_values_sqlite_cannot_store_do_not_cost_the_rows_of_the_other_files(
     ]
     assert warning_item in warnings
     collector.finish_run.assert_called_once()
-    assert collector.finish_run.call_args.kwargs == {"status": "success"}
+    assert collector.finish_run.call_args.kwargs == {"status": "partial" if chromium else "success"}

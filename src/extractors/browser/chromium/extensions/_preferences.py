@@ -23,10 +23,11 @@ The state of an entry (``read_extension_state``):
   ``disable_reasons`` and reads such an entry as enabled.
 
 A state file that cannot be read, is not JSON, has no object where
-``extensions.settings`` is expected or whose entries cannot be read is
+``extensions.settings`` is expected or an entry that cannot be read is
 returned under ``failed_files``; the extractor ends the run ``partial`` with
-the file named. A file that could be read is copied to the output folder,
-also when it cannot be parsed. One file that fails does not stop the others.
+the file named. The other entries of the file are used (#233). A file that
+could be read is copied to the output folder, also when it cannot be parsed.
+One file that fails does not stop the others.
 """
 from __future__ import annotations
 
@@ -53,7 +54,8 @@ from ._schemas import (
     KNOWN_INSTALL_LOCATIONS,
     get_unknown_disable_bits,
 )
-from ...._shared.timestamps import webkit_to_iso
+from ...._shared.unread_json import JsonEntry, read_entries
+from ...._shared.unread_parts import UnreadParts
 from ._output_names import claim_name, output_prefix
 from core.logging import get_logger
 
@@ -199,16 +201,6 @@ def read_extension_state(settings: Dict[str, Any]) -> Tuple[Optional[int], int]:
 
     # Current Chromium writes neither for an enabled extension
     return 1, 0
-
-
-def _webkit_time(value: Any) -> Optional[str]:
-    """A WebKit time of a Preferences field (a string or a number) as ISO."""
-    if value is None or value == "" or isinstance(value, bool):
-        return None
-    try:
-        return webkit_to_iso(int(value))
-    except (ValueError, TypeError, OverflowError):
-        return None
 
 
 def parse_all_preferences(
@@ -501,6 +493,8 @@ def _parse_single_preferences_file(
             "partition_index": partition_index,
             "file_kind": file_kind,
             "error": error,
+            # Entries that could be read are used
+            "in_part": bool(result["extensions"]),
         }
         return result
 
@@ -575,69 +569,69 @@ def _parse_single_preferences_file(
 
     file_info["extension_count"] = len(ext_settings)
 
-    try:
+    def state(ext_id: str, entry: JsonEntry) -> Optional[Tuple[PreferencesKey, Dict[str, Any]]]:
+        settings = entry.data
+        # Skip component/internal extensions (location 5)
+        location = settings.get("location", 0)
+        if _is_int(location) and location == 5:
+            return None
+
+        if warning_collector:
+            _check_unknown_preferences_fields(settings, ext_id, path_str, warning_collector)
+
+        key = preferences_key(partition_index, browser, profile_dir, ext_id)
+        enabled, disable_reasons = read_extension_state(settings)
+
+        if warning_collector:
+            _check_state_values(settings, ext_id, path_str, location, disable_reasons, warning_collector)
+
+        # install_time: the first install time where the entry has it (newer
+        # versions), else install_time (older versions: the time of the last
+        # install or update); update_time: last_update_time (#160)
+        install_time_utc = entry.webkit_iso("first_install_time") or entry.webkit_iso("install_time")
+
+        return key, {
+            "browser": browser,
+            "profile": profile,
+            "extension_id": ext_id,
+            "enabled": enabled,
+            "state": entry.value("state"),
+            "disable_reasons": disable_reasons,
+            "install_location": location if _storable_int(location) else None,
+            "from_webstore": 1 if settings.get("from_webstore", False) else 0,
+            "install_time_utc": install_time_utc,
+            "update_time_utc": entry.webkit_iso("last_update_time"),
+            "granted_permissions": entry.value("granted_permissions"),
+            "active_permissions": entry.value("active_permissions"),
+            # Old key name, kept for readers of manifests before #160;
+            # it also names a Secure Preferences file now
+            "preferences_path": path_str,
+            "state_source_path": path_str,
+            "state_source_kind": file_kind,
+            "partition_index": partition_index,
+        }
+
+    if warning_collector:
         for ext_id, settings in ext_settings.items():
             if not isinstance(settings, dict):
-                if warning_collector:
-                    warning_collector.add_warning(
-                        warning_type="json_type_mismatch",
-                        category="json",
-                        severity="warning",
-                        artifact_type="extensions",
-                        source_file=path_str,
-                        item_name="extensions.settings",
-                        item_value=type(settings).__name__,
-                        context_json={"extension_id": ext_id},
-                    )
-                continue
+                warning_collector.add_warning(
+                    warning_type="json_type_mismatch",
+                    category="json",
+                    severity="warning",
+                    artifact_type="extensions",
+                    source_file=path_str,
+                    item_name="extensions.settings",
+                    item_value=type(settings).__name__,
+                    context_json={"extension_id": ext_id},
+                )
 
-            # Skip component/internal extensions (location 5)
-            location = settings.get("location", 0)
-            if _is_int(location) and location == 5:
-                continue
-
-            if warning_collector:
-                _check_unknown_preferences_fields(settings, ext_id, path_str, warning_collector)
-
-            key = preferences_key(partition_index, browser, profile_dir, ext_id)
-            enabled, disable_reasons = read_extension_state(settings)
-
-            if warning_collector:
-                _check_state_values(settings, ext_id, path_str, location, disable_reasons, warning_collector)
-
-            # install_time: the first install time where the entry has it (newer
-            # versions), else install_time (older versions: the time of the last
-            # install or update); update_time: last_update_time (#160)
-            install_time_utc = _webkit_time(settings.get("first_install_time"))
-            if install_time_utc is None:
-                install_time_utc = _webkit_time(settings.get("install_time"))
-
-            result["extensions"][key] = {
-                "browser": browser,
-                "profile": profile,
-                "extension_id": ext_id,
-                "enabled": enabled,
-                "state": settings.get("state"),
-                "disable_reasons": disable_reasons,
-                "install_location": location if _storable_int(location) else None,
-                "from_webstore": 1 if settings.get("from_webstore", False) else 0,
-                "install_time_utc": install_time_utc,
-                "update_time_utc": _webkit_time(settings.get("last_update_time")),
-                "granted_permissions": settings.get("granted_permissions"),
-                "active_permissions": settings.get("active_permissions"),
-                # Old key name, kept for readers of manifests before #160;
-                # it also names a Secure Preferences file now
-                "preferences_path": path_str,
-                "state_source_path": path_str,
-                "state_source_kind": file_kind,
-                "partition_index": partition_index,
-            }
-    except Exception as e:
-        # An entry of a form the parser does not handle: the state of the
-        # file is not used, its copy stays with its hash
-        LOGGER.debug("Failed to read the entries of %s: %s", path_str, e, exc_info=True)
-        result["extensions"] = {}
-        file_info["parse_error"] = f"the entries of extensions.settings could not be read: {e}"
+    # An entry that cannot be read costs only itself (#233)
+    unread = UnreadParts(STATE_FILE_NAMES[file_kind], path_str, pref_dest)
+    result["extensions"] = dict(read_entries(
+        ext_settings.items(), state, part="extensions.settings", unit="entry(s)", unread=unread
+    ))
+    if unread:
+        file_info["parse_error"] = "; ".join(unread.reasons)
         return failed(file_info["parse_error"])
 
     callbacks.on_log(

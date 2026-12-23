@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from extractors._shared.unread_parts import PartNotRead
 from extractors.browser.chromium.bookmarks import ChromiumBookmarksExtractor
 from extractors.browser.chromium._parsers import (
     ChromiumBookmark,
@@ -282,16 +283,16 @@ class TestParsersWithJSON:
         assert "Tech" in github.folder_path
 
     def test_parse_bookmarks_empty_roots(self):
-        """Handle empty roots gracefully."""
+        """A browser always writes the root folders: none is an error (#233)."""
         data = {"checksum": "abc", "roots": {}, "version": 1}
-        bookmarks = list(parse_bookmarks_json(data))
-        assert bookmarks == []
+        with pytest.raises(PartNotRead, match="the entry roots holds no folder"):
+            list(parse_bookmarks_json(data))
 
     def test_parse_bookmarks_missing_roots(self):
-        """Handle missing roots gracefully."""
+        """A file without the root folders is an error (#233)."""
         data = {"checksum": "abc", "version": 1}
-        bookmarks = list(parse_bookmarks_json(data))
-        assert bookmarks == []
+        with pytest.raises(PartNotRead, match="the file has no entry roots"):
+            list(parse_bookmarks_json(data))
 
 
 # =============================================================================
@@ -430,8 +431,7 @@ class TestErrorHandling:
         assert sorted(f["browser"] for f in manifest["files"]) == ["chrome", "edge"]
 
     def test_handles_malformed_json(self, tmp_path):
-        """Ingestion handles malformed bookmark JSON."""
-        # This tests robustness of the parser
+        """A JSON file that holds no bookmarks is an error (#233)."""
         data = {"not": "bookmarks"}
-        bookmarks = list(parse_bookmarks_json(data))
-        assert bookmarks == []
+        with pytest.raises(PartNotRead, match="the file has no entry roots"):
+            list(parse_bookmarks_json(data))

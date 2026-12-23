@@ -26,8 +26,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
-import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -37,6 +35,7 @@ from PySide6.QtWidgets import QWidget
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import (
+    inventory_path,
     missing_files,
     report_missing_files,
     resolve_stored_path,
@@ -62,7 +61,10 @@ from .._patterns import (
     get_all_browsers,
 )
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_json import load_json_object
+from extractors._shared.unread_parts import UnreadParts
 from .._parsers import (
+    domain_and_scheme,
     extract_profile_from_path,
     detect_browser_from_path,
 )
@@ -73,6 +75,13 @@ from .._embedded_discovery import (
 # Local parser with schema warning support
 from ._parser import parse_bookmarks_json, get_bookmark_stats
 
+from core.database import (
+    insert_bookmark_row,
+    insert_browser_inventory,
+    insert_urls,
+    update_inventory_ingestion_status,
+)
+from core.database.helpers.sql_utils import bindable_record
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
@@ -100,7 +109,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
-    ingestion_tables = ("bookmarks", "urls", "extraction_warnings")
+    ingestion_tables = ("bookmarks", "urls", "browser_cache_inventory", "extraction_warnings")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -372,22 +381,60 @@ class ChromiumBookmarksExtractor(BaseExtractor):
 
                 callbacks.on_progress(i + 1, len(files), f"Parsing {local_path.name}")
 
+                source_path = file_info.get("source_path", "")
+                inventory_id = None
                 try:
+                    inventory_id = insert_browser_inventory(
+                        evidence_conn,
+                        evidence_id=evidence_id,
+                        browser=file_info.get("browser", "unknown"),
+                        artifact_type="bookmarks",
+                        run_id=run_id,
+                        extracted_path=inventory_path(local_path, output_dir),
+                        extraction_status="ok",
+                        extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
+                        logical_path=source_path,
+                        profile=file_info.get("profile"),
+                        partition_index=file_info.get("partition_index"),
+                        extraction_tool=manifest_data.get("extraction_tool"),
+                        file_size_bytes=file_info.get("size_bytes"),
+                        file_md5=file_info.get("md5"),
+                        file_sha256=file_info.get("sha256"),
+                    )
+
                     # A file that fails leaves no row
+                    unread = UnreadParts("Chromium Bookmarks", source_path, local_path)
                     with file_unit(evidence_conn) as conn:
                         counts = self._ingest_file(
                             local_path, conn, evidence_id, file_info, run_id, callbacks,
                             warning_collector=warning_collector,
+                            unread=unread,
+                        )
+                        # A file read in part is not "ok" (#233)
+                        update_inventory_ingestion_status(
+                            conn,
+                            inventory_id=inventory_id,
+                            status=unread.status,
+                            records_parsed=counts["total"],
+                            notes=unread.note,
                         )
                     total_bookmarks += counts["total"]
                     total_urls += counts["urls"]
                     total_folders += counts["folders"]
+                    if unread:
+                        failed_files += 1
                 except Exception as e:
-                    LOGGER.warning("Failed to ingest %s: %s", local_path, e)
-                    callbacks.on_log(f"Failed to parse {local_path.name}: {e}", level="warning")
+                    error_msg = f"Failed to ingest {source_path} (copy {local_path}): {e}"
+                    LOGGER.error(error_msg, exc_info=True)
+                    callbacks.on_error(error_msg, "")
                     failed_files += 1
-                    if stats_collector:
-                        stats_collector.report_failed(evidence_id, self.metadata.name, files=1)
+                    if inventory_id is not None:
+                        update_inventory_ingestion_status(
+                            evidence_conn,
+                            inventory_id=inventory_id,
+                            status="error",
+                            notes=str(e),
+                        )
         finally:
             # Always flush warnings to database, even on error
             warning_count = warning_collector.flush_to_database(evidence_conn)
@@ -401,6 +448,8 @@ class ChromiumBookmarksExtractor(BaseExtractor):
                 records=total_bookmarks,
                 bookmarks=total_urls,
             )
+            if failed_files:
+                stats_collector.report_failed(evidence_id, self.metadata.name, files=failed_files)
             status = "success" if failed_files == 0 else "partial"
             stats_collector.finish_run(evidence_id, self.metadata.name, status=status)
 
@@ -576,9 +625,14 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: UnreadParts,
     ) -> Dict[str, int]:
         """
         Ingest a single bookmark JSON file.
+
+        What cannot be read is added to ``unread`` and reported; the rest is
+        stored. Raises ``PartNotRead`` when no bookmark could be read of a
+        file of which something was not read (#233).
 
         Args:
             local_path: Path to extracted Bookmarks JSON file
@@ -588,13 +642,11 @@ class ChromiumBookmarksExtractor(BaseExtractor):
             run_id: Extraction run ID
             callbacks: Extractor callbacks
             warning_collector: Optional warning collector for schema discovery
+            unread: Takes what of the file could not be read
 
         Returns:
             Dict with counts: total, urls, folders, urls_table
         """
-        from urllib.parse import urlparse
-        from core.database import insert_bookmark_row, insert_urls
-
         browser = file_info.get("browser", "unknown")
         profile = file_info.get("profile", "Default")
         source_path = file_info.get("source_path", "")
@@ -602,8 +654,7 @@ class ChromiumBookmarksExtractor(BaseExtractor):
 
         # Parse JSON with error handling for warnings
         try:
-            with open(local_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = load_json_object(local_path, errors="strict")
         except json.JSONDecodeError as e:
             # Report JSON parse error to warning collector
             if warning_collector:
@@ -616,52 +667,53 @@ class ChromiumBookmarksExtractor(BaseExtractor):
         counts = {"total": 0, "urls": 0, "folders": 0, "urls_table": 0}
         url_records = []  # Collect URLs for unified urls table
 
-        # Parse bookmarks with schema discovery
+        # Parse bookmarks with schema discovery. Each one is stored when it is
+        # read: every folder has its whole path as a text of its own, and all
+        # of them together can be a thousand times the size of the file
         for bookmark in parse_bookmarks_json(
-            data,
-            warning_collector=warning_collector,
-            source_file=source_path,
+            data, warning_collector=warning_collector, source_file=source_path, unread=unread
         ):
-            try:
-                insert_bookmark_row(
-                    evidence_conn,
-                    evidence_id=evidence_id,
-                    browser=browser,
-                    url=bookmark.url or "",  # Folders have no URL, use empty string
-                    profile=profile,
-                    title=bookmark.name,
-                    date_added_utc=bookmark.date_added_iso,
-                    date_modified_utc=bookmark.date_modified_iso,
-                    bookmark_type=bookmark.bookmark_type,
-                    folder_path=bookmark.folder_path,
-                    guid=bookmark.guid,
-                    source_path=source_path,
-                    discovered_by=discovered_by,
-                    run_id=run_id,
-                )
-                counts["total"] += 1
-                if bookmark.bookmark_type == "url":
-                    counts["urls"] += 1
-                    # Collect URL for unified urls table
-                    if bookmark.url and not bookmark.url.startswith(("javascript:", "data:")):
-                        parsed = urlparse(bookmark.url)
-                        url_records.append({
-                            "url": bookmark.url,
-                            "domain": parsed.netloc or None,
-                            "scheme": parsed.scheme or None,
-                            "discovered_by": discovered_by,
-                            "run_id": run_id,
-                            "source_path": source_path,
-                            "context": f"bookmark:{browser}:{profile}",
-                            "first_seen_utc": bookmark.date_added_iso,
-                        })
-                elif bookmark.bookmark_type == "folder":
-                    counts["folders"] += 1
-            except sqlite3.Error:
-                # A write error fails the whole file (the caller takes it back)
-                raise
-            except Exception as e:
-                LOGGER.debug("Failed to insert bookmark: %s", e)
+            insert_bookmark_row(
+                evidence_conn,
+                evidence_id=evidence_id,
+                browser=browser,
+                profile=profile,
+                source_path=source_path,
+                discovered_by=discovered_by,
+                run_id=run_id,
+                # A JSON text can hold characters SQLite cannot store
+                **bindable_record({
+                    "url": bookmark.url or "",  # Folders have no URL, use empty string
+                    "title": bookmark.name,
+                    "date_added_utc": bookmark.date_added_iso,
+                    "date_modified_utc": bookmark.date_modified_iso,
+                    "bookmark_type": bookmark.bookmark_type,
+                    "folder_path": bookmark.folder_path,
+                    "guid": bookmark.guid,
+                }),
+            )
+            counts["total"] += 1
+            if bookmark.bookmark_type == "folder":
+                counts["folders"] += 1
+                continue
+            if bookmark.bookmark_type == "url":
+                counts["urls"] += 1
+            # Collect URL for unified urls table
+            if bookmark.url and not bookmark.url.startswith(("javascript:", "data:")):
+                domain, scheme = domain_and_scheme(bookmark.url)
+                url_records.append(bindable_record({
+                    "url": bookmark.url,
+                    "domain": domain,
+                    "scheme": scheme,
+                    "discovered_by": discovered_by,
+                    "run_id": run_id,
+                    "source_path": source_path,
+                    "context": f"bookmark:{browser}:{profile}",
+                    "first_seen_utc": bookmark.date_added_iso,
+                }))
+
+        unread.raise_if_nothing(counts["total"])
+        unread.report(callbacks, LOGGER)
 
         # Cross-post URLs to unified urls table for analysis
         if url_records:

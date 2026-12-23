@@ -43,8 +43,10 @@ Refactored into multiple modules, added schema warning support,
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -77,11 +79,13 @@ from .._embedded_discovery import (
     get_embedded_root_paths,
     skipped_root_note,
 )
+from core.database.helpers.sql_utils import bindable_record
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
 
 # Import shared utilities
-from ...._shared.listed_file_read import read_record_of
+from ...._shared.listed_file_copy import remove_partial_output
+from ...._shared.listed_file_read import ListedRead, read_record_of
 from ...._shared.risk_classifier import calculate_risk_level
 from ...._shared.known_extensions import load_known_extensions, match_known_extension
 from ...._shared.path_utils import normalize_evidence_path
@@ -93,7 +97,8 @@ from ._schemas import (
     decode_disable_reasons,
     WEB_REQUEST_PERMISSIONS,
 )
-from ._discovery import discover_extensions
+from ._discovery import UNREAD_MANIFEST_MESSAGE, discover_extensions, extract_profile_from_path
+from ._output_names import claim_name, output_prefix
 from ._preferences import (
     KIND_PREFERENCES,
     STATE_ARTIFACT,
@@ -174,9 +179,10 @@ def _record_failed_state_file(
     """
     path = failure.get("source_path")
     name = STATE_FILE_NAMES.get(failure.get("file_kind"), STATE_FILE_NAMES[KIND_PREFERENCES])
+    whose = "some extensions" if failure.get("in_part") else "the extensions"
     record_failed_copy(
         manifest_data, callbacks, path, failure.get("partition_index"), failure.get("error"),
-        message=f"The state of the extensions could not be taken from {name}",
+        message=f"The state of {whose} could not be taken from {name}",
     )
     if failure.get("copied"):
         return
@@ -197,6 +203,83 @@ def _record_failed_state_file(
         except OutputPathError:
             pass
     manifest_data["files"].append(entry)
+
+
+def _record_unread_manifests(
+    manifest_data: Dict[str, Any],
+    callbacks: ExtractorCallbacks,
+    partition_index: Optional[int],
+    unread_manifests: Dict[str, Dict[str, Any]],
+) -> None:
+    """
+    Record the manifests of extensions that could not be read, or not in
+    full: a note and a run log warning (``record_failed_copy``, run
+    ``partial``). The manifest of an extension that is missing for it is in
+    ``files`` all the same (#233, as the state files since #160): a file that
+    was read with its copy and ``parse_error``, else with
+    ``copy_status: error``.
+    """
+    for path, unread in unread_manifests.items():
+        error = unread["error"]
+        record_failed_copy(
+            manifest_data, callbacks, path, partition_index, error,
+            message=UNREAD_MANIFEST_MESSAGE[unread["in_part"]],
+        )
+        if not unread["in_part"]:
+            manifest_data["files"].append({
+                "source_path": path,
+                "logical_path": path,
+                "partition_index": partition_index,
+                "type": "manifest",
+                "artifact_type": "extension_manifest",
+                **(unread["copy"] or {"copy_status": "error", "error": error}),
+            })
+
+
+def _copy_unread_manifest(
+    output_dir: Path, partition_index: Optional[int], used_output_names: set[str],
+    browser: str, path: str, error: str, read: ListedRead,
+) -> Dict[str, Any]:
+    """Write the copy of a manifest that was read and not parsed. Returns
+    what its ``files`` entry says of the copy."""
+    name = claim_name(
+        output_prefix(browser, extract_profile_from_path(path), partition_index, path),
+        used_output_names, "_manifest.json",
+    )
+    copy = output_dir / name
+    try:
+        copy.write_bytes(read.content)
+    except OSError as copy_error:
+        LOGGER.debug("Failed to copy %s: %s", path, copy_error)
+        # A partly written copy is removed; one that stays is named (#135)
+        named = {} if remove_partial_output(copy) else {"path": name, "local_filename": name}
+        return {
+            "copy_status": "error",
+            "error": f"{error}; the file could not be copied: {copy_error}",
+            **named,
+        }
+    return {
+        "path": name,
+        "local_filename": name,
+        "size_bytes": len(read.content),
+        "md5": hashlib.md5(read.content).hexdigest(),
+        "sha256": hashlib.sha256(read.content).hexdigest(),
+        "parse_error": error,
+        # How the file was read (#227)
+        **read.record(),
+    }
+
+
+def _permission_names(permissions: Any) -> List[str]:
+    """The names of the permissions of a manifest: a permission with
+    parameters is an object with its name as the key."""
+    names: List[str] = []
+    for permission in permissions if isinstance(permissions, list) else []:
+        if isinstance(permission, str):
+            names.append(permission)
+        elif isinstance(permission, dict):
+            names.extend(permission)
+    return names
 
 
 class ChromiumExtensionsExtractor(BaseExtractor):
@@ -387,6 +470,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                     preferences_data["failed_files"].extend(pref_result.get("failed_files", []))
 
                     callbacks.on_step("Scanning for browser extension manifests")
+                    unread_manifests: Dict[str, Dict[str, Any]] = {}
                     partition_extensions = discover_extensions(
                         partition_fs,
                         browsers_to_search,
@@ -394,7 +478,14 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                         embedded_roots=partition_embedded_roots,
                         warning_collector=warning_collector,
                         discovery_notes=search_failures,
+                        unread_manifests=unread_manifests,
+                        copy_unread=partial(
+                            _copy_unread_manifest, output_dir, partition_index, used_output_names
+                        ),
                     )
+                    _record_unread_manifests(manifest_data, callbacks, partition_index, unread_manifests)
+                    if stats and unread_manifests:
+                        stats.report_failed(evidence_id, self.metadata.name, files=len(unread_manifests))
                     record_discovery_notes(
                         manifest_data, callbacks,
                         [f"{note} (partition {partition_index})" for note in search_failures],
@@ -407,6 +498,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
                         not pref_result.get("files_parsed")
                         and not pref_result.get("failed_files")
                         and not partition_extensions
+                        and not unread_manifests
                     ):
                         # The file list gives extension files on the
                         # partition, but none of them was found (#90)
@@ -766,6 +858,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         known_extensions = load_known_extensions()
 
         records = []
+        failed_extensions = 0
 
         callbacks.on_progress(0, len(extensions), "Processing extensions")
 
@@ -776,13 +869,22 @@ class ChromiumExtensionsExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(extensions), f"Processing {ext.get('name', 'unknown')}")
 
-            record = self._build_extension_record(
-                ext,
-                run_id,
-                known_extensions,
-                warning_collector,
-            )
-            records.append(record)
+            # An extension that cannot be used does not cost the others (#233)
+            try:
+                records.append(self._build_extension_record(
+                    ext,
+                    run_id,
+                    known_extensions,
+                    warning_collector,
+                ))
+            except Exception as e:
+                failed_extensions += 1
+                error_msg = (
+                    f"Failed to ingest the extension {ext.get('extension_id')} "
+                    f"of {ext.get('source_path')} (copy {ext.get('file_path')}): {e}"
+                )
+                LOGGER.error(error_msg, exc_info=True)
+                callbacks.on_error(error_msg, "")
 
         # Deduplicate records by (browser, profile, extension_id, version,
         # source_path, partition): the same path on two partitions is two
@@ -818,9 +920,13 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         # Report ingested counts and finish statistics tracking
         if stats:
             stats.report_ingested(evidence_id, self.metadata.name, records=inserted, extensions=inserted)
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_extensions:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_extensions)
+            stats.finish_run(
+                evidence_id, self.metadata.name, status="partial" if failed_extensions else "success"
+            )
 
-        return {"records": inserted, "extensions": inserted}
+        return {"records": inserted, "extensions": inserted, "failed_files": failed_extensions}
 
     def _write_warnings(
         self,
@@ -881,22 +987,24 @@ class ChromiumExtensionsExtractor(BaseExtractor):
         Returns:
             Record dict ready for database insertion
         """
-        # Calculate permission risk
+        # Calculate permission risk from the names; the lists are stored whole
         permissions = ext.get("permissions", [])
         host_permissions = ext.get("host_permissions", [])
-        risk_level = calculate_risk_level(permissions, host_permissions)
+        permission_names = _permission_names(permissions)
+        host_names = _permission_names(host_permissions)
+        risk_level = calculate_risk_level(permission_names, host_names)
 
         # Convert risk level to numeric score
         risk_score_map = {"critical": 90, "high": 70, "medium": 40, "low": 10}
         risk_score = risk_score_map.get(risk_level, 0)
 
         # Build risk factors list
-        risk_factors = self._build_risk_factors(ext, risk_level, permissions, host_permissions)
+        risk_factors = self._build_risk_factors(ext, risk_level, permission_names, host_names)
 
         # Check against known extensions
         known_match = match_known_extension(
             ext.get("extension_id", ""),
-            ext.get("name", ""),
+            ext.get("name") or "",
             known_extensions,
         )
 
@@ -908,7 +1016,7 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             "browser": ext.get("browser"),
             "profile": ext.get("profile"),
             "extension_id": ext.get("extension_id"),
-            "name": ext.get("name", "Unknown"),
+            "name": "Unknown" if ext.get("name") is None else ext["name"],
             "version": ext.get("version"),
             "description": self._normalize_text_field(ext.get("description")),
             "author": self._normalize_text_field(ext.get("author")),
@@ -943,7 +1051,8 @@ class ChromiumExtensionsExtractor(BaseExtractor):
             "notes": self._normalize_text_field(known_match.get("notes") if known_match else None),
         }
 
-        return record
+        # The texts come from the evidence: characters SQLite cannot store
+        return bindable_record(record)
 
     def _build_risk_factors(
         self,

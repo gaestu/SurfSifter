@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QWidget
 
 from ...._shared.extraction_warnings import ExtractionWarningCollector
 from ...._shared.listed_file_read import listed_row, read_listed_file
+from ...._shared.file_unit import file_unit
 from ...._shared.extracted_paths import (
     inventory_path,
     missing_files,
@@ -30,6 +31,7 @@ from ...._shared.file_list_discovery import (
     record_discovery_notes,
     record_skipped_partition,
 )
+from ...._shared.unread_parts import UnreadParts
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from .._embedded_discovery import (
@@ -291,6 +293,7 @@ class ChromiumConfigExtractor(BaseExtractor):
         )
 
         total_records = 0
+        failed_files = 0
         callbacks.on_progress(0, len(files), "Parsing Chromium config files")
         try:
             for index, file_entry in enumerate(files):
@@ -333,64 +336,37 @@ class ChromiumConfigExtractor(BaseExtractor):
                 )
 
                 try:
-                    self._validate_config_file_size(extracted_path, file_entry)
-                    config_data = json.loads(extracted_path.read_text(encoding="utf-8", errors="replace"))
-                except json.JSONDecodeError as exc:
-                    warning_collector.add_json_parse_error(
-                        file_entry["logical_path"],
-                        str(exc),
-                        artifact_type=file_entry.get("file_type"),
-                    )
+                    unread = UnreadParts("Browser Config", file_entry["logical_path"], extracted_path)
+                    # A file that fails leaves no row
+                    with file_unit(evidence_conn) as conn:
+                        records = self._read_config_file(
+                            extracted_path, file_entry, run_id, warning_collector, unread
+                        )
+                        unread.raise_if_nothing(records)
+                        unread.report(callbacks, LOGGER)
+                        inserted = insert_browser_configs(conn, evidence_id, records) if records else 0
+                        # A file read in part is not "ok" (#233)
+                        update_inventory_ingestion_status(
+                            conn,
+                            inventory_id=inventory_id,
+                            status=unread.status,
+                            records_parsed=inserted,
+                            notes=unread.note,
+                        )
+                    total_records += inserted
+                    if unread:
+                        failed_files += 1
+                except Exception as exc:
+                    failed_files += 1
+                    error_msg = f"Failed to ingest {file_entry['logical_path']} (copy {extracted_path}): {exc}"
+                    LOGGER.error(error_msg, exc_info=True)
+                    callbacks.on_error(error_msg, "")
                     update_inventory_ingestion_status(
                         evidence_conn,
                         inventory_id=inventory_id,
                         status="error",
                         notes=str(exc),
                     )
-                    callbacks.on_error(f"Failed to read {file_entry['logical_path']}", str(exc))
-                    continue
-                except ValueError as exc:
-                    warning_collector.add_warning(
-                        warning_type="file_corrupt",
-                        item_name=file_entry["logical_path"],
-                        severity="warning",
-                        category="json",
-                        artifact_type=file_entry.get("file_type"),
-                        source_file=file_entry["logical_path"],
-                        item_value=str(exc),
-                    )
-                    update_inventory_ingestion_status(
-                        evidence_conn,
-                        inventory_id=inventory_id,
-                        status="error",
-                        notes=str(exc),
-                    )
-                    callbacks.on_error(f"Failed to read {file_entry['logical_path']}", str(exc))
-                    continue
-                except OSError as exc:
-                    warning_collector.add_json_parse_error(
-                        file_entry["logical_path"],
-                        str(exc),
-                        artifact_type=file_entry.get("file_type"),
-                    )
-                    update_inventory_ingestion_status(
-                        evidence_conn,
-                        inventory_id=inventory_id,
-                        status="error",
-                        notes=str(exc),
-                    )
-                    callbacks.on_error(f"Failed to read {file_entry['logical_path']}", str(exc))
-                    continue
-
-                records = self._parse_file_records(config_data, file_entry, run_id, warning_collector)
-                inserted = insert_browser_configs(evidence_conn, evidence_id, records) if records else 0
-                total_records += inserted
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=inserted,
-                )
         finally:
             warning_collector.flush_to_database(evidence_conn)
 
@@ -403,9 +379,11 @@ class ChromiumConfigExtractor(BaseExtractor):
                 records=total_records,
                 config_records=total_records,
             )
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, status="partial" if failed_files else "success")
 
-        return {"records": total_records, "config_records": total_records}
+        return {"records": total_records, "config_records": total_records, "failed_files": failed_files}
 
     def _discover_files_multi_partition(
         self,
@@ -582,12 +560,46 @@ class ChromiumConfigExtractor(BaseExtractor):
                 error_message=str(exc),
             )
 
+    def _read_config_file(
+        self,
+        extracted_path: Path,
+        file_entry: Dict[str, Any],
+        run_id: str,
+        warning_collector: ExtractionWarningCollector,
+        unread: UnreadParts,
+    ) -> List[Dict[str, Any]]:
+        """The records of one copied config file. A file that cannot be read
+        at all is also a parser warning."""
+        try:
+            self._validate_config_file_size(extracted_path, file_entry)
+            config_data = json.loads(extracted_path.read_text(encoding="utf-8", errors="replace"))
+        except (json.JSONDecodeError, OSError) as exc:
+            warning_collector.add_json_parse_error(
+                file_entry["logical_path"],
+                str(exc),
+                artifact_type=file_entry.get("file_type"),
+            )
+            raise
+        except ValueError as exc:
+            warning_collector.add_warning(
+                warning_type="file_corrupt",
+                item_name=file_entry["logical_path"],
+                severity="warning",
+                category="json",
+                artifact_type=file_entry.get("file_type"),
+                source_file=file_entry["logical_path"],
+                item_value=str(exc),
+            )
+            raise
+        return self._parse_file_records(config_data, file_entry, run_id, warning_collector, unread)
+
     def _parse_file_records(
         self,
         config_data: dict,
         file_entry: Dict[str, Any],
         run_id: str,
         warning_collector: ExtractionWarningCollector,
+        unread: UnreadParts,
     ) -> List[Dict[str, Any]]:
         """Parse one copied config file according to its source type."""
         common = {
@@ -599,6 +611,7 @@ class ChromiumConfigExtractor(BaseExtractor):
             "logical_path": file_entry.get("logical_path"),
             "forensic_path": file_entry.get("forensic_path"),
             "warning_collector": warning_collector,
+            "unread": unread,
         }
         if file_entry.get("file_type") == "local_state":
             return parse_local_state_config(config_data, **common)

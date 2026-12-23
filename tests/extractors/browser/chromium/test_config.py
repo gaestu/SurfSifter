@@ -266,7 +266,7 @@ class TestIngestion:
 
         result = extractor.run_ingestion(tmp_path, evidence_db, 1, {}, mock_callbacks).counts
 
-        assert result == {"records": 0, "config_records": 0}
+        assert result == {"records": 0, "config_records": 0, "failed_files": 1}
         warnings = evidence_db.execute(
             "SELECT warning_type, source_file FROM extraction_warnings WHERE run_id = ?",
             ("run_bad_json",),
@@ -299,7 +299,7 @@ class TestIngestion:
 
         result = extractor.run_ingestion(tmp_path, evidence_db, 1, {}, mock_callbacks).counts
 
-        assert result == {"records": 0, "config_records": 0}
+        assert result == {"records": 0, "config_records": 0, "failed_files": 1}
         warning_type = evidence_db.execute(
             "SELECT warning_type FROM extraction_warnings WHERE run_id = ?",
             ("run_large_json",),

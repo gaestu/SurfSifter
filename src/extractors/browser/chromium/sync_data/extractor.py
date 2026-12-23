@@ -62,6 +62,8 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
+from ...._shared.unread_json import load_json_object
+from ...._shared.unread_parts import UnreadParts
 from ...._shared.file_list_discovery import (
     FILE_LIST_ERROR_TITLE,
     FileListError,
@@ -417,6 +419,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
         accounts_batch: List[Dict[str, Any]] = []
         devices_batch: List[Dict[str, Any]] = []
         ingestion_cancelled = False
+        failed_files = 0
 
         for i, file_entry in enumerate(files):
             if callbacks.is_cancelled():
@@ -440,6 +443,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                 if not extracted_path.exists():
                     callbacks.on_log(f"Missing file: {extracted_path}", "warning")
                     callbacks.on_error("Missing file", str(extracted_path))
+                    failed_files += 1
                     continue
 
                 # Build the inventory row of this file
@@ -470,8 +474,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                 inventory_entry["values"] = bindable_record(inventory_entry["values"])
                 inventory_entries.append(inventory_entry)
 
-                content = extracted_path.read_text(encoding="utf-8", errors="replace")
-                data = json.loads(content)
+                data = load_json_object(extracted_path)
 
                 browser = file_entry.get("browser", "unknown")
                 profile = file_entry.get("profile", "Default")
@@ -479,11 +482,14 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                 partition_index = file_entry.get("partition_index")
 
                 # Parse sync data with schema warning support
+                unread = UnreadParts("Sync Data", source_path, extracted_path)
                 parsed = parse_chromium_sync(
                     data,
                     warning_collector=warning_collector,
                     source_file=source_path,
+                    unread=unread,
                 )
+                unread.report(callbacks, LOGGER)
 
                 # Prepare account records for batch insert
                 for account in parsed.get("accounts", []):
@@ -496,7 +502,10 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                         "gaia_id": account.get("gaia_id", ""),
                         "profile_path": account.get("profile_path", ""),
                         "last_sync_time": account.get("last_sync_time"),
-                        "sync_enabled": 1 if account.get("sync_enabled") else 0,
+                        # NULL: the setting could not be read
+                        "sync_enabled": (
+                            None if account["sync_enabled"] is None else int(account["sync_enabled"])
+                        ),
                         "synced_types": json.dumps(account.get("synced_types", [])),
                         "raw_data": None,  # the raw JSON is not stored (#162)
                         "source_path": source_path,
@@ -522,26 +531,28 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                         "run_id": run_id,
                     }))
 
-                # Inventory status with parsed counts
-                inventory_entry["status"] = "ok"
+                # Inventory status with parsed counts; a file read in part is
+                # not "ok" (#233)
+                inventory_entry["status"] = unread.status
+                inventory_entry["notes"] = unread.note
+                if unread:
+                    failed_files += 1
                 inventory_entry["records_parsed"] = (
                     len(parsed.get("accounts", [])) + len(parsed.get("devices", []))
                 )
 
-            except json.JSONDecodeError as e:
-                warning_collector.add_json_parse_error(
-                    filename=file_entry.get("logical_path") or "unknown",
-                    error=str(e),
-                )
-                callbacks.on_log(f"JSON parse error: {e}", "error")
-                callbacks.on_error("JSON parse error", f"{file_entry.get('extracted_path')}: {e}")
-                if inventory_entry is not None:
-                    inventory_entry["status"] = "error"
-                    inventory_entry["notes"] = bindable_value(str(e))
             except Exception as e:
-                error_msg = f"Failed to parse {file_entry['extracted_path']}: {e}"
+                failed_files += 1
+                if isinstance(e, json.JSONDecodeError):
+                    warning_collector.add_json_parse_error(
+                        filename=file_entry.get("logical_path") or "unknown",
+                        error=str(e),
+                    )
+                error_msg = (
+                    f"Failed to ingest {file_entry.get('logical_path')} "
+                    f"(copy {file_entry.get('extracted_path')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
-                callbacks.on_log(error_msg, "error")
                 callbacks.on_error(error_msg, "")
                 if inventory_entry is not None:
                     inventory_entry["status"] = "error"
@@ -559,9 +570,6 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                 stats.report_ingested(evidence_id, self.metadata.name, records=0, accounts=0)
                 stats.finish_run(evidence_id, self.metadata.name, status="cancelled")
             return {"accounts": 0, "devices": 0}
-
-        # The texts of the schema warnings come from the evidence too (#134)
-        warning_collector.make_bindable()
 
         callbacks.on_step("Writing sync data")
         try:
@@ -592,11 +600,13 @@ class ChromiumSyncDataExtractor(BaseExtractor):
                 records=results["accounts"] + results["devices"],
                 accounts=results["accounts"],
             )
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, status="partial" if failed_files else "success")
 
         callbacks.on_step(f"Ingested {results['accounts']} accounts, {results['devices']} devices")
 
-        return results
+        return {**results, "failed_files": failed_files}
 
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
@@ -822,7 +832,7 @@ class ChromiumSyncDataExtractor(BaseExtractor):
             devices_preview = 0
             try:
                 data = json.loads(file_content.decode("utf-8", errors="replace"))
-                parsed = parse_chromium_sync(data)
+                parsed = parse_chromium_sync(data, unread=UnreadParts("Sync Data", source_path, dest_path))
                 accounts_preview = len(parsed.get("accounts", []))
                 devices_preview = len(parsed.get("devices", []))
             except Exception:

@@ -59,6 +59,8 @@ from ...._shared.file_list_discovery import (
 )
 from ...._shared.listed_file_read import listed_row, read_listed_file
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_json import JsonEntry, list_at, load_json_object, part_at, read_entries
+from extractors._shared.unread_parts import PartNotRead, UnreadParts
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from .._embedded_discovery import (
@@ -70,6 +72,7 @@ from core.database import (
     insert_hsts_entries,
     update_inventory_ingestion_status,
 )
+from core.database.helpers.sql_utils import bindable_record
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
@@ -92,16 +95,6 @@ KNOWN_STS_ENTRY_KEYS: Set[str] = {
     "mode",
     "sts_include_subdomains",
 }
-
-
-def _parse_timestamp(value: Any) -> Optional[float]:
-    """Parse timestamp value (may be float or string)."""
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (ValueError, TypeError):
-        return None
 
 
 class ChromiumTransportSecurityExtractor(BaseExtractor):
@@ -379,6 +372,7 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         )
 
         total_hsts = 0
+        failed_files = 0
 
         callbacks.on_progress(0, len(files), "Parsing TransportSecurity files")
 
@@ -422,6 +416,7 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                 )
 
                 # A file that fails leaves no row
+                unread = UnreadParts("Transport Security", file_entry["logical_path"], db_path)
                 with file_unit(evidence_conn) as conn:
                     hsts_count = self._parse_and_insert_hsts(
                         db_path,
@@ -431,18 +426,24 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                         conn,
                         callbacks,
                         warning_collector=warning_collector,
+                        unread=unread,
                     )
+                    # A file read in part is not "ok" (#233)
                     update_inventory_ingestion_status(
                         conn,
                         inventory_id=inventory_id,
-                        status="ok",
+                        status=unread.status,
                         records_parsed=hsts_count,
+                        notes=unread.note,
                     )
 
                 total_hsts += hsts_count
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
+                failed_files += 1
+                error_msg = f"Failed to ingest {file_entry['logical_path']} (copy {file_entry['extracted_path']}): {e}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
@@ -475,9 +476,11 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
                 records=total_hsts,
                 hsts_entries=total_hsts,
             )
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, status="partial" if failed_files else "success")
 
-        return {"hsts_entries": total_hsts}
+        return {"hsts_entries": total_hsts, "failed_files": failed_files}
 
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
@@ -730,15 +733,20 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector=None,
+        unread: Optional[UnreadParts] = None,
     ) -> int:
-        """Parse TransportSecurity file and insert records."""
+        """Parse TransportSecurity file and insert records.
+
+        What cannot be read is added to ``unread`` and reported, the rest is
+        stored; ``PartNotRead`` is raised when nothing could be read (#233),
+        and without ``unread`` for the first thing that cannot be read.
+        """
         if not file_path.exists():
             raise FileNotFoundError(f"TransportSecurity file not found: {file_path}")
 
         # Parse JSON
         try:
-            content = file_path.read_text(encoding="utf-8", errors="replace")
-            data = json.loads(content)
+            data = load_json_object(file_path)
         except json.JSONDecodeError as e:
             LOGGER.warning("Failed to parse TransportSecurity JSON: %s", e)
             if warning_collector:
@@ -750,11 +758,11 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
             raise
 
         # Check for unknown top-level keys
-        if warning_collector and isinstance(data, dict):
+        if warning_collector:
             unknown_keys = set(data.keys()) - KNOWN_TOP_LEVEL_KEYS
-            for key in unknown_keys:
-                # Skip dict-valued keys — likely hashed-host entries (mapping format)
-                if isinstance(data[key], dict):
+            for key in sorted(unknown_keys):
+                # The host of an entry in the mapping format (see below)
+                if "sts" not in data and isinstance(data[key], dict):
                     continue
                 warning_collector.add_warning(
                     warning_type="json_unknown_key",
@@ -770,104 +778,75 @@ class ChromiumTransportSecurityExtractor(BaseExtractor):
         profile = file_entry.get("profile", "Default")
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
 
-        # Parse STS entries
-        sts_list = data.get("sts", [])
-        records = []
+        source = {
+            "browser": browser,
+            "profile": profile,
+            "entry_type": "HSTS",  # only the sts entries are read
+            "decoded_host": None,
+            "decode_method": None,
+            "run_id": run_id,
+            "source_path": file_entry["logical_path"],
+            "discovered_by": discovered_by,
+            "partition_index": file_entry.get("partition_index"),
+            "fs_type": file_entry.get("fs_type"),
+            "logical_path": file_entry["logical_path"],
+            "forensic_path": file_entry.get("forensic_path"),
+        }
 
-        for item in sts_list:
-            if not isinstance(item, dict):
-                continue
-
-            hashed_host = item.get("host")
-            if not hashed_host:
-                continue
-
-            # Check for unknown entry keys
+        def record(hashed_host: str, entry: JsonEntry, layout: str) -> Dict[str, Any]:
             if warning_collector:
-                unknown_entry_keys = set(item.keys()) - KNOWN_STS_ENTRY_KEYS
-                for key in unknown_entry_keys:
+                for key in sorted(set(entry.keys()) - KNOWN_STS_ENTRY_KEYS):
                     warning_collector.add_warning(
                         warning_type="json_unknown_key",
                         category="json",
                         severity="info",
                         artifact_type="transport_security",
                         source_file=file_entry["logical_path"],
-                        item_name=f"sts[].{key}",
-                        item_value=str(type(item[key]).__name__),
+                        item_name=f"{layout}[].{key}",
+                        item_value=str(type(entry.data[key]).__name__),
                     )
-
-            record = {
-                "browser": browser,
-                "profile": profile,
+            # An entry without the flag is for the host alone
+            subdomains = entry.flag("sts_include_subdomains") if "sts_include_subdomains" in entry else False
+            # A JSON text can hold characters SQLite cannot store
+            return bindable_record({
+                **source,
                 "hashed_host": hashed_host,
-                "sts_observed": _parse_timestamp(item.get("sts_observed")),
-                "expiry": _parse_timestamp(item.get("expiry")),
-                "mode": item.get("mode", "force-https"),
-                "include_subdomains": 1 if item.get("sts_include_subdomains", False) else 0,
-                "entry_type": "HSTS",  # only the sts entries are read
-                "decoded_host": None,
-                "decode_method": None,
-                "run_id": run_id,
-                "source_path": file_entry["logical_path"],
-                "discovered_by": discovered_by,
-                "partition_index": file_entry.get("partition_index"),
-                "fs_type": file_entry.get("fs_type"),
-                "logical_path": file_entry["logical_path"],
-                "forensic_path": file_entry.get("forensic_path"),
-            }
-            records.append(record)
+                "sts_observed": entry.decimal("sts_observed"),
+                "expiry": entry.decimal("expiry"),
+                "mode": entry.text("mode") if "mode" in entry else "force-https",
+                "include_subdomains": None if subdomains is None else int(subdomains),
+            })
 
-        # Fallback: hashed-host mapping format (Chromium uses this layout too)
-        # Top-level keys that are not in KNOWN_TOP_LEVEL_KEYS and whose values
-        # are dicts are treated as hashed-host → STS-entry mappings.
-        if not records and isinstance(data, dict):
-            for key, value in data.items():
-                if key in KNOWN_TOP_LEVEL_KEYS:
-                    continue
-                if not isinstance(value, dict):
-                    continue
+        def listed(_index: int, entry: JsonEntry) -> Dict[str, Any]:
+            hashed_host = entry.text("host")
+            if not hashed_host:
+                raise ValueError("the entry has no host")
+            return record(hashed_host, entry, "sts")
 
-                # Check for unknown entry keys (consistent with sts-list path)
-                if warning_collector:
-                    unknown_entry_keys = set(value.keys()) - KNOWN_STS_ENTRY_KEYS
-                    for ukey in unknown_entry_keys:
-                        warning_collector.add_warning(
-                            warning_type="json_unknown_key",
-                            category="json",
-                            severity="info",
-                            artifact_type="transport_security",
-                            source_file=file_entry["logical_path"],
-                            item_name=f"mapping[].{ukey}",
-                            item_value=str(type(value[ukey]).__name__),
-                        )
+        # Parse STS entries
+        sts_list = part_at(list_at, data, "sts", part="HSTS entries", unread=unread)
+        records = read_entries(enumerate(sts_list), listed, part="HSTS entries", unread=unread)
 
-                # key is the hashed host, value is the STS entry
-                record = {
-                    "browser": browser,
-                    "profile": profile,
-                    "hashed_host": key,
-                    "sts_observed": _parse_timestamp(value.get("sts_observed")),
-                    "expiry": _parse_timestamp(value.get("expiry")),
-                    "mode": value.get("mode", "force-https"),
-                    "include_subdomains": 1 if value.get("sts_include_subdomains", False) else 0,
-                    "entry_type": "HSTS",  # only the sts entries are read
-                    "decoded_host": None,
-                    "decode_method": None,
-                    "run_id": run_id,
-                    "source_path": file_entry["logical_path"],
-                    "discovered_by": discovered_by,
-                    "partition_index": file_entry.get("partition_index"),
-                    "fs_type": file_entry.get("fs_type"),
-                    "logical_path": file_entry["logical_path"],
-                    "forensic_path": file_entry.get("forensic_path"),
-                }
-                records.append(record)
-
+        # Fallback: hashed-host mapping format (version 1 of the file)
+        # The top-level keys that are not in KNOWN_TOP_LEVEL_KEYS are the
+        # hosts. A file with sts is not of that format: such a key is unknown.
+        if "sts" not in data:
+            mapping = [(key, value) for key, value in data.items() if key not in KNOWN_TOP_LEVEL_KEYS]
+            if data and not mapping:
+                # Version 1 without a host is {}, later versions always have sts
+                raise PartNotRead("the file has no list sts and no entry of a host")
+            records = read_entries(
+                mapping, lambda host, entry: record(host, entry, "mapping"), part="HSTS entries", unread=unread
+            )
             if records:
                 LOGGER.info(
                     "Parsed %d HSTS entries from hashed-host mapping format in %s",
                     len(records), file_entry["logical_path"],
                 )
+
+        if unread is not None:
+            unread.raise_if_nothing(records)
+            unread.report(callbacks, LOGGER)
 
         # Deduplicate within file (keep last occurrence per hashed_host)
         if records:
