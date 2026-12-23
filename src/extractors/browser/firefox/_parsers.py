@@ -789,42 +789,57 @@ def get_bookmark_stats(db_path: Path) -> FirefoxBookmarkStats:
 
 
 # The text of a bookmark backup or of a search.json is far below this; the
-# size is written in the file and is not trusted
+# size is written in the file and is not trusted. A file that is large itself
+# may have more, see largest_decompressed
 MAX_MOZLZ4_JSON_BYTES = 64 * 1024 * 1024
 
 # An object or list of the JSON takes about a hundred bytes of memory, however
-# short its text is. No real file has one for every 16 bytes at that size
+# short its text is. A text may have this many, or one for every 16 bytes if
+# that is more: real session and search files have 40 bytes and more for each
 _MAX_JSON_NODES = 8_000_000
+_BYTES_PER_JSON_NODE = 16
 
 MOZLZ4_MAGIC = b"mozLz40\x00"
+
+
+def largest_decompressed(file_size: int, most: int = MAX_MOZLZ4_JSON_BYTES) -> int:
+    """
+    ``most`` bytes, or 8 times the size of the file if that is more: the files
+    of a real profile have 2 to 4 times their size. One with more than ``most``
+    that is compressed to less than an eighth is refused, healthy or not.
+    """
+    return max(most, 8 * file_size)
 
 
 def decompressed_limit(file_size: int, *, most: int = MAX_MOZLZ4_JSON_BYTES) -> int:
     """
     The most bytes a session or settings file may have decompressed: 32 times
-    its size, at least 16 MB, and not more than ``most``. Real files have 2 to
-    4 times their size, one with thousands of tabs can have 20. A small file
-    can be made that says 250 times, and what it holds takes gigabytes.
+    its size, at least 16 MB, and not more than ``largest_decompressed``. One
+    with thousands of tabs can have 20 times its size. A small file can be made
+    that says 250 times, and what it holds takes gigabytes.
     """
-    return min(max(16 * 1024 * 1024, 32 * file_size), most)
+    return min(max(16 * 1024 * 1024, 32 * file_size), largest_decompressed(file_size, most))
 
 
-def load_mozlz4_json(content: bytes, *, errors: str = "strict", limit: int = MAX_MOZLZ4_JSON_BYTES) -> Any:
+def load_mozlz4_json(content: bytes, *, errors: str = "strict", limit: Optional[int] = None) -> Any:
     """
     What a JSON file in Mozilla LZ4 format holds.
 
     ``errors`` says what becomes of bytes that are not UTF-8, as in
     ``bytes.decode``. Raises ``ValueError`` for everything that is wrong with
     the file, also when it says that it has more than ``limit`` bytes
-    decompressed.
+    decompressed (``largest_decompressed`` when none is given).
     """
+    if limit is None:
+        limit = largest_decompressed(len(content))
     if content.startswith(MOZLZ4_MAGIC) and len(content) >= 12:
         size = struct.unpack_from("<I", content, 8)[0]
         if size > limit:
             raise ValueError(f"the decompressed file would exceed the {limit} byte safety limit")
     data = decompress_mozlz4(content)
-    if data.count(b"[") + data.count(b"{") > _MAX_JSON_NODES:
-        raise ValueError(f"the JSON text has more than {_MAX_JSON_NODES} objects and lists")
+    most_nodes = max(_MAX_JSON_NODES, len(data) // _BYTES_PER_JSON_NODE)
+    if data.count(b"[") + data.count(b"{") > most_nodes:
+        raise ValueError(f"the JSON text has more than {most_nodes} objects and lists")
     try:
         return json.loads(data.decode("utf-8-sig", errors=errors))
     except RecursionError as exc:

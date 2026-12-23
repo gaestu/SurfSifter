@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import random
 import struct
 
 import pytest
@@ -219,8 +220,16 @@ def test_the_rest_of_a_long_list_is_one_part_that_was_not_read(run, windows):
 
 def test_a_file_that_gives_too_much_decompressed(run, monkeypatch):
     monkeypatch.setattr(sessions_parsers, "_MOST_DECOMPRESSED", 100)
-    _write(run, session(GOOD, more="x" * 100))
-    run.ingest().assert_file_failed(PATH, run.copy, "would exceed the 100 byte safety limit")
+    _write(run, session(GOOD, more="x" * 100_000))
+    limit = 8 * run.copy.stat().st_size
+    run.ingest().assert_file_failed(PATH, run.copy, f"would exceed the {limit} byte safety limit")
+
+
+def test_a_file_that_is_large_itself_is_read(run, monkeypatch):
+    monkeypatch.setattr(sessions_parsers, "_MOST_DECOMPRESSED", 100)
+    _write(run, session(GOOD, more=random.Random(0).randbytes(50_000).hex()))
+    run.ingest()
+    assert _tabs(run) == ["https://a.example/"] and run.inventory[PATH] == ("ok", None)
 
 
 def test_tags_stay_when_a_title_that_is_no_text_is_no_longer_stored(run):

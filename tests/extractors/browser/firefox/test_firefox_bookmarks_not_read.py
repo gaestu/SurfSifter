@@ -3,6 +3,7 @@ be read are reported (#233)."""
 from __future__ import annotations
 
 import json
+import random
 import sqlite3
 import sys
 from pathlib import Path
@@ -304,6 +305,14 @@ def test_a_backup_of_which_nothing_can_be_read_among_good_files(backup_run, cont
     assert backup_run.rows("SELECT warning_type, source_file FROM extraction_warnings") == [
         ("json_parse_error", BACKUP)
     ]
+
+
+def test_a_backup_that_is_large_itself_is_read(backup_run) -> None:
+    text = random.Random(0).randbytes(MAX_MOZLZ4_JSON_BYTES // 2).hex()
+    backup_run.copy.write_bytes(_mozlz4(json.dumps({**_folder("", _node(1)), "x": text}).encode()))
+    backup_run.ingest()
+    assert backup_run.inventory[BACKUP] == ("ok", None)
+    assert backup_run.values("SELECT COUNT(*) FROM bookmarks") == [1]
 
 
 # ------------------------------------------------------------ both ways to call, and the logs

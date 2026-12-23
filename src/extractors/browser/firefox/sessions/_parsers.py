@@ -50,8 +50,9 @@ Record = Dict[str, Any]
 # a tab can have two characters, its record takes over a thousand bytes
 _RECORD_SIZE = 1000
 
-# The most bytes a session file may have decompressed. Sessions with thousands
-# of tabs have some ten MB
+# The most bytes a session file may have decompressed, unless the file itself
+# is large (largest_decompressed). Sessions with thousands of tabs have some
+# ten MB
 _MOST_DECOMPRESSED = 128 * 1024 * 1024
 
 

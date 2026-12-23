@@ -1,11 +1,13 @@
 """Firefox Browser Config: what of a file cannot be read is reported (#233)."""
 from __future__ import annotations
 
+import random
 import struct
 
 import pytest
 
 from extractors.browser.firefox import _parsers as firefox_parsers
+from extractors.browser.firefox._parsers import MAX_MOZLZ4_JSON_BYTES
 from extractors.browser.firefox._patterns import extract_profile_from_path
 from extractors.browser.firefox.config import FirefoxConfigExtractor
 from tests.fixtures.files_not_read import (  # noqa: F401 - not_read_run is a fixture
@@ -19,6 +21,7 @@ FOLDER = "/Users/alice/AppData/Roaming/Mozilla/Firefox/Profiles/a.default"
 PREFS = f"{FOLDER}/prefs.js"
 SEARCH = f"{FOLDER}/search.json.mozlz4"
 WHAT = "Firefox Browser Config"
+MB = 1024 * 1024
 PAGE = 'user_pref("browser.startup.page", 3);\n'
 USER_ENGINE = {"id": "1", "_name": "Case", "_loadPath": "[user]", "_metaData": {}, "_urls": []}
 GOOGLE = {"id": "google", "_name": "Google", "_isConfigEngine": True}
@@ -215,6 +218,32 @@ def test_nested_lists_do_not_take_gigabytes(run, monkeypatch):
     monkeypatch.setattr(firefox_parsers, "_MAX_JSON_NODES", 1_000)
     run.files(search=_search([USER_ENGINE], x=[[]] * 1_000))
     assert run.inventory[SEARCH] == ("error", "the JSON text has more than 1000 objects and lists")
+
+
+def test_a_small_file_that_says_it_is_large(run):
+    run.files(search=b"mozLz40\x00" + struct.pack("<I", 16 * MB + 1) + b"\x00" * 20)
+    assert run.inventory[SEARCH] == ("error", f"the decompressed file would exceed the {16 * MB} byte safety limit")
+
+
+def test_a_long_text_may_have_more_lists(run, monkeypatch):
+    monkeypatch.setattr(firefox_parsers, "_MAX_JSON_NODES", 1_000)
+    run.files(search=_search([USER_ENGINE], x=[["a text of some length"]] * 2_000))
+    assert run.inventory[SEARCH] == ("ok", None)
+
+
+def test_a_list_of_engines_that_is_large_itself_is_read(run):
+    # A copied settings file may have 16 MB: this one has ten
+    text = random.Random(0).randbytes(5 * MB).hex() + "x" * MAX_MOZLZ4_JSON_BYTES
+    run.files(search=_search([USER_ENGINE], x=text))
+    assert run.inventory[SEARCH] == ("ok", None)
+    assert "search_engine_added" in _keys(run)
+
+
+@pytest.mark.parametrize("size, limit", [
+    (0, 16 * MB), (MB // 2, 16 * MB), (MB, 32 * MB), (4 * MB, 128 * MB), (16 * MB, 128 * MB), (17 * MB, 136 * MB),
+])
+def test_the_limit_grows_with_the_file(size, limit):
+    assert firefox_parsers.decompressed_limit(size, most=128 * MB) == limit
 
 
 def test_the_texts_of_the_evidence_stay_on_one_line(run):
