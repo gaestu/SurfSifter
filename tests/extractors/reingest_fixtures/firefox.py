@@ -67,7 +67,7 @@ def history(out: Path, mp):
       key_presses INTEGER, scrolling_time INTEGER, scrolling_distance INTEGER, document_type INTEGER);
     INSERT INTO moz_places_metadata_search_queries VALUES (1,'forensic tools');
     INSERT INTO moz_places_metadata(place_id,search_query_id,created_at,total_view_time,typing_time,key_presses)
-      VALUES (1,1,1700000000000000,10,2,5);
+      VALUES (1,1,1700000000000,10,2,5);  -- milliseconds
     """)
     conn.commit()
     conn.close()
@@ -335,8 +335,12 @@ def browser_storage(out: Path, mp):
     CREATE TABLE object_store (id INTEGER PRIMARY KEY, auto_increment INTEGER, name TEXT, key_path TEXT);
     CREATE TABLE object_data (object_store_id INTEGER, key BLOB, index_data_values BLOB, file_ids TEXT, data BLOB);
     CREATE TABLE index_data (index_id INTEGER, value BLOB, object_data_key BLOB, object_store_id INTEGER,
-      value_locale BLOB);
+      value_locale BLOB, unknown_column TEXT);  -- unknown_column gives an extraction warning
+    CREATE TABLE object_store_index (id INTEGER PRIMARY KEY, object_store_id INTEGER, name TEXT, key_path TEXT,
+      unique_index INTEGER, multientry INTEGER, locale TEXT, is_auto_locale BOOLEAN);
     INSERT INTO database(name,origin,version) VALUES ('mydb','https://a.example',1);
+    INSERT INTO object_store_index VALUES (7,1,'by_name','name',0,0,NULL,0);
+    INSERT INTO index_data VALUES (7,X'306F626E66','k1',1,NULL,NULL);
     INSERT INTO object_store(id,name) VALUES (1,'store1');
     INSERT INTO object_data(object_store_id,key,data) VALUES (1,'k1',CAST('{"u":"https://idb.example/"}' AS BLOB));
     INSERT INTO object_data(object_store_id,key,data) VALUES (1,'k2',CAST('second' AS BLOB));

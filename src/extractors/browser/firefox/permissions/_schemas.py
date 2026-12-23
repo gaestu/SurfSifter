@@ -9,8 +9,17 @@ Schema Sources:
 - permissions.sqlite: moz_perms table (Firefox 11+ uses 'origin', legacy uses 'host')
 - content-prefs.sqlite: groups, settings, prefs tables
 
+Times (#256), as the source of Firefox writes them:
+- moz_perms and moz_hosts, expireTime and modificationTime: milliseconds
+  since 1970, "PR_Now() / 1000" (extensions/permissions/PermissionManager.cpp,
+  before extensions/cookie/nsPermissionManager.cpp; the change from moz_hosts
+  to moz_perms copied the values)
+- prefs.timestamp: seconds since 1970 with a fraction, "Date.now() / 1000"
+  (toolkit/components/contentprefs/ContentPrefService2.sys.mjs), 0 for a
+  preference from before the column
+
 References:
-- Firefox source: toolkit/components/permissions/
+- Firefox source: extensions/permissions/
 - MDN: https://developer.mozilla.org/en-US/docs/Web/API/Permissions_API
 """
 
@@ -46,8 +55,8 @@ KNOWN_MOZ_PERMS_COLUMNS: Set[str] = {
     "type",                # Permission type string
     "permission",          # Permission value (1=allow, 2=block, etc.)
     "expireType",          # 0=permanent, 1=expiring, 2=session
-    "expireTime",          # PRTime (microseconds since Unix epoch)
-    "modificationTime",    # PRTime when permission was set
+    "expireTime",          # Milliseconds since 1970, 0 = none
+    "modificationTime",    # Milliseconds since 1970, when the permission was set
 }
 
 

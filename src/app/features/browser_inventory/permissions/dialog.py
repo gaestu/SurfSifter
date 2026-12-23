@@ -14,6 +14,8 @@ from app.common.gui_text import PlainLabel, shown_text
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
 
+from .model import end_of_permission
+
 
 class PermissionDetailsDialog(QDialog):
     """Dialog showing full details for a site permission."""
@@ -38,12 +40,11 @@ class PermissionDetailsDialog(QDialog):
         form.addRow("", PlainLabel(""))
         perm_type = self.row_data.get("permission_type", "")
         form.addRow("Permission:", PlainLabel(perm_type.replace("_", " ").title()))
-        decision = self.row_data.get("decision", "")
+        decision = self.row_data.get("permission_value") or ""
         form.addRow("Decision:", PlainLabel(decision.replace("_", " ").title()))
         form.addRow("", PlainLabel(""))
-        form.addRow("Granted:", PlainLabel(self.row_data.get("granted_at") or "N/A"))
-        form.addRow("Expires:", PlainLabel(self.row_data.get("expires_at") or "Never"))
-        form.addRow("Is Default:", PlainLabel("Yes" if self.row_data.get("is_default") else "No"))
+        form.addRow("Granted:", PlainLabel(self.row_data.get("granted_at_utc") or "N/A"))
+        form.addRow("Expires:", PlainLabel(end_of_permission(self.row_data)))
 
         layout.addLayout(form)
 

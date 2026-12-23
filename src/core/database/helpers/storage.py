@@ -11,7 +11,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Dict, Iterable, List, Optional
 
-from ..schema import FilterOp, TABLE_SCHEMAS
+from ..schema import FilterOp, OrderColumn, TABLE_SCHEMAS
 from .generic import get_rows, insert_row, insert_rows
 
 __all__ = [
@@ -308,14 +308,24 @@ def get_indexeddb_entries(
     database_id: Optional[int] = None,
     object_store: Optional[str] = None,
     limit: int = 5000,
+    as_written: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Retrieve IndexedDB entries for an evidence."""
+    """Retrieve IndexedDB entries for an evidence.
+
+    With ``as_written`` the first ``limit`` rows are those written first, not
+    the first ones by object store and key. Firefox Browser Storage writes the
+    records of a database before the rows of its indexes, which can be many
+    more (#258): so the limit cuts off index rows and not records.
+    """
     filters: Dict[str, Any] = {}
     if database_id is not None:
         filters["database_id"] = (FilterOp.EQ, database_id)
     if object_store:
         filters["object_store"] = (FilterOp.EQ, object_store)
-    return get_rows(conn, TABLE_SCHEMAS["indexeddb_entries"], evidence_id, filters=filters or None, limit=limit)
+    return get_rows(
+        conn, TABLE_SCHEMAS["indexeddb_entries"], evidence_id, filters=filters or None, limit=limit,
+        order_by=[OrderColumn("id", "ASC")] if as_written else None,
+    )
 
 
 # ============================================================================

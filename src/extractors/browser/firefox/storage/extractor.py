@@ -66,6 +66,7 @@ from ._parsers import (
     parse_webappsstore,
     parse_modern_localstorage,
     parse_indexeddb_sqlite,
+    read_index_entries,
 )
 
 from core.logging import get_logger
@@ -73,6 +74,7 @@ from core.output_paths import OutputNames
 from core.statistics_collector import StatisticsCollector
 from ...._shared.recorded_options import log_recorded_options
 from ...._shared.run_id import run_id_for
+from ...._shared.unread_parts import UnreadParts
 
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
@@ -426,6 +428,8 @@ class FirefoxStorageExtractor(BaseExtractor):
         local_count = 0
         indexeddb_count = 0
         indexeddb_database_count = 0
+        # Of indexeddb_count, the rows of the indexes (#258)
+        index_row_count = 0
         # IndexedDB databases that could not be written (#139)
         failed_databases = 0
 
@@ -529,6 +533,21 @@ class FirefoxStorageExtractor(BaseExtractor):
                                 written = insert_indexeddb_entries(
                                     evidence_conn, evidence_id, entries, commit=False
                                 )
+                                # The rows of the indexes, after the records.
+                                # They are not analysed below: the text of
+                                # their encoded keys would give false finds
+                                unread = UnreadParts(
+                                    "Firefox IndexedDB indexes", db_record.get("source_path"), extracted_path
+                                )
+                                index_rows = 0
+                                for batch in read_index_entries(
+                                    extracted_path, run_id, excerpt_size, unread
+                                ):
+                                    for entry in batch:
+                                        entry["database_id"] = db_id
+                                    index_rows += insert_indexeddb_entries(
+                                        evidence_conn, evidence_id, batch, commit=False
+                                    )
                         except Exception as e:
                             # write_transaction took back the rows of the database
                             LOGGER.error("Failed to insert IndexedDB: %s", e)
@@ -541,7 +560,13 @@ class FirefoxStorageExtractor(BaseExtractor):
                             )
                             continue
                         indexeddb_database_count += 1
-                        indexeddb_count += written
+                        indexeddb_count += written + index_rows
+                        index_row_count += index_rows
+                        for reason in unread.reasons:
+                            LOGGER.warning(
+                                "%s %s (copy %s): %s",
+                                unread.what, unread.source_path, unread.copy_path, reason,
+                            )
 
                         # Analyze IndexedDB values (no limit!)
                         if analyzer and entries:
@@ -610,7 +635,8 @@ class FirefoxStorageExtractor(BaseExtractor):
 
         if indexeddb_database_count or indexeddb_count:
             callbacks.on_log(
-                f"Ingested {indexeddb_database_count} IndexedDB databases with {indexeddb_count} entries",
+                f"Ingested {indexeddb_database_count} IndexedDB databases with "
+                f"{indexeddb_count - index_row_count} entries and {index_row_count} index rows",
                 "info",
             )
         if failed_databases:

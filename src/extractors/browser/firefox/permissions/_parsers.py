@@ -18,8 +18,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, TYPE_CHECKING
 
 from extractors._shared.sqlite_helpers import open_copy_readonly
+from core.database import UNUSABLE_END_NOTE
 from core.logging import get_logger
-from extractors._shared.timestamps import prtime_to_datetime
+from extractors._shared.timestamps import unix_milliseconds_to_iso, unix_to_iso
 
 from ._schemas import (
     KNOWN_PERMISSIONS_TABLES,
@@ -44,6 +45,20 @@ if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
 LOGGER = get_logger("extractors.browser.firefox.permissions._parsers")
+
+
+def _time_or_none(value: Any, to_iso: Callable[[Any], Optional[str]]) -> Optional[str]:
+    """
+    A stored time as ISO 8601, None where there is none.
+
+    0 is Firefox's "no time". A value of a damaged file that is no number,
+    negative or out of range is no time either; its row is kept.
+    """
+    if not isinstance(value, (int, float)):
+        if value is not None:
+            LOGGER.debug("A time is %s, not a number", type(value).__name__)
+        return None
+    return to_iso(value)
 
 
 # =============================================================================
@@ -171,24 +186,13 @@ def parse_permissions_file(
             expire_type = row["expireType"] if "expireType" in columns else 0
             expire_time = row["expireTime"] if "expireTime" in columns else 0
 
-            expires_at_utc = None
-            if expire_time and expire_time > 0:
-                try:
-                    dt = prtime_to_datetime(expire_time)
-                    expires_at_utc = dt.isoformat() if dt else None
-                except (ValueError, TypeError, OSError, OverflowError) as e:
-                    LOGGER.debug("Failed to parse expire_time %s: %s", expire_time, e)
+            # Milliseconds, unlike most times of Firefox (#256)
+            expires_at_utc = _time_or_none(expire_time, unix_milliseconds_to_iso)
 
             # Modification time
             granted_at_utc = None
             if has_modification_time:
-                mod_time = row["modificationTime"]
-                if mod_time and mod_time > 0:
-                    try:
-                        dt = prtime_to_datetime(mod_time)
-                        granted_at_utc = dt.isoformat() if dt else None
-                    except (ValueError, TypeError, OSError, OverflowError) as e:
-                        LOGGER.debug("Failed to parse modificationTime %s: %s", mod_time, e)
+                granted_at_utc = _time_or_none(row["modificationTime"], unix_milliseconds_to_iso)
 
             record = {
                 "browser": browser,
@@ -201,6 +205,7 @@ def parse_permissions_file(
                 "granted_at_utc": granted_at_utc,
                 "expires_at_utc": expires_at_utc,
                 "expires_type": get_expire_type_name(expire_type),
+                "notes": UNUSABLE_END_NOTE if expire_time not in (None, 0) and not expires_at_utc else None,
                 "run_id": run_id,
                 "source_path": source_file,
                 "discovered_by": discovered_by,
@@ -360,14 +365,8 @@ def parse_content_prefs_file(
             permission_type = normalize_content_pref_type(setting_name)
             permission_value = _normalize_content_pref_value(setting_name, setting_value)
 
-            # Parse timestamp (PRTime - microseconds since Unix epoch)
-            granted_at_utc = None
-            if timestamp and timestamp > 0:
-                try:
-                    dt = prtime_to_datetime(timestamp)
-                    granted_at_utc = dt.isoformat() if dt else None
-                except (ValueError, TypeError, OSError, OverflowError) as e:
-                    LOGGER.debug("Failed to parse timestamp %s: %s", timestamp, e)
+            # Seconds, with a fraction (#256)
+            granted_at_utc = _time_or_none(timestamp, unix_to_iso)
 
             record = {
                 "browser": browser,

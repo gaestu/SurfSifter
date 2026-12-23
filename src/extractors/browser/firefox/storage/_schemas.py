@@ -121,14 +121,20 @@ KNOWN_INDEXEDDB_OBJECT_DATA_COLUMNS: Set[str] = {
     "data",
 }
 
-# Known columns in 'index_data' table
+# Known columns in the tables 'index_data' and 'unique_index_data'
+# (dom/indexedDB/DBSchema.cpp, older versions in SchemaUpgrades.cpp)
 KNOWN_INDEXEDDB_INDEX_DATA_COLUMNS: Set[str] = {
     "index_id",
     "value",
     "object_data_key",
-    "object_store_id",
-    "key",
+    "object_store_id",     # since schema 18
+    "value_locale",
+    "object_data_id",      # before schema 18
 }
+
+# The tables with the rows of the indexes: Firefox writes those of a unique
+# index to the second one
+INDEXEDDB_INDEX_TABLES = ("index_data", "unique_index_data")
 
 # Combined for detection
 ALL_KNOWN_INDEXEDDB_COLUMNS: Set[str] = (

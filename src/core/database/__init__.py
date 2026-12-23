@@ -329,6 +329,7 @@ from .helpers import (
     get_session_form_data,
     # Permissions
     insert_permission,
+    UNUSABLE_END_NOTE,
     insert_permissions,
     get_permissions,
     get_distinct_permission_types,
@@ -808,6 +809,7 @@ __all__ = [
     "get_session_form_data",
     # Permissions
     "insert_permission",
+    "UNUSABLE_END_NOTE",
     "insert_permissions",
     "insert_site_permissions",
     "get_permissions",

@@ -11,10 +11,17 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from app.common.gui_text import plain_tooltips
 
-from core.database import get_permissions
+from core.database import UNUSABLE_END_NOTE, get_permissions
 from core.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+def end_of_permission(row_data: Dict[str, Any]) -> str:
+    """When a permission ends, as text; for the table and the details."""
+    if row_data.get("expires_at_utc"):
+        return row_data["expires_at_utc"]
+    return "Unknown" if UNUSABLE_END_NOTE in (row_data.get("notes") or "") else "Never"
 
 
 class PermissionsTableModel(QAbstractTableModel):
@@ -229,10 +236,7 @@ class PermissionsTableModel(QAbstractTableModel):
                     return granted[:10] if len(granted) > 10 else granted
                 return ""
             elif col == self.COL_EXPIRES:
-                expires = row_data.get("expires_at_utc")  # Use expires_at_utc from DB
-                if expires:
-                    return expires[:10] if len(expires) > 10 else expires
-                return "Never"
+                return end_of_permission(row_data)[:10]
             elif col == self.COL_TAGS:
                 return self._tag_map.get(row_data.get("id"), "") or ""
 
@@ -242,7 +246,10 @@ class PermissionsTableModel(QAbstractTableModel):
             elif col == self.COL_GRANTED:
                 return row_data.get("granted_at_utc", "")  # Use granted_at_utc from DB
             elif col == self.COL_EXPIRES:
-                return row_data.get("expires_at_utc") or "Never expires"  # Use expires_at_utc from DB
+                end = end_of_permission(row_data)
+                return {
+                    "Never": "Never expires", "Unknown": "An end is stored, but its time cannot be used",
+                }.get(end, end)
             elif col == self.COL_TAGS:
                 return self._tag_map.get(row_data.get("id"), "") or ""
 

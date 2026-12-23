@@ -417,6 +417,7 @@ from .sessions import (
 # Permissions
 from .permissions import (
     insert_permission,
+    UNUSABLE_END_NOTE,
     insert_permissions,
     insert_site_permissions,
     get_permissions,
@@ -1006,6 +1007,7 @@ __all__ = [
     "get_session_form_data",
     # Permissions
     "insert_permission",
+    "UNUSABLE_END_NOTE",
     "insert_permissions",
     "insert_site_permissions",
     "get_permissions",

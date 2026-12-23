@@ -74,6 +74,13 @@ class IndexedDBTableModel(QAbstractTableModel):
     # Max value length for display (full value in detail dialog)
     MAX_VALUE_DISPLAY = 100
 
+    # Rows of an index of Firefox. Their text can look like a plain one
+    INDEX_SOURCES = ("index_data", "unique_index_data")
+    INDEX_TOOLTIP = (
+        "Encoded by Firefox, not decoded: each character of a text is stored as the next one, "
+        "\"https\" as \"iuuqt\" and \"2023\" as \"3134\"."
+    )
+
     # Keys that often contain forensically interesting data
     INTERESTING_STORES = {
         "user", "users", "account", "accounts", "auth", "session",
@@ -177,10 +184,12 @@ class IndexedDBTableModel(QAbstractTableModel):
                     database_id=db_id,
                     object_store=object_store_filter or None,
                     limit=5000,
+                    as_written=True,
                 )
 
                 # Enrich entries with database info
                 for entry in entries:
+                    entry["source"] = self._source_of(entry)
                     entry["origin"] = db_info.get("origin", "")
                     entry["database_name"] = db_info.get("database_name", "")
                     entry["browser"] = db_info.get("browser", "")
@@ -214,6 +223,15 @@ class IndexedDBTableModel(QAbstractTableModel):
             self._entry_count = 0
         finally:
             self.endResetModel()
+
+    @staticmethod
+    def _source_of(entry: Dict[str, Any]) -> str:
+        """The table of the evidence a row comes from, where its note names
+        it: a row of an index looks like a record otherwise (#258)."""
+        for note in (entry.get("notes") or "").split("; "):
+            if note.startswith("source="):
+                return note[len("source="):]
+        return ""
 
     def get_stats(self) -> Dict[str, int]:
         """Get current IndexedDB statistics."""
@@ -329,6 +347,8 @@ class IndexedDBTableModel(QAbstractTableModel):
 
     def _get_tooltip(self, row_data: Dict[str, Any], col_name: str) -> Optional[str]:
         """Get tooltip for cell."""
+        if col_name in ("key", "value") and row_data.get("source") in self.INDEX_SOURCES:
+            return self.INDEX_TOOLTIP
         if col_name == "value":
             value = row_data.get("value") or ""
             if len(value) > self.MAX_VALUE_DISPLAY:

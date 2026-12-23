@@ -9,7 +9,8 @@ an IndexedDB file: its discovery gave the file no origin.
 
 The runs are the fixtures of the re-ingestion test
 (``tests/extractors/reingest_fixtures``): Chromium has one database with
-three records (two strings, one PNG), Firefox one database with two.
+three records (two strings, one PNG), Firefox one database with two and one
+index row.
 """
 from __future__ import annotations
 
@@ -292,9 +293,11 @@ def test_firefox_writes_the_database_and_analyses_its_values(tmp_path, evidence_
     assert database["partition_index"] == 1
     assert database["source_path"].endswith("/idb.sqlite")
 
-    entries = rows(evidence_db, "SELECT * FROM indexeddb_entries ORDER BY key")
-    assert [(entry["key"], entry["value"]) for entry in entries] == [
-        ("k1", '{"u":"https://idb.example/"}'), ("k2", "second"),
+    entries = rows(evidence_db, "SELECT * FROM indexeddb_entries ORDER BY id")
+    assert [(entry["object_store"], entry["key"], entry["value"], entry["notes"]) for entry in entries] == [
+        ("store1", "k1", '{"u":"https://idb.example/"}', None), ("store1", "k2", "second", None),
+        # The row of the index, with the key of its record (#258)
+        ("store1 (index by_name)", "k1", "b'0obnf'", "source=index_data; key and value as Firefox encodes them, not decoded"),
     ]
     assert {entry["database_id"] for entry in entries} == {database["id"]}
 
@@ -302,7 +305,8 @@ def test_firefox_writes_the_database_and_analyses_its_values(tmp_path, evidence_
     urls = rows(evidence_db, "SELECT * FROM urls WHERE discovered_by = 'firefox_storage_indexeddb'")
     assert [url["url"] for url in urls] == ["https://idb.example/"]
 
-    assert result.counts["indexeddb"] == 2
+    assert result.counts["indexeddb"] == 3
+    assert ("info", "Ingested 1 IndexedDB databases with 2 entries and 1 index rows") in callbacks.logs
     assert callbacks.errors == [] and callbacks.warnings() == []
     assert collector.report_ingested.call_args.kwargs["indexeddb_databases"] == 1
     assert finish_status(collector) == "success"

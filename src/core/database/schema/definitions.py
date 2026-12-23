@@ -1640,7 +1640,7 @@ INDEXEDDB_ENTRIES_SCHEMA = TableSchema(
         Column("discovered_by", "TEXT"),
     ],
     conflict_action=ConflictAction.FAIL,
-    sortable_columns=["database_id", "object_store", "key"],
+    sortable_columns=["id", "database_id", "object_store", "key"],
     default_order=[
         OrderColumn("database_id", "ASC"),
         OrderColumn("object_store", "ASC"),

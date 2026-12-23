@@ -20,7 +20,12 @@ __all__ = [
     "get_permissions",
     "get_site_permissions",  # legacy alias
     "get_distinct_permission_types",
+    "UNUSABLE_END_NOTE",
 ]
+
+# In the notes of a permission for which the browser stored an end whose time
+# cannot be used: without it, the row looks like one without an end
+UNUSABLE_END_NOTE = "end time not usable"
 
 
 def insert_permission(

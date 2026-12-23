@@ -11,11 +11,19 @@ from core.logging import get_logger
 
 LOGGER = get_logger("extractors.browser.firefox.config.parser")
 
-COMMENT_PATTERN = re.compile(r"/\*.*?\*/", re.DOTALL)
-USER_PREF_PATTERN = re.compile(
-    r"^\s*user_pref\s*\(\s*(?P<key>\"(?:\\.|[^\"\\])*\")\s*,\s*(?P<value>.+?)\s*\)\s*;\s*$",
-    re.DOTALL,
-)
+# What has a meaning of its own between the statements of a preferences file.
+# Firefox's parser (modules/libpref/parser/src/lib.rs) takes strings in double
+# and in single quotes, and the comments "# ...", "// ..." and "/* ... */".
+TOKEN_PATTERN = re.compile(r"""["'#;]|//|/\*""")
+QUOTE_OR_ESCAPE = {quote: re.compile(rf"[{quote}\\]") for quote in "\"'"}
+NEXT_PREF_LINE_PATTERN = re.compile(r"\n(?=[ \t]*user_pref[ \t]*\()")
+# What stands behind a string that did end. Not a comma after a single quote:
+# an apostrophe in a later value ("Bob', Ann") would pass for the end
+AFTER_STRING_PATTERN = {
+    '"': re.compile(r"\s*(?:[,)#]|//|/\*)"),
+    "'": re.compile(r"\s*(?:[)#]|//|/\*)"),
+}
+USER_PREF_START_PATTERN = re.compile(r"\s*user_pref\s*\(\s*(?=\")")
 STATEMENT_PREFIX_PATTERN = re.compile(r"^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\(")
 INTEGER_PATTERN = re.compile(r"^-?[0-9]+$")
 
@@ -107,11 +115,10 @@ def parse_firefox_pref_file(
     warning_collector: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Parse allowlisted Firefox user preference entries from prefs.js/user.js."""
-    content = COMMENT_PATTERN.sub("", raw_text)
     records: List[Dict[str, Any]] = []
     parsed_entries: List[Tuple[str, Optional[str], str, str, int]] = []
 
-    statements = _split_statements(content)
+    statements = _split_statements(raw_text)
     for line_no, statement in statements:
         stripped = statement.strip()
         if not stripped:
@@ -166,80 +173,156 @@ def parse_firefox_pref_file(
 
 
 def _split_statements(content: str) -> List[Tuple[int, str]]:
-    """Split libpref text into semicolon-terminated statements."""
+    """
+    Split the text of a preferences file into its statements.
+
+    A statement ends with a semicolon. Comments are left out; a comment mark
+    inside a string is a part of the string (#258).
+
+    Firefox reads nothing after a comment or a string that never ends. Here
+    such a one costs only its own statement, because the lines behind it are
+    evidence too: the comment ends with its line, the string before the next
+    line that starts with ``user_pref(``. The statement it cuts off is in the
+    result as it is, so that the caller can report it.
+
+    Returns:
+        The line in which each statement starts, and its text
+    """
     statements: List[Tuple[int, str]] = []
-    buffer: List[str] = []
-    in_string = False
-    escape = False
-    start_line = 1
-    line_no = 1
-    statement_started = False
+    # The statement being read: its text without comments, and where it starts
+    parts: List[str] = []
+    started: Optional[int] = None
+    # The line of a position; asked for in the order of the text only
+    line, counted_to = 1, 0
 
-    i = 0
-    while i < len(content):
-        ch = content[i]
+    def take(begin: int, end: int) -> None:
+        nonlocal started
+        text = content[begin:end]
+        if started is None and text.strip():
+            started = begin + len(text) - len(text.lstrip())
+        parts.append(text)
 
-        if ch == "\n":
-            line_no += 1
+    def close() -> None:
+        nonlocal started, line, counted_to
+        if started is not None:
+            line += content.count("\n", counted_to, started)
+            counted_to = started
+            statements.append((line, "".join(parts).strip()))
+        parts.clear()
+        started = None
 
-        if not in_string:
-            if ch == "#":
-                i = _skip_to_line_end(content, i)
-                continue
-            if ch == "/" and i + 1 < len(content) and content[i + 1] == "/":
-                i = _skip_to_line_end(content, i)
-                continue
+    def line_end(position: int) -> int:
+        end = content.find("\n", position)
+        return len(content) if end < 0 else end
 
-        if not statement_started and not ch.isspace():
-            start_line = line_no
-            statement_started = True
-
-        buffer.append(ch)
-
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
+    string_ends = _StringEnds(content)
+    comments_end = True
+    taken = position = 0
+    while token := TOKEN_PATTERN.search(content, position):
+        kind = token.group()
+        if kind == ";":
+            take(taken, token.end())
+            close()
+            taken = position = token.end()
+        elif kind in ("#", "//"):
+            take(taken, token.start())
+            taken = position = line_end(token.end())
+        elif kind == "/*":
+            end = content.find("*/", token.end()) if comments_end else -1
+            if end >= 0:
+                take(taken, token.start())
+                parts.append(" ")
+                taken = position = end + 2
+            else:
+                # Not looked for again: there is none behind this one either
+                comments_end = False
+                end = line_end(token.end())
+                take(taken, end)
+                close()
+                taken = position = end
         else:
-            if ch == '"':
-                in_string = True
-            elif ch == ";":
-                statement = "".join(buffer).strip()
-                if statement:
-                    statements.append((start_line, statement))
-                buffer.clear()
-                statement_started = False
+            end, ends_well = string_ends.after(kind, token.end())
+            next_pref = NEXT_PREF_LINE_PATTERN.search(
+                content, token.end(), len(content) if end is None else end
+            )
+            if next_pref and not ends_well:
+                # What would end the string starts one of a later preference
+                take(taken, next_pref.end())
+                close()
+                taken = position = next_pref.end()
+            else:
+                position = len(content) if end is None else end
 
-        i += 1
-
-    trailing = "".join(buffer).strip()
-    if trailing:
-        statements.append((start_line, trailing))
-
+    take(taken, len(content))
+    close()
     return statements
 
 
-def _skip_to_line_end(content: str, index: int) -> int:
-    while index < len(content) and content[index] != "\n":
-        index += 1
-    return index
+def _string_end(content: str, start: int, quote: str) -> Optional[int]:
+    """The position after the quote that ends the string whose text begins at
+    ``start``; None if it never ends."""
+    position = start
+    while found := QUOTE_OR_ESCAPE[quote].search(content, position):
+        if found.group() == quote:
+            return found.end()
+        # The character after a backslash is part of the string
+        position = found.end() + 1
+    return None
+
+
+class _StringEnds:
+    """
+    Finds the ends of the strings of a text, each part of it read once.
+
+    The splitter goes back when a string did not end where it should. A text
+    made of such strings would be read to its end again for each of them. A
+    string that starts inside one read before, with the same quote, has the
+    same end: the quote it starts with was an escaped one there.
+    """
+
+    def __init__(self, content: str) -> None:
+        self._content = content
+        # quote -> start and end of the last string looked at, and whether
+        # what follows it is what follows a string
+        self._known: Dict[str, Tuple[int, Optional[int], bool]] = {}
+
+    def after(self, quote: str, start: int) -> Tuple[Optional[int], bool]:
+        """``_string_end`` for a string whose text begins at ``start``, and
+        whether the text goes on there as it does after a string."""
+        if quote in self._known:
+            known_start, end, ends_well = self._known[quote]
+            if known_start <= start and (end is None or start < end):
+                return end, ends_well
+        end = _string_end(self._content, start, quote)
+        ends_well = end is not None and AFTER_STRING_PATTERN[quote].match(self._content, end) is not None
+        self._known[quote] = (start, end, ends_well)
+        return end, ends_well
 
 
 def _parse_user_pref_statement(statement: str) -> Optional[Tuple[str, Optional[str]]]:
-    match = USER_PREF_PATTERN.match(statement)
-    if not match:
+    """Key and value of ``user_pref("key", value);``, None for anything else."""
+    start = USER_PREF_START_PATTERN.match(statement)
+    if not start:
         return None
+    key_end = _string_end(statement, start.end() + 1, '"')
+    if key_end is None:
+        return None
+
+    # From the end inwards, not with one expression: its time would grow with
+    # the square of a long run of spaces
+    rest = statement[key_end:].strip()
+    if not rest.startswith(",") or not rest.endswith(";"):
+        return None
+    rest = rest[1:-1].rstrip()
+    if not rest.endswith(")"):
+        return None
+    raw_value = rest[:-1].strip()
 
     try:
-        key = _parse_string_literal(match.group("key"))
+        key = _parse_string_literal(statement[start.end():key_end])
+        value = _parse_pref_value(raw_value)
     except ValueError:
         return None
-
-    raw_value = match.group("value").strip()
-    value = _parse_pref_value(raw_value)
     if value is None and raw_value.lower() != "null":
         return None
 
@@ -256,7 +339,9 @@ def _parse_pref_value(raw_value: str) -> Optional[str]:
         return None
     if INTEGER_PATTERN.match(raw_value):
         return str(int(raw_value))
-    if raw_value.startswith('"') and raw_value.endswith('"'):
+    # One string and nothing behind it: a statement without its end would
+    # take the next preference into its value
+    if raw_value.startswith('"') and _string_end(raw_value, 1, '"') == len(raw_value):
         return _parse_string_literal(raw_value)
 
     return None

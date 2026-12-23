@@ -24,9 +24,17 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, TYPE_CHECKING
 
 from extractors._shared.sqlite_helpers import open_copy_readonly
+from extractors._shared.unread_parts import (
+    PartNotRead,
+    UnreadParts,
+    has_table,
+    open_copy,
+    read_all,
+    read_rows,
+)
 from .._parsers import _parse_origin_attributes
 from ._schemas import (
     KNOWN_WEBAPPSSTORE_TABLES,
@@ -38,6 +46,7 @@ from ._schemas import (
     KNOWN_INDEXEDDB_TABLES,
     KNOWN_INDEXEDDB_OBJECT_DATA_COLUMNS,
     KNOWN_INDEXEDDB_INDEX_DATA_COLUMNS,
+    INDEXEDDB_INDEX_TABLES,
     INDEXEDDB_TABLE_PATTERNS,
     COMPRESSION_TYPES,
     CONVERSION_TYPES,
@@ -596,7 +605,7 @@ def parse_indexeddb_sqlite(
     - database: id, name, origin, version, last_modified, etc.
     - object_store: id, name, key_path, auto_increment
     - object_data: object_store_id, key, data
-    - index_data: index_id, key, value, object_data_key (now parsed!)
+    - index_data, unique_index_data: read by ``read_index_entries``
 
     Args:
         sqlite_path: Path to extracted SQLite file
@@ -649,11 +658,12 @@ def parse_indexeddb_sqlite(
                 conn, "object_data", KNOWN_INDEXEDDB_OBJECT_DATA_COLUMNS,
                 source_file, "indexeddb", warning_collector
             )
-        if "index_data" in tables:
-            discover_and_warn_unknown_columns(
-                conn, "index_data", KNOWN_INDEXEDDB_INDEX_DATA_COLUMNS,
-                source_file, "indexeddb", warning_collector
-            )
+        for index_table in INDEXEDDB_INDEX_TABLES:
+            if index_table in tables:
+                discover_and_warn_unknown_columns(
+                    conn, index_table, KNOWN_INDEXEDDB_INDEX_DATA_COLUMNS,
+                    source_file, "indexeddb", warning_collector
+                )
 
         # Try to get real database metadata from 'database' table
         db_name = sqlite_path.stem
@@ -742,37 +752,6 @@ def parse_indexeddb_sqlite(
             except Exception as e:
                 LOGGER.debug("Failed to parse object_data table: %s", e)
 
-        # Parse index_data table (new!)
-        if "index_data" in tables:
-            try:
-                cursor.execute("SELECT index_id, key, value, object_data_key FROM index_data")
-                for row in cursor:
-                    index_id = row["index_id"]
-                    key = row["key"]
-                    value = row["value"]
-                    object_data_key = row["object_data_key"]
-
-                    # Convert value to string
-                    if isinstance(value, bytes):
-                        value_str = value[:excerpt_size].decode('utf-8', errors='replace')
-                    else:
-                        value_str = str(value) if value else ""
-
-                    entry_record = {
-                        "run_id": run_id,
-                        "object_store": f"index_{index_id}",
-                        "key": str(key) if key else "",
-                        "value": value_str[:excerpt_size] if len(value_str) > excerpt_size else value_str,
-                        "value_type": classify_value_type(value_str),
-                        "value_size": len(value_str.encode('utf-8', errors='replace')),
-                        "source": "index_data",
-                        "object_data_key": str(object_data_key) if object_data_key else None,
-                        "notes": "source=index_data",
-                    }
-                    entries.append(entry_record)
-            except Exception as e:
-                LOGGER.debug("Failed to parse index_data table: %s", e)
-
         # Fallback: Parse old-style object_data_* tables (if no modern tables)
         if not entries:
             for table in tables:
@@ -818,3 +797,137 @@ def parse_indexeddb_sqlite(
             on_error(f"Could not read {source_file}", str(e))
 
     return results
+
+
+# Index rows handed over at once: a database can have several for each record
+INDEX_ROWS_PER_BATCH = 10_000
+# Characters kept of the name of an object store and of an index. The names
+# are repeated in every index row: a long one would fill the disk
+INDEX_NAME_LENGTH = 256
+# In the notes of every index row, because the encoded text can look like a
+# plain one ("20231104" is stored as "31342215")
+INDEX_ENCODING_NOTE = "key and value as Firefox encodes them, not decoded"
+
+
+def read_index_entries(
+    sqlite_path: Path,
+    run_id: str,
+    excerpt_size: int,
+    unread: UnreadParts,
+) -> Iterator[List[Dict]]:
+    """
+    The index rows of a Firefox IndexedDB file, in batches of entries for
+    indexeddb_entries (#258).
+
+    An index row holds the value a record is found by and the key of that
+    record. There is one per record and index, and with ``multiEntry`` one per
+    element of an array, so the rows are not collected in one list.
+
+    ``key`` of an entry is the key of the record, as the entry of the record
+    has it. ``key`` and ``value`` are in Firefox's own key encoding, given as
+    the text of the stored bytes (#144). That encoding adds one to every ASCII
+    character ("https" is stored as "iuuqt", dom/indexedDB/Key.cpp), so these
+    entries must not be searched for URLs, e-mail addresses or tokens: what a
+    search finds there is not in the evidence.
+
+    Args:
+        sqlite_path: Path to the copy of the file
+        run_id: Extraction run ID
+        excerpt_size: Bytes or characters of a key and of a value that are kept
+        unread: Takes the rows, tables and names that could not be read
+    """
+    try:
+        with open_copy(sqlite_path) as conn:
+            names: Dict[Any, str] = {}
+            try:
+                names = _index_names(conn, unread)
+            except PartNotRead as error:
+                unread.add("names of the indexes", error)
+            for table in INDEXEDDB_INDEX_TABLES:
+                batch: List[Dict] = []
+                try:
+                    if not has_table(conn, table):
+                        continue
+                    for entry in read_rows(
+                        conn, f"SELECT index_id, value, object_data_key FROM {table}", table,
+                        lambda row, notes=f"source={table}": _index_entry(
+                            row, names, run_id, excerpt_size, f"{notes}; {INDEX_ENCODING_NOTE}"
+                        ),
+                        unread=unread, part=table,
+                    ):
+                        batch.append(entry)
+                        if len(batch) >= INDEX_ROWS_PER_BATCH:
+                            yield batch
+                            batch = []
+                except PartNotRead as error:
+                    unread.add(table, error)
+                if batch:
+                    yield batch
+    except PartNotRead as error:
+        unread.add("index rows", error)
+
+
+def _index_entry(
+    row: Dict[str, Any], names: Dict[Any, str], run_id: str, excerpt_size: int, notes: str
+) -> Dict[str, Any]:
+    """The entry of a row of ``index_data`` or ``unique_index_data``."""
+    index_id, value, object_key = row["index_id"], row["value"], row["object_data_key"]
+    if isinstance(object_key, (bytes, str)) and len(object_key) > excerpt_size:
+        notes += f"; key cut to {excerpt_size} of {len(object_key)}"
+    is_blob = isinstance(value, bytes)
+    text = _stored_text(value, excerpt_size)
+    return bindable_record({
+        "run_id": run_id,
+        "object_store": names.get(index_id) or f"index_{_cut_name(index_id)}",
+        "key": _stored_text(object_key, excerpt_size),
+        "value": text,
+        "value_type": "blob" if is_blob else classify_value_type(text),
+        "value_size": len(value) if is_blob else len(text.encode("utf-8", errors="replace")),
+        "notes": notes,
+    })
+
+
+def _index_names(conn: sqlite3.Connection, unread: UnreadParts) -> Dict[Any, str]:
+    """Id of an index -> its object store and its name, as one text."""
+    if not has_table(conn, "object_store_index"):
+        return {}
+    stores: Dict[Any, Any] = {}
+    if has_table(conn, "object_store"):
+        stores = dict(read_all(
+            read_rows(
+                conn, "SELECT id, name FROM object_store", "object_store",
+                lambda row: (row["id"], row["name"]), texts=("name",),
+                unread=unread, part="names of the object stores",
+            ),
+            "names of the object stores", unread,
+        ))
+
+    def index_name(row: Dict[str, Any]) -> Tuple[Any, str]:
+        store_id = row["object_store_id"]
+        store = stores.get(store_id) or f"object_store_{store_id}"
+        return row["id"], f"{_cut_name(store)} (index {_cut_name(row['name'])})"
+
+    return dict(read_all(
+        read_rows(
+            conn, "SELECT id, object_store_id, name FROM object_store_index", "object_store_index",
+            index_name, texts=("name",), unread=unread, part="names of the indexes",
+        ),
+        "names of the indexes", unread,
+    ))
+
+
+def _cut_name(name: Any) -> str:
+    text = str(name)
+    if len(text) <= INDEX_NAME_LENGTH:
+        return text
+    return f"{text[:INDEX_NAME_LENGTH]}… (cut, {len(text)} characters)"
+
+
+def _stored_text(value: Any, limit: int) -> str:
+    """A key of Firefox as text: bytes as Python writes them, as the entry of
+    a record has its key, so that the two can be matched."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return str(value[:limit])
+    return str(value)[:limit]

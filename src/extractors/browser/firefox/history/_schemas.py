@@ -148,8 +148,8 @@ KNOWN_MOZ_PLACES_METADATA_COLUMNS: Set[str] = {
     "id",                   # Primary key
     "place_id",             # FK to moz_places
     "referrer_place_id",    # FK to referring page's moz_places entry
-    "created_at",           # PRTime when metadata was created
-    "updated_at",           # PRTime when metadata was last updated
+    "created_at",           # Milliseconds since 1970 (Interactions.sys.mjs)
+    "updated_at",           # Milliseconds since 1970
     "total_view_time",      # Total time spent viewing page (ms)
     "typing_time",          # Time spent typing on page (ms)
     "key_presses",          # Number of key presses on page

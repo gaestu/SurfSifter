@@ -246,6 +246,44 @@ def test_a_search_query_that_cannot_be_used_costs_only_itself(run) -> None:
     assert _terms(run) == ["dogs"]
 
 
+def test_the_time_of_a_search_query_is_in_milliseconds(run) -> None:
+    """Interactions.sys.mjs writes created_at with Date.now() (#256)."""
+    _places(run.copy)
+    set_value(run.copy, "moz_places_metadata", "created_at", 1_699_963_200_123, 1)
+
+    run.ingest().assert_success(DEFAULT)
+    # 0 is the default of the column, no time
+    assert run.rows("SELECT term, search_time_utc FROM browser_search_terms ORDER BY term") == [
+        ("cats", "2023-11-14T12:00:00.123000+00:00"), ("dogs", None),
+    ]
+
+
+@pytest.mark.parametrize("created_at", [2**63 - 1, -(2**63), -1, float("inf")])
+def test_a_time_out_of_range_leaves_the_search_queries(run, created_at) -> None:
+    _places(run.copy)
+    set_value(run.copy, "moz_places_metadata", "created_at", 1_699_963_200_000, 2)
+    set_value(run.copy, "moz_places_metadata", "created_at", created_at, 1)
+
+    run.ingest().assert_success(DEFAULT)
+    assert run.rows("SELECT term, search_time_utc FROM browser_search_terms ORDER BY term") == [
+        ("cats", None), ("dogs", "2023-11-14T12:00:00+00:00"),
+    ]
+
+
+def test_a_time_that_is_no_number_costs_only_the_time(run) -> None:
+    _places(run.copy)
+    set_value(run.copy, "moz_places_metadata", "created_at", "yesterday", 1)
+
+    run.ingest().assert_partial(
+        WHAT, DEFAULT, run.copy,
+        "search queries: 1 value(s) of kept row(s) not read, the first: "
+        "TypeError: created_at is str, not a number",
+    )
+    assert run.rows("SELECT term, url, search_time_utc FROM browser_search_terms ORDER BY term") == [
+        ("cats", URLS[0], None), ("dogs", URLS[1], None),
+    ]
+
+
 # ------------------------------------------------------------ nothing read
 
 @pytest.mark.parametrize(("damage", "note"), [

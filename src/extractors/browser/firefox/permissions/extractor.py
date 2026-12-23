@@ -17,7 +17,7 @@ Features:
 Data Format:
 - permissions.sqlite: SQLite database with moz_perms table
   - Permission values: 1=allow, 2=block
-  - Timestamps: PRTime (microseconds since Unix epoch)
+  - Timestamps: moz_perms in milliseconds, content-prefs in seconds since 1970
 - content-prefs.sqlite: SQLite database with groups/settings/prefs tables
   - Stores site-specific settings (zoom, autoplay, etc.)
 """

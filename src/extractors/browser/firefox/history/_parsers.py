@@ -6,7 +6,8 @@ Pure functions for parsing Firefox places.sqlite history database:
 - Input history from moz_inputhistory (typed URL autocomplete)
 - Statistics without full parsing
 
-Firefox uses PRTime timestamps (microseconds since 1970-01-01 UTC).
+Firefox uses PRTime timestamps (microseconds since 1970-01-01 UTC) in
+moz_places and moz_historyvisits, and milliseconds in moz_places_metadata.
 All parsers return dataclasses with typed fields.
 
 This module is specific to the Firefox history extractor. Other Firefox
@@ -25,7 +26,7 @@ from typing import Any, Dict, Iterator, Optional, Set, Tuple, TYPE_CHECKING
 
 from core.logging import get_logger
 from extractors._shared.sqlite_helpers import open_copy_readonly
-from extractors._shared.timestamps import prtime_to_iso
+from extractors._shared.timestamps import prtime_to_iso, unix_milliseconds_to_iso
 from extractors._shared.unread_parts import (
     PartNotRead,
     UnreadParts,
@@ -367,9 +368,10 @@ def parse_search_queries(
             # Table doesn't exist - older Firefox version
             return
 
-        # The text of a query is kept also without the URL and title of its page
+        # The text of a query is kept also without its time and the URL and
+        # title of its page
         options: Dict[str, Any] = {
-            "texts": ("term",), "side_texts": ("url", "title"),
+            "texts": ("term",), "side_texts": ("url", "title"), "side_numbers": ("created_at",),
             "unread": unread, "part": "search queries",
         }
         queries_read = 0
@@ -442,8 +444,8 @@ def _search_query_from_row(row: Dict[str, Any]) -> FirefoxSearchQuery:
         normalized_term=term.lower().strip() if term else None,
         url=row["url"],
         title=row["title"],
-        # Convert PRTime to ISO if available
-        search_time_utc=prtime_to_iso(row["created_at"]) if row["created_at"] else None,
+        # Milliseconds, unlike the times of the visits (#256)
+        search_time_utc=unix_milliseconds_to_iso(row["created_at"]) if row["created_at"] else None,
         place_id=row["place_id"],
         search_query_id=row["search_query_id"] or 0,
         total_view_time_ms=row["total_view_time"] or 0,
