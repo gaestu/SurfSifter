@@ -88,7 +88,8 @@ def test_a_run_without_a_fault(case):
     (b"{", "Expecting property name"),
     (b"", "Expecting value"),
     (b"[]", "the content of the file is a list, not an object"),
-    (b'{"name": "Other",}', "Expecting property name"),
+    # Python 3.13 has another text for this one than 3.12
+    (b'{"name": "Other",}', "line 1 column"),
     (b"[" * 200_000, "recursion"),
 ], ids=["cut", "empty", "list", "comma", "nested"])
 def test_a_manifest_that_cannot_be_read(case, content, error):
