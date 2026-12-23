@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -46,7 +45,9 @@ from .._patterns import (
     get_browser_display_name,
 )
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_parts import UnreadParts
 from .._parsers import (
+    domain_and_scheme,
     extract_profile_from_path,
     detect_browser_from_path,
 )
@@ -79,6 +80,7 @@ from ...._shared.extraction_warnings import (
     discover_unknown_tables,
     discover_unknown_columns,
 )
+from ._parsers import parse_album_art, parse_origins, parse_playback, parse_sessions
 from ._schemas import (
     KNOWN_MEDIA_HISTORY_TABLES,
     MEDIA_HISTORY_TABLE_PATTERNS,
@@ -87,6 +89,7 @@ from ._schemas import (
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.database import (
+    insert_media_origins,
     insert_media_playbacks,
     insert_media_sessions,
     insert_browser_inventory,
@@ -442,6 +445,7 @@ class MediaHistoryExtractor(BaseExtractor):
         total_sessions = 0
         total_origins = 0
         total_images = 0
+        failed_files = 0
 
         callbacks.on_progress(0, len(files), "Parsing media history files")
 
@@ -482,17 +486,22 @@ class MediaHistoryExtractor(BaseExtractor):
                 )
 
                 # A file that fails leaves no row
+                unread = UnreadParts("Media History", file_entry["logical_path"], db_path)
                 with file_unit(evidence_conn) as unit_conn:
                     counts = self._ingest_media_history_file(
                         db_path, file_entry, run_id, evidence_id, unit_conn,
-                        output_dir, warning_collector, callbacks,
+                        output_dir, warning_collector, callbacks, unread,
                     )
+                    # A file read in part is not "ok" (#233)
                     update_inventory_ingestion_status(
                         unit_conn,
                         inventory_id=inventory_id,
-                        status="ok",
+                        status=unread.status,
                         records_parsed=sum(counts.values()),
+                        notes=unread.note,
                     )
+                if unread:
+                    failed_files += 1
 
                 total_playback += counts["playback"]
                 total_sessions += counts["sessions"]
@@ -500,9 +509,13 @@ class MediaHistoryExtractor(BaseExtractor):
                 total_images += counts["images"]
 
             except Exception as e:
-                error_msg = f"Failed to ingest {file_entry.get('extracted_path', 'unknown')}: {e}"
+                error_msg = (
+                    f"Failed to ingest {file_entry.get('logical_path', 'unknown')} "
+                    f"(copy {file_entry.get('extracted_path', 'unknown')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
+                failed_files += 1
 
                 if inventory_id is not None:
                     update_inventory_ingestion_status(
@@ -527,13 +540,18 @@ class MediaHistoryExtractor(BaseExtractor):
                 records=total_records,
                 playbacks=total_playback,
             )
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(
+                evidence_id, self.metadata.name, status="partial" if failed_files else "success"
+            )
 
         return {
             "playback": total_playback,
             "sessions": total_sessions,
             "origins": total_origins,
             "images": total_images,
+            "failed_files": failed_files,
         }
 
     # Helper Methods
@@ -782,567 +800,174 @@ class MediaHistoryExtractor(BaseExtractor):
         output_dir: Path,
         warning_collector: ExtractionWarningCollector,
         callbacks: ExtractorCallbacks,
+        unread: UnreadParts,
     ) -> Dict[str, int]:
         """Ingest one Media History database.
 
-        A table that cannot be read is left out (the log says so); an error
-        of a write is raised, so the caller takes the whole file back.
+        The whole file is read first. What cannot be read is added to
+        ``unread`` and reported, the rest is stored (#233); an error of a
+        write is raised, so the caller takes the whole file back.
 
         Returns:
             Counts of playback, sessions, origins and images
+
+        Raises:
+            PartNotRead: Something could not be read and nothing was
         """
-        # Parse main tables (playback, sessions)
-        counts = self._parse_media_history(
-            db_path,
-            file_entry,
-            run_id,
-            evidence_id,
-            evidence_conn,
-            callbacks,
-        )
-        result = {
-            "playback": counts.get("playback", 0),
-            "sessions": counts.get("sessions", 0),
-            "origins": 0,
-            "images": 0,
+        # A database that cannot be opened is reported by the caller
+        conn = open_copy_readonly(db_path, callbacks=callbacks)
+        try:
+            self._discover_unknown_schema(conn, file_entry["logical_path"], warning_collector)
+            origins = parse_origins(conn, unread)
+            playback = parse_playback(conn, {row["id"]: row["origin"] for row in origins}, unread)
+            sessions = parse_sessions(conn, unread)
+            pictures = parse_album_art(conn, unread)
+        finally:
+            conn.close()
+        unread.raise_if_nothing(origins, playback, sessions, pictures)
+        unread.report(callbacks, LOGGER)
+
+        browser = file_entry["browser"]
+        profile = file_entry.get("profile", "Default")
+        source_path = file_entry["logical_path"]
+        discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
+        source = {
+            "browser": browser,
+            "profile": profile,
+            "run_id": run_id,
+            "source_path": source_path,
+            "discovered_by": discovered_by,
+            "partition_index": file_entry.get("partition_index"),
+            "fs_type": file_entry.get("fs_type"),
+            "logical_path": source_path,
+            "forensic_path": file_entry.get("forensic_path"),
         }
 
-        # Parse additional tables (mediaImage, origin) and detect unknown schemas
-        conn = None
-        try:
-            conn = open_copy_readonly(db_path, callbacks=callbacks)
-            conn.row_factory = sqlite3.Row
+        # URLs for the urls table (no deduplication - timestamps matter forensically)
+        urls = [
+            *(("media_playback", row["url"], row["last_played_utc"]) for row in playback),
+            *(("media_session", row["url"], row["last_played_utc"]) for row in sessions),
+            *(("media_image", row[name], None) for row in pictures for name in ("url", "src_url")),
+        ]
+        url_records = []
+        for context, url, timestamp in urls:
+            if url and not url.startswith(("javascript:", "data:")):
+                domain, scheme = domain_and_scheme(url)
+                url_records.append({
+                    "url": url,
+                    "domain": domain,
+                    "scheme": scheme,
+                    "discovered_by": discovered_by,
+                    "run_id": run_id,
+                    "source_path": source_path,
+                    "context": f"{context}:{browser}:{profile}",
+                    "first_seen_utc": timestamp,
+                })
 
-            # Detect unknown tables
-            unknown_tables = discover_unknown_tables(
+        if playback:
+            insert_media_playbacks(evidence_conn, evidence_id, [{**source, **row} for row in playback])
+        if sessions:
+            insert_media_sessions(evidence_conn, evidence_id, [{**source, **row} for row in sessions])
+        if origins:
+            insert_media_origins(evidence_conn, evidence_id, [
+                {
+                    **source,
+                    "origin": row["origin"],
+                    # Source ID for cross-reference
+                    "origin_id_source": row["id"],
+                    "last_updated_utc": row["last_updated_utc"],
+                }
+                for row in origins
+            ])
+        for picture in pictures:
+            self._store_album_art(picture, source, evidence_id, evidence_conn, output_dir)
+        if pictures:
+            callbacks.on_log(f"Extracted {len(pictures)} album art images", "info")
+        if url_records:
+            insert_urls(evidence_conn, evidence_id, url_records)
+
+        return {
+            "playback": len(playback),
+            "sessions": len(sessions),
+            "origins": len(origins),
+            "images": len(pictures),
+        }
+
+    def _discover_unknown_schema(
+        self, conn, source_path: str, warning_collector: ExtractionWarningCollector
+    ) -> None:
+        """Schema warnings for tables and columns that are not known."""
+        try:
+            for table_info in discover_unknown_tables(
                 conn, KNOWN_MEDIA_HISTORY_TABLES, MEDIA_HISTORY_TABLE_PATTERNS
-            )
-            for table_info in unknown_tables:
+            ):
                 warning_collector.add_unknown_table(
                     table_name=table_info["name"],
                     columns=table_info["columns"],
-                    source_file=file_entry["logical_path"],
+                    source_file=source_path,
                     artifact_type="media_history",
                 )
-
-            # Detect unknown columns in known tables
             for table_name, known_columns in KNOWN_COLUMNS_BY_TABLE.items():
-                unknown_cols = discover_unknown_columns(
-                    conn, table_name, known_columns
-                )
-                for col_info in unknown_cols:
+                for col_info in discover_unknown_columns(conn, table_name, known_columns):
                     warning_collector.add_unknown_column(
                         table_name=table_name,
                         column_name=col_info["name"],
                         column_type=col_info["type"],
-                        source_file=file_entry["logical_path"],
+                        source_file=source_path,
                         artifact_type="media_history",
                     )
         except Exception as e:
-            LOGGER.warning("Failed to parse additional tables for %s: %s", db_path, e)
-            if conn is not None:
-                conn.close()
-            return result
+            LOGGER.debug("Failed to discover unknown tables: %s", e)
 
-        try:
-            discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
-            browser = file_entry["browser"]
-            profile = file_entry.get("profile", "Default")
+    def _store_album_art(
+        self, picture: Dict[str, Any], source: Dict[str, Any], evidence_id: int, evidence_conn, output_dir: Path
+    ) -> None:
+        """Write one picture to ``album_art/`` and store it in the shared
+        images tables.
 
-            # Parse origin table
-            result["origins"] = self._parse_origin_table(
-                conn, browser, profile, file_entry, run_id,
-                evidence_id, evidence_conn, discovered_by
-            )
-
-            # Parse mediaImage table and extract album art
-            image_count, image_urls = self._parse_media_image_table(
-                conn, browser, profile, file_entry, run_id,
-                evidence_id, evidence_conn, output_dir, discovered_by, callbacks
-            )
-            result["images"] = image_count
-
-            # Cross-post image URLs
-            if image_urls:
-                from urllib.parse import urlparse
-                url_records = []
-                for url, timestamp in image_urls:
-                    if url and not url.startswith(("javascript:", "data:")):
-                        parsed = urlparse(url)
-                        url_records.append({
-                            "url": url,
-                            "domain": parsed.netloc or None,
-                            "scheme": parsed.scheme or None,
-                            "discovered_by": discovered_by,
-                            "run_id": run_id,
-                            "source_path": file_entry["logical_path"],
-                            "context": f"media_image:{browser}:{profile}",
-                            "first_seen_utc": timestamp,
-                        })
-                if url_records:
-                    insert_urls(evidence_conn, evidence_id, url_records)
-        finally:
-            conn.close()
-
-        return result
-
-    def _parse_media_history(
-        self,
-        db_path: Path,
-        file_entry: Dict,
-        run_id: str,
-        evidence_id: int,
-        evidence_conn,
-        callbacks: ExtractorCallbacks
-    ) -> Dict[str, int]:
-        """Parse Chromium Media History SQLite database."""
-        from urllib.parse import urlparse
-        from core.database import insert_urls
-
-        counts = {"playback": 0, "sessions": 0, "urls_table": 0}
-
-        if not db_path.exists():
-            raise FileNotFoundError(f"Media history file not found: {db_path}")
-
-        # A database that cannot be opened is reported by the caller
-        conn = open_copy_readonly(db_path, callbacks=callbacks)
-        conn.row_factory = sqlite3.Row
-
-        discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
-        browser = file_entry["browser"]
-        profile = file_entry.get("profile", "Default")
-
-        # Collect URLs for cross-posting (no deduplication - timestamps matter forensically)
-        url_records = []
-
-        try:
-            # Parse playback table
-            playback_count, playback_urls = self._parse_playback_table(
-                conn, browser, profile, file_entry, run_id, evidence_id, evidence_conn, discovered_by
-            )
-            counts["playback"] = playback_count
-            for url, timestamp in playback_urls:
-                if url and not url.startswith(("javascript:", "data:")):
-                    parsed = urlparse(url)
-                    url_records.append({
-                        "url": url,
-                        "domain": parsed.netloc or None,
-                        "scheme": parsed.scheme or None,
-                        "discovered_by": discovered_by,
-                        "run_id": run_id,
-                        "source_path": file_entry["logical_path"],
-                        "context": f"media_playback:{browser}:{profile}",
-                        "first_seen_utc": timestamp,
-                    })
-
-            # Parse playbackSession table
-            session_count, session_urls = self._parse_playback_session_table(
-                conn, browser, profile, file_entry, run_id, evidence_id, evidence_conn, discovered_by
-            )
-            counts["sessions"] = session_count
-            for url, timestamp in session_urls:
-                if url and not url.startswith(("javascript:", "data:")):
-                    parsed = urlparse(url)
-                    url_records.append({
-                        "url": url,
-                        "domain": parsed.netloc or None,
-                        "scheme": parsed.scheme or None,
-                        "discovered_by": discovered_by,
-                        "run_id": run_id,
-                        "source_path": file_entry["logical_path"],
-                        "context": f"media_session:{browser}:{profile}",
-                        "first_seen_utc": timestamp,
-                    })
-
-        finally:
-            conn.close()
-
-        # Cross-post URLs to unified urls table for analysis
-        if url_records:
-            insert_urls(evidence_conn, evidence_id, url_records)
-            counts["urls_table"] = len(url_records)
-            LOGGER.debug("Cross-posted %d media history URLs to urls table", len(url_records))
-
-        return counts
-
-    def _parse_playback_table(
-        self, conn, browser, profile, file_entry, run_id, evidence_id, evidence_conn, discovered_by
-    ) -> tuple:
-        """Parse Chromium playback table.
-
-        Returns:
-            Tuple of (count, urls) where urls is a list of (url, timestamp) tuples
+        The file is named by the hash of its content: the same picture is
+        one file with several discoveries.
         """
-        cursor = conn.cursor()
+        blob = picture["data"]
+        sha256 = hashlib.sha256(blob).hexdigest()
+        mime_type = picture["mime_type"] or "image/jpeg"
+        ext = {
+            "image/jpeg": ".jpg",
+            "image/png": ".png",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+        }.get(mime_type, ".jpg")
+        filename = f"{sha256[:16]}{ext}"
 
-        # Check if table exists
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='playback'")
-        if not cursor.fetchone():
-            return 0, []
-
-        cursor.execute("PRAGMA table_info(playback)")
-        columns = {row[1] for row in cursor.fetchall()}
-
-        # Need to join with origin table to get URL
-        # Check for origin table
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='origin'")
-        has_origin_table = cursor.fetchone() is not None
-
-        if has_origin_table and "origin_id" in columns:
-            query = """
-                SELECT p.*, o.origin as origin_url
-                FROM playback p
-                LEFT JOIN origin o ON p.origin_id = o.id
-            """
-        else:
-            query = "SELECT * FROM playback"
-
-        cursor.execute(query)
-
-        records = []
-        for row in cursor:
-            row_keys = row.keys()
-            origin_url = row["origin_url"] if "origin_url" in row_keys else ""
-            record = {
-                "browser": browser,
-                "profile": profile,
-                "url": row["url"] if "url" in columns else "",
-                "origin": origin_url or "",
-                "run_id": run_id,
-                "source_path": file_entry["logical_path"],
-                "discovered_by": discovered_by,
-                "partition_index": file_entry.get("partition_index"),
-                "fs_type": file_entry.get("fs_type"),
-                "logical_path": file_entry["logical_path"],
-                "forensic_path": file_entry.get("forensic_path"),
-            }
-
-            if "watch_time_s" in columns:
-                record["watch_time_seconds"] = row["watch_time_s"]
-            elif "watchtime" in columns:
-                record["watch_time_seconds"] = row["watchtime"]
-            else:
-                record["watch_time_seconds"] = 0
-
-            if "has_video" in columns:
-                record["has_video"] = 1 if row["has_video"] else 0
-            else:
-                record["has_video"] = 0
-
-            if "has_audio" in columns:
-                record["has_audio"] = 1 if row["has_audio"] else 0
-            else:
-                record["has_audio"] = 1  # Assume audio if not specified
-
-            if "last_updated_time_s" in columns and row["last_updated_time_s"]:
-                record["last_played_utc"] = self._webkit_to_iso8601(int(row["last_updated_time_s"]) * 1_000_000)
-            elif "last_updated_time" in columns and row["last_updated_time"]:
-                record["last_played_utc"] = self._webkit_to_iso8601(row["last_updated_time"])
-            else:
-                record["last_played_utc"] = None
-
-            records.append(record)
-
-        # Collect URLs for cross-posting
-        urls = [(r.get("url"), r.get("last_played_utc")) for r in records if r.get("url")]
-
-        if records:
-            return insert_media_playbacks(evidence_conn, evidence_id, records), urls
-        return 0, urls
-
-    def _parse_playback_session_table(
-        self, conn, browser, profile, file_entry, run_id, evidence_id, evidence_conn, discovered_by
-    ) -> tuple:
-        """Parse Chromium playbackSession table.
-
-        Returns:
-            Tuple of (count, urls) where urls is a list of (url, timestamp) tuples
-        """
-        cursor = conn.cursor()
-
-        # Check if table exists
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='playbackSession'")
-        if not cursor.fetchone():
-            return 0, []
-
-        cursor.execute("PRAGMA table_info(playbackSession)")
-        columns = {row[1] for row in cursor.fetchall()}
-
-        cursor.execute("SELECT * FROM playbackSession")
-
-        records = []
-        for row in cursor:
-            record = {
-                "browser": browser,
-                "profile": profile,
-                "url": row["url"] if "url" in columns else "",
-                "origin": "",  # Will be empty for sessions
-                "run_id": run_id,
-                "source_path": file_entry["logical_path"],
-                "discovered_by": discovered_by,
-                "partition_index": file_entry.get("partition_index"),
-                "fs_type": file_entry.get("fs_type"),
-                "logical_path": file_entry["logical_path"],
-                "forensic_path": file_entry.get("forensic_path"),
-            }
-
-            if "title" in columns:
-                record["title"] = row["title"]
-            if "artist" in columns:
-                record["artist"] = row["artist"]
-            if "album" in columns:
-                record["album"] = row["album"]
-            if "source_title" in columns:
-                record["source_title"] = row["source_title"]
-
-            if "duration_ms" in columns:
-                record["duration_ms"] = row["duration_ms"] or 0
-            elif "duration" in columns:
-                record["duration_ms"] = row["duration"] or 0
-            else:
-                record["duration_ms"] = 0
-
-            if "position_ms" in columns:
-                record["position_ms"] = row["position_ms"] or 0
-            elif "position" in columns:
-                record["position_ms"] = row["position"] or 0
-            else:
-                record["position_ms"] = 0
-
-            # Calculate completion percentage
-            duration = record.get("duration_ms", 0)
-            position = record.get("position_ms", 0)
-            if duration > 0:
-                record["completion_percent"] = round((position / duration) * 100, 1)
-            else:
-                record["completion_percent"] = None
-
-            if "last_updated_time_s" in columns and row["last_updated_time_s"]:
-                record["last_played_utc"] = self._webkit_to_iso8601(int(row["last_updated_time_s"]) * 1_000_000)
-            elif "last_updated_time" in columns and row["last_updated_time"]:
-                record["last_played_utc"] = self._webkit_to_iso8601(row["last_updated_time"])
-            else:
-                record["last_played_utc"] = None
-
-            records.append(record)
-
-        # Collect URLs for cross-posting
-        urls = [(r.get("url"), r.get("last_played_utc")) for r in records if r.get("url")]
-
-        if records:
-            return insert_media_sessions(evidence_conn, evidence_id, records), urls
-        return 0, urls
-
-    def _webkit_to_iso8601(self, webkit_timestamp: int) -> Optional[str]:
-        """Convert WebKit timestamp to ISO 8601."""
-        if webkit_timestamp == 0:
-            return None
-
-        WEBKIT_EPOCH_OFFSET = 11644473600000000
-
-        try:
-            unix_microseconds = webkit_timestamp - WEBKIT_EPOCH_OFFSET
-            unix_seconds = unix_microseconds / 1_000_000
-            dt = datetime.fromtimestamp(unix_seconds, tz=timezone.utc)
-            return dt.isoformat()
-        except (ValueError, OSError, OverflowError):
-            return None
-
-    def _parse_origin_table(
-        self,
-        conn,
-        browser: str,
-        profile: str,
-        file_entry: Dict,
-        run_id: str,
-        evidence_id: int,
-        evidence_conn,
-        discovered_by: str,
-    ) -> int:
-        """Parse Chromium origin table - raw records (no aggregation).
-
-        Origins represent unique sites that played media, providing a domain-level
-        view of "which sites did user watch media from?" for forensic analysis.
-
-        Returns:
-            Number of records inserted
-        """
-        from core.database import insert_media_origins
-
-        cursor = conn.cursor()
-
-        # Check if table exists
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='origin'")
-        if not cursor.fetchone():
-            return 0
-
-        cursor.execute("PRAGMA table_info(origin)")
-        columns = {row[1] for row in cursor.fetchall()}
-
-        # The rows read before an error are written; a write error is not
-        # caught here (the caller takes the file back)
-        records = []
-        try:
-            cursor.execute("SELECT * FROM origin")
-            for row in cursor:
-                last_updated = None
-                if "last_updated_time_s" in columns and row["last_updated_time_s"]:
-                    last_updated = self._webkit_to_iso8601(int(row["last_updated_time_s"]) * 1_000_000)
-                elif "last_updated_time" in columns and row["last_updated_time"]:
-                    last_updated = self._webkit_to_iso8601(row["last_updated_time"])
-
-                records.append({
-                    "browser": browser,
-                    "profile": profile,
-                    "origin": row["origin"],
-                    "origin_id_source": row["id"],  # Preserve source ID for cross-reference
-                    "last_updated_utc": last_updated,
-                    "run_id": run_id,
-                    "source_path": file_entry["logical_path"],
-                    "discovered_by": discovered_by,
-                    "partition_index": file_entry.get("partition_index"),
-                    "fs_type": file_entry.get("fs_type"),
-                    "logical_path": file_entry["logical_path"],
-                    "forensic_path": file_entry.get("forensic_path"),
-                })
-        except Exception as e:
-            LOGGER.warning("Failed to read the origin table of %s: %s", file_entry["logical_path"], e)
-
-        if records:
-            return insert_media_origins(evidence_conn, evidence_id, records)
-        return 0
-
-    def _parse_media_image_table(
-        self,
-        conn,
-        browser: str,
-        profile: str,
-        file_entry: Dict,
-        run_id: str,
-        evidence_id: int,
-        evidence_conn,
-        output_dir: Path,
-        discovered_by: str,
-        callbacks: ExtractorCallbacks,
-    ) -> tuple:
-        """Parse Chromium mediaImage table and extract album art to workspace.
-
-        Following ELT pattern:
-        - Extract blobs to workspace files during ingestion
-        - Store metadata in shared images + image_discoveries tables
-        - Dedup by SHA256 (same image content = one file, multiple discoveries)
-
-        Album art location: {output_dir}/album_art/{sha256[:16]}.{ext}
-
-        Returns:
-            Tuple of (count, urls) where urls is a list of (url, timestamp) tuples
-        """
-        cursor = conn.cursor()
-
-        # Check if table exists
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='mediaImage'")
-        if not cursor.fetchone():
-            return 0, []
-
-        cursor.execute("PRAGMA table_info(mediaImage)")
-        columns = {row[1] for row in cursor.fetchall()}
-
-        # The rows are read first: a table that cannot be read to its end
-        # keeps the rows read before the error
-        image_rows = []
-        try:
-            cursor.execute("SELECT * FROM mediaImage WHERE data IS NOT NULL")
-            for row in cursor:
-                image_rows.append(row)
-        except Exception as e:
-            LOGGER.warning("Failed to read the mediaImage table of %s: %s", file_entry["logical_path"], e)
-
-        # Create album_art subdirectory
         images_dir = output_dir / "album_art"
         images_dir.mkdir(exist_ok=True)
+        dest_path = images_dir / filename
+        if not dest_path.exists():
+            dest_path.write_bytes(blob)
 
-        count = 0
-        urls = []
-
-        for row in image_rows:
-            try:
-                blob = row["data"]
-                if not blob or len(blob) < 8:
-                    continue
-
-                # Calculate hashes
-                sha256 = hashlib.sha256(blob).hexdigest()
-                md5 = hashlib.md5(blob).hexdigest()
-
-                # Determine extension from mime_type
-                mime_type = row["mime_type"] if "mime_type" in columns and row["mime_type"] else "image/jpeg"
-                ext = {
-                    "image/jpeg": ".jpg",
-                    "image/png": ".png",
-                    "image/webp": ".webp",
-                    "image/gif": ".gif",
-                }.get(mime_type, ".jpg")
-
-                # Filename based on content hash (dedup)
-                filename = f"{sha256[:16]}{ext}"
-                rel_path = f"album_art/{filename}"
-                dest_path = images_dir / filename
-
-                # Only write if not already exists (dedup by content)
-                if not dest_path.exists():
-                    dest_path.write_bytes(blob)
-
-                # Prepare image data for shared images table
-                image_data = {
-                    "rel_path": rel_path,
-                    "filename": filename,
-                    "md5": md5,
-                    "sha256": sha256,
-                    "size_bytes": len(blob),
-                    "file_type": mime_type.split("/")[1] if "/" in mime_type else "jpeg",
-                    # relative to the evidence folder, as in the inventory (#174)
-                    "extracted_path": inventory_path(dest_path, output_dir),
-                }
-
-                # Prepare discovery data
-                page_url = row["url"] if "url" in columns else None
-                src_url = row["src_url"] if "src_url" in columns else None
-
-                discovery_data = {
-                    "discovered_by": self.metadata.name,
-                    "run_id": run_id,
-                    "extractor_version": self.metadata.version,
-                    "fs_path": file_entry["logical_path"],
-                    # Use cache fields for browser context
-                    "cache_url": page_url,  # Page where media was playing
-                    "source_metadata_json": {
-                        "browser": browser,
-                        "profile": profile,
-                        "src_url": src_url,
-                        "image_type": row["image_type"] if "image_type" in columns else None,
-                        "playback_origin_id": row["playback_origin_id"] if "playback_origin_id" in columns else None,
-                    },
-                }
-
-                # Insert using shared helper (handles dedup)
-                image_id, was_inserted = insert_image_with_discovery(
-                    evidence_conn, evidence_id, image_data, discovery_data
-                )
-                count += 1
-
-                # Collect URLs for cross-posting
-                if page_url:
-                    urls.append((page_url, None))
-                if src_url:
-                    urls.append((src_url, None))
-
-            except sqlite3.Error:
-                # A write error fails the whole file (the caller takes it back)
-                raise
-            except Exception as e:
-                callbacks.on_log(f"Failed to extract album art: {e}", "warning")
-
-        if count > 0:
-            callbacks.on_log(f"Extracted {count} album art images", "info")
-
-        return count, urls
+        image_data = {
+            "rel_path": f"album_art/{filename}",
+            "filename": filename,
+            "md5": hashlib.md5(blob).hexdigest(),
+            "sha256": sha256,
+            "size_bytes": len(blob),
+            "file_type": mime_type.split("/")[1] if "/" in mime_type else "jpeg",
+            # relative to the evidence folder, as in the inventory (#174)
+            "extracted_path": inventory_path(dest_path, output_dir),
+        }
+        discovery_data = {
+            "discovered_by": self.metadata.name,
+            "run_id": source["run_id"],
+            "extractor_version": self.metadata.version,
+            "fs_path": source["source_path"],
+            # Page where media was playing
+            "cache_url": picture["url"],
+            "source_metadata_json": {
+                "browser": source["browser"],
+                "profile": source["profile"],
+                "src_url": picture["src_url"],
+                "image_type": picture["image_type"],
+                "playback_origin_id": picture["playback_origin_id"],
+            },
+        }
+        insert_image_with_discovery(evidence_conn, evidence_id, image_data, discovery_data)

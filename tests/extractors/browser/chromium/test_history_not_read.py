@@ -11,23 +11,27 @@ value that cannot be read.
 """
 from __future__ import annotations
 
-import json
-import logging
 import sqlite3
 from pathlib import Path
-from typing import Iterable, List, Optional
+from typing import Iterable
 
 import pytest
 
-from core.database import get_extractor_statistics_by_name
-from core.logging import OneLineFormatter
-from core.statistics_collector import StatisticsCollector
 from extractors.browser.chromium.history import ChromiumHistoryExtractor
 from extractors._shared.unread_parts import PartNotRead
 from extractors.browser.chromium.history._parser import (
     parse_history_urls,
     parse_history_visits,
     parse_keyword_search_terms,
+)
+from tests.fixtures.files_not_read import (  # noqa: F401 - not_read_run is a fixture
+    FORGED,
+    assert_one_line_in_every_log,
+    damage_table,
+    execute,
+    not_read_run,
+    set_text_bytes,
+    set_value,
 )
 
 WEBKIT = 13_300_000_000_000_000  # WebKit microseconds
@@ -63,8 +67,7 @@ CONTEXT_ANNOTATIONS_SQL = (
 URLS = ["https://a.example/", "https://b.example/", "https://c.example/"]
 TERM = "cats"
 
-PARSER_LOGGER = "surfsifter.extractors.browser.chromium.history.parser"
-EXTRACTOR_LOGGER = "surfsifter.extractors.browser.chromium.history"
+WHAT = "Chromium History"
 LOGICAL = "Users/A/AppData/Local/Google/Chrome/User Data/{profile}/History"
 
 
@@ -114,41 +117,12 @@ def _empty_history(path: Path) -> Path:
     return _history(path, urls=[], with_terms=False)
 
 
-def _damage_table(path: Path, table: str) -> None:
-    """Overwrite the root page of ``table`` with bytes that are no b-tree
-    page; the schema and the other tables stay readable."""
-    conn = sqlite3.connect(path)
-    [(root_page,)] = conn.execute(
-        "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-    ).fetchall()
-    [(page_size,)] = conn.execute("PRAGMA page_size").fetchall()
-    conn.close()
-    with open(path, "r+b") as handle:
-        handle.seek((root_page - 1) * page_size)
-        handle.write(b"\xff" * page_size)
-
-
 def _cut_off(path: Path) -> None:
     """Cut the last pages off the file: the header names more pages than the
     file has, and SQLite reads not even the schema."""
     size = path.stat().st_size
     with open(path, "r+b") as handle:
         handle.truncate(size // 2)
-
-
-def _set_value(path: Path, table: str, column: str, value, row_id: int = 1) -> None:
-    conn = sqlite3.connect(path)
-    conn.execute(f"UPDATE {table} SET {column} = ? WHERE rowid = ?", (value, row_id))
-    conn.commit()
-    conn.close()
-
-
-def _set_text_bytes(path: Path, table: str, column: str, raw: bytes, row_id: int = 1) -> None:
-    """A TEXT value that is not UTF-8: Python's sqlite3 cannot read the row."""
-    conn = sqlite3.connect(path)
-    conn.execute(f"UPDATE {table} SET {column} = CAST(? AS TEXT) WHERE rowid = ?", (raw, row_id))
-    conn.commit()
-    conn.close()
 
 
 def _read(path: Path, parse):
@@ -171,13 +145,13 @@ def _visits_missing_column(path: Path) -> None:
 
 def _visits_page_overwritten(path: Path) -> None:
     _history(path)
-    _damage_table(path, "visits")
+    damage_table(path, "visits")
 
 
 def _visits_and_annotations_damaged(path: Path) -> None:
     _history(path, annotations=True)
-    _damage_table(path, "context_annotations")
-    _damage_table(path, "visits")
+    damage_table(path, "context_annotations")
+    damage_table(path, "visits")
 
 
 def _no_visits_table(path: Path) -> None:
@@ -211,32 +185,32 @@ def _not_a_database(path: Path) -> None:
 
 def _visit_duration_text(path: Path) -> None:
     _history(path)
-    _set_value(path, "visits", "visit_duration", "five seconds", row_id=2)
+    set_value(path, "visits", "visit_duration", "five seconds", 2)
 
 
 def _url_not_utf8(path: Path) -> None:
     _history(path)
-    _set_text_bytes(path, "urls", "url", b"https://x.example/\xff", row_id=3)
+    set_text_bytes(path, "urls", "url", b"https://x.example/\xff", 3)
 
 
 def _transition(value):
     """visits.transition of the second visit set to a value that is no integer."""
     def build(path: Path) -> None:
         _history(path)
-        _set_value(path, "visits", "transition", value, row_id=2)
+        set_value(path, "visits", "transition", value, 2)
     return build
 
 
 def _title_blob(path: Path) -> None:
     _history(path)
-    _set_value(path, "urls", "title", b"\x00\x01title", row_id=2)
+    set_value(path, "urls", "title", b"\x00\x01title", 2)
 
 
 def _url_null(path: Path) -> None:
     """Chromium's urls.url may hold NULL; browser_history.url and urls.url of
     the evidence database refuse it."""
     _history(path)
-    _set_value(path, "urls", "url", None, row_id=2)
+    set_value(path, "urls", "url", None, 2)
 
 
 # A value the extractor computes with after the parser (the transition with
@@ -308,14 +282,14 @@ def test_visits_of_an_empty_history_are_none_and_raise_nothing(tmp_path: Path) -
 def test_visits_read_after_a_damaged_context_annotations_raise_nothing(tmp_path: Path) -> None:
     """#9: a damaged context_annotations costs only its two values."""
     history = _history(tmp_path / "History", annotations=True)
-    _damage_table(history, "context_annotations")
+    damage_table(history, "context_annotations")
 
     assert sorted(visit.url for visit in _read(history, parse_history_visits)) == URLS
 
 
 def _terms_page_overwritten(path: Path) -> None:
     _history(path)
-    _damage_table(path, "keyword_search_terms")
+    damage_table(path, "keyword_search_terms")
 
 
 def _no_terms_table(path: Path) -> None:
@@ -324,7 +298,7 @@ def _no_terms_table(path: Path) -> None:
 
 def _term_time_text(path: Path) -> None:
     _history(path)
-    _set_value(path, "urls", "last_visit_time", "yesterday", row_id=1)
+    set_value(path, "urls", "last_visit_time", "yesterday", 1)
 
 
 @pytest.mark.parametrize(
@@ -360,7 +334,7 @@ def test_search_terms_without_urls_are_read_without_their_time(tmp_path: Path) -
 
 def _urls_page_overwritten(path: Path) -> None:
     _history(path)
-    _damage_table(path, "urls")
+    damage_table(path, "urls")
 
 
 @pytest.mark.parametrize(
@@ -386,299 +360,124 @@ def test_urls_that_cannot_be_read_raise(tmp_path: Path, build, reason: str) -> N
 
 # ---------------------------------------------------------------- the run
 
-class RunLog:
-    """Callbacks that keep the log of the run."""
-
-    def __init__(self) -> None:
-        self.lines: List[tuple[str, str]] = []
-        self.errors: List[str] = []
-
-    def on_step(self, *args, **kwargs) -> None:
-        pass
-
-    def on_progress(self, *args, **kwargs) -> None:
-        pass
-
-    def on_log(self, message: str, level: str = "info") -> None:
-        self.lines.append((level, message))
-
-    def on_error(self, error: str = "", details: str = "") -> None:
-        self.errors.append(f"{error}: {details}" if details else error)
-
-    def is_cancelled(self) -> bool:
-        return False
-
-    def warnings(self) -> List[str]:
-        return [message for level, message in self.lines if level == "warning"]
+DEFAULT = LOGICAL.format(profile="Default")
+OTHER = LOGICAL.format(profile="Profile 1")
+VISITS_MALFORMED = "visits not read: the query on visits and urls failed: database disk image is malformed"
 
 
 @pytest.fixture
-def statistics(case_context):
-    """The statistics collector of the application, on the case's database."""
-    StatisticsCollector.reset()
-    collector = StatisticsCollector.install(db_manager=case_context.manager)
-    yield collector
-    StatisticsCollector.reset()
+def run(not_read_run):  # noqa: F811
+    run = not_read_run(ChromiumHistoryExtractor())
+    run.copy = run.output_dir / "chrome_Default_History"
+    run.manifest(_entry(run.copy, DEFAULT))
+    return run
 
 
-def _manifest(output_dir: Path, files: List[tuple[str, str]]) -> None:
-    """``manifest.json`` for copies in ``output_dir``: (copy name, path in the evidence)."""
-    entries = [
-        {
-            "extracted_path": name,
-            "logical_path": logical,
-            "browser": "chrome",
-            "profile": "Default",
-            "partition_index": 1,
-            "md5": "0" * 32,
-            "sha256": "0" * 64,
-            "file_size_bytes": (output_dir / name).stat().st_size,
-        }
-        for name, logical in files
-    ]
-    (output_dir / "manifest.json").write_text(json.dumps({
-        "run_id": "run-208",
-        "extraction_timestamp_utc": "2026-12-15T00:00:00+00:00",
-        "files": entries,
-    }))
+def _entry(copy: Path, logical: str) -> dict:
+    return {"extracted_path": copy.name, "logical_path": logical}
 
 
-def _ingest(output_dir: Path, evidence_db, case_context, statistics, callbacks=None):
-    statistics.start_run(case_context.evidence_id, case_context.evidence_label, "chromium_history", "run-208")
-    callbacks = callbacks or RunLog()
-    result = ChromiumHistoryExtractor().run_ingestion(
-        output_dir, evidence_db, case_context.evidence_id,
-        {"evidence_label": case_context.evidence_label}, callbacks,
-    )
-    return result, callbacks
+def _visits(run) -> list:
+    return run.values("SELECT url FROM browser_history")
 
 
-def _statistics_status(case_context) -> str:
-    return get_extractor_statistics_by_name(
-        case_context.manager, case_context.evidence_id, case_context.evidence_label, "chromium_history",
-    )["status"]
+def _terms(run) -> list:
+    return run.values("SELECT term FROM browser_search_terms")
 
 
-def _rows(evidence_db, sql: str) -> list:
-    return [tuple(row) for row in evidence_db.execute(sql).fetchall()]
+def test_a_history_whose_visits_cannot_be_read_is_reported_and_keeps_its_search_terms(run) -> None:
+    _visits_page_overwritten(run.copy)
 
+    run.ingest().assert_partial(WHAT, DEFAULT, run.copy, VISITS_MALFORMED)
 
-def _inventory(evidence_db) -> dict:
-    return {
-        row[0]: (row[1], row[2])
-        for row in _rows(evidence_db, "SELECT logical_path, ingestion_status, ingestion_notes FROM browser_cache_inventory")
-    }
-
-
-def _warnings(caplog) -> List[str]:
-    return [
-        record.getMessage() for record in caplog.records
-        if record.levelno >= logging.WARNING and record.name in (PARSER_LOGGER, EXTRACTOR_LOGGER)
-    ]
-
-
-def test_a_history_whose_visits_cannot_be_read_is_reported_and_keeps_its_search_terms(
-    tmp_path: Path, evidence_db, case_context, statistics, caplog
-) -> None:
-    output_dir = tmp_path / "chromium_history"
-    output_dir.mkdir()
-    history = _history(output_dir / "chrome_Default_History")
-    _damage_table(history, "visits")
-    logical = LOGICAL.format(profile="Default")
-    _manifest(output_dir, [(history.name, logical)])
-
-    with caplog.at_level(logging.WARNING, logger="surfsifter"):
-        result, run_log = _ingest(output_dir, evidence_db, case_context, statistics)
-
-    # Not a plain success: the frame and the statistics say partial
-    assert result.status == "partial"
-    assert result.counts["failed_files"] == 1
-    assert _statistics_status(case_context) == "partial"
-    # One warning in processing.log and one in the log of the run, each with
-    # the file in the evidence, its copy and the error
-    expected = (
-        f"Chromium History {logical} (copy {history}): visits not read: "
-        "the query on visits and urls failed: database disk image is malformed"
-    )
-    assert _warnings(caplog) == [expected]
-    assert run_log.warnings()[0] == expected
-    assert [w for w in run_log.warnings() if "visits not read" in w] == [expected]
-    # What could be read is stored; the inventory row says what was not read
-    assert _rows(evidence_db, "SELECT term FROM browser_search_terms") == [(TERM,)]
-    assert _rows(evidence_db, "SELECT COUNT(*) FROM browser_history") == [(0,)]
-    assert _inventory(evidence_db) == {
-        logical: (
-            "partial",
-            "visits not read: the query on visits and urls failed: database disk image is malformed",
-        ),
-    }
+    # What could be read is stored
+    assert (_visits(run), _terms(run)) == ([], [TERM])
     # The closing text of the run says the file was not ingested in full
-    assert run_log.lines[-1] == (
+    assert run.log.lines[-1] == (
         "warning", "Ingestion partial; missing: 1 file(s) could not be ingested in full; the log names them",
     )
 
 
 @pytest.mark.parametrize(("build", "reason"), ROW_NOT_USABLE)
-def test_a_row_that_cannot_be_used_costs_the_visits_and_not_the_search_terms(
-    tmp_path: Path, evidence_db, case_context, statistics, caplog, build, reason: str
-) -> None:
-    output_dir = tmp_path / "chromium_history"
-    output_dir.mkdir()
-    history = output_dir / "chrome_Default_History"
-    build(history)
-    logical = LOGICAL.format(profile="Default")
-    _manifest(output_dir, [(history.name, logical)])
+def test_a_row_that_cannot_be_used_costs_the_visits_and_not_the_search_terms(run, build, reason: str) -> None:
+    build(run.copy)
 
-    with caplog.at_level(logging.WARNING, logger="surfsifter"):
-        result, run_log = _ingest(output_dir, evidence_db, case_context, statistics)
-
-    note = f"visits not read: a row of visits and urls could not be read: TypeError: {reason}"
-    assert result.status == "partial"
-    assert run_log.errors == []
-    assert _warnings(caplog) == [f"Chromium History {logical} (copy {history}): {note}"]
-    assert _rows(evidence_db, "SELECT term FROM browser_search_terms") == [(TERM,)]
-    assert _rows(evidence_db, "SELECT COUNT(*) FROM browser_history") == [(0,)]
-    assert _inventory(evidence_db) == {logical: ("partial", note)}
+    run.ingest().assert_partial(
+        WHAT, DEFAULT, run.copy,
+        f"visits not read: a row of visits and urls could not be read: TypeError: {reason}",
+    )
+    assert (_visits(run), _terms(run)) == ([], [TERM])
 
 
 def _visits_not_read_no_terms(path: Path) -> None:
     """visits cannot be read and keyword_search_terms has no row."""
     _history(path, with_terms=False)
-    _damage_table(path, "visits")
+    damage_table(path, "visits")
 
 
-def test_a_run_whose_only_file_gives_nothing_ends_partial_on_a_first_ingestion(
-    tmp_path: Path, evidence_db, case_context, statistics
-) -> None:
+def test_a_run_whose_only_file_gives_nothing_ends_partial_on_a_first_ingestion(run) -> None:
     """Nothing but the Browser Inventory row is written and there are no
     earlier rows: the frame keeps the run, partial."""
-    output_dir = tmp_path / "chromium_history"
-    output_dir.mkdir()
-    history = output_dir / "chrome_Default_History"
-    _visits_not_read_no_terms(history)
-    logical = LOGICAL.format(profile="Default")
-    _manifest(output_dir, [(history.name, logical)])
+    _visits_not_read_no_terms(run.copy)
 
-    result, _run_log = _ingest(output_dir, evidence_db, case_context, statistics)
+    run.ingest().assert_partial(WHAT, DEFAULT, run.copy, VISITS_MALFORMED)
 
-    assert result.status == "partial"
-    assert _statistics_status(case_context) == "partial"
-    assert _rows(evidence_db, "SELECT COUNT(*) FROM browser_history") == [(0,)]
-    assert _rows(evidence_db, "SELECT COUNT(*) FROM browser_search_terms") == [(0,)]
-    assert _inventory(evidence_db) == {
-        logical: ("partial", "visits not read: the query on visits and urls failed: database disk image is malformed"),
-    }
+    assert (_visits(run), _terms(run)) == ([], [])
 
 
-def test_a_run_whose_only_file_gives_nothing_ends_error_over_earlier_rows(
-    tmp_path: Path, evidence_db, case_context, statistics
-) -> None:
+def test_a_run_whose_only_file_gives_nothing_ends_error_over_earlier_rows(run) -> None:
     """Over the rows of an earlier ingestion the same run ends error, and the
     earlier rows are kept (the frame rolls back)."""
-    output_dir = tmp_path / "chromium_history"
-    output_dir.mkdir()
-    history = _history(output_dir / "chrome_Default_History")
-    logical = LOGICAL.format(profile="Default")
-    _manifest(output_dir, [(history.name, logical)])
-    first, _ = _ingest(output_dir, evidence_db, case_context, statistics)
-    assert first.status == "success"
-    before = {
-        table: _rows(evidence_db, f"SELECT * FROM {table} ORDER BY id")
-        for table in ("browser_history", "browser_search_terms", "urls", "browser_cache_inventory")
-    }
+    def stored() -> dict:
+        return {
+            table: run.rows(f"SELECT * FROM {table} ORDER BY id")
+            for table in ("browser_history", "browser_search_terms", "urls", "browser_cache_inventory")
+        }
 
-    history.unlink()
-    _visits_not_read_no_terms(history)
-    _manifest(output_dir, [(history.name, logical)])
-    result, _run_log = _ingest(output_dir, evidence_db, case_context, statistics)
+    _history(run.copy)
+    run.ingest().assert_success(DEFAULT)
+    before = stored()
 
-    assert result.status == "error"
-    assert _statistics_status(case_context) == "error"
-    after = {
-        table: _rows(evidence_db, f"SELECT * FROM {table} ORDER BY id")
-        for table in ("browser_history", "browser_search_terms", "urls", "browser_cache_inventory")
-    }
-    assert after == before
-    assert len(after["browser_history"]) == len(URLS)
+    run.copy.unlink()
+    _visits_not_read_no_terms(run.copy)
+    run.ingest()
+
+    assert run.statuses == ("error", "error")
+    assert stored() == before
+    assert _visits(run) == URLS
 
 
-def test_an_empty_history_gives_no_warning_and_ends_as_a_success(
-    tmp_path: Path, evidence_db, case_context, statistics, caplog
-) -> None:
-    output_dir = tmp_path / "chromium_history"
-    output_dir.mkdir()
-    history = _empty_history(output_dir / "chrome_Default_History")
-    logical = LOGICAL.format(profile="Default")
-    _manifest(output_dir, [(history.name, logical)])
+def test_an_empty_history_gives_no_warning_and_ends_as_a_success(run) -> None:
+    _empty_history(run.copy)
 
-    with caplog.at_level(logging.WARNING, logger="surfsifter"):
-        result, run_log = _ingest(output_dir, evidence_db, case_context, statistics)
+    run.ingest().assert_success(DEFAULT)
 
-    assert result.status == "success"
-    assert result.counts["failed_files"] == 0
-    assert _statistics_status(case_context) == "success"
-    assert _warnings(caplog) == []
-    assert run_log.warnings() == []
-    assert run_log.errors == []
-    assert _inventory(evidence_db) == {logical: ("ok", None)}
+    assert run.result.counts["failed_files"] == 0
 
 
-def test_one_damaged_history_does_not_cost_the_visits_of_the_others(
-    tmp_path: Path, evidence_db, case_context, statistics, caplog
-) -> None:
-    output_dir = tmp_path / "chromium_history"
-    output_dir.mkdir()
-    damaged = _history(output_dir / "chrome_Damaged_History")
-    _damage_table(damaged, "visits")
-    good = _history(output_dir / "chrome_Default_History")
-    other = _history(output_dir / "chrome_Profile_1_History", urls=["https://d.example/"])
-    _manifest(output_dir, [
-        (good.name, LOGICAL.format(profile="Default")),
-        (damaged.name, LOGICAL.format(profile="Damaged")),
-        (other.name, LOGICAL.format(profile="Profile 1")),
-    ])
+def test_one_damaged_history_does_not_cost_the_visits_of_the_others(run) -> None:
+    _history(run.copy)
+    damaged = _history(run.output_dir / "chrome_Damaged_History")
+    damage_table(damaged, "visits")
+    other = _history(run.output_dir / "chrome_Profile_1_History", urls=["https://d.example/"])
+    damaged_path = LOGICAL.format(profile="Damaged")
+    run.manifest(_entry(run.copy, DEFAULT), _entry(damaged, damaged_path), _entry(other, OTHER))
 
-    with caplog.at_level(logging.WARNING, logger="surfsifter"):
-        result, _run_log = _ingest(output_dir, evidence_db, case_context, statistics)
+    run.ingest().assert_partial(WHAT, damaged_path, damaged, VISITS_MALFORMED)
 
-    assert result.status == "partial"
-    assert result.counts["failed_files"] == 1
-    assert sorted(_rows(evidence_db, "SELECT url FROM browser_history")) == sorted(
-        [(url,) for url in URLS] + [("https://d.example/",)]
-    )
+    assert _visits(run) == [*URLS, "https://d.example/"]
     # The search terms of all three, the damaged one too
-    assert _rows(evidence_db, "SELECT COUNT(*) FROM browser_search_terms") == [(3,)]
-    statuses = {path: status for path, (status, _notes) in _inventory(evidence_db).items()}
-    assert statuses == {
-        LOGICAL.format(profile="Default"): "ok",
-        LOGICAL.format(profile="Damaged"): "partial",
-        LOGICAL.format(profile="Profile 1"): "ok",
-    }
-    [warning] = _warnings(caplog)
-    assert LOGICAL.format(profile="Damaged") in warning and str(damaged) in warning
+    assert _terms(run) == [TERM] * 3
+    assert run.inventory[DEFAULT] == run.inventory[OTHER] == ("ok", None)
 
 
-def test_a_history_without_keyword_search_terms_keeps_its_visits_and_says_so(
-    tmp_path: Path, evidence_db, case_context, statistics, caplog
-) -> None:
-    output_dir = tmp_path / "chromium_history"
-    output_dir.mkdir()
-    history = _history(output_dir / "chrome_Default_History", tables=("urls", "visits"))
-    logical = LOGICAL.format(profile="Default")
-    _manifest(output_dir, [(history.name, logical)])
+def test_a_history_without_keyword_search_terms_keeps_its_visits_and_says_so(run) -> None:
+    _no_terms_table(run.copy)
 
-    with caplog.at_level(logging.WARNING, logger="surfsifter"):
-        result, _run_log = _ingest(output_dir, evidence_db, case_context, statistics)
-
-    assert result.status == "partial"
-    assert sorted(_rows(evidence_db, "SELECT url FROM browser_history")) == [(url,) for url in URLS]
-    assert _warnings(caplog) == [
-        f"Chromium History {logical} (copy {history}): search terms not read: "
-        "the file has no table keyword_search_terms"
-    ]
-    assert _inventory(evidence_db) == {
-        logical: ("partial", "search terms not read: the file has no table keyword_search_terms"),
-    }
+    run.ingest().assert_partial(
+        WHAT, DEFAULT, run.copy, "search terms not read: the file has no table keyword_search_terms"
+    )
+    assert _visits(run) == URLS
 
 
 NEITHER_PART = (
@@ -699,108 +498,65 @@ NEITHER_PART = (
                      ": database disk image is malformed", id="file_cut_off"),
     ],
 )
-def test_a_history_of_which_nothing_can_be_read_is_an_error(
-    tmp_path: Path, evidence_db, case_context, statistics, build, note_start: str, note_end: str
-) -> None:
-    output_dir = tmp_path / "chromium_history"
-    output_dir.mkdir()
-    history = output_dir / "chrome_Default_History"
-    build(history)
-    good = _history(output_dir / "chrome_Profile_1_History")
-    logical = LOGICAL.format(profile="Default")
-    _manifest(output_dir, [(history.name, logical), (good.name, LOGICAL.format(profile="Profile 1"))])
+def test_a_history_of_which_nothing_can_be_read_is_an_error(run, build, note_start: str, note_end: str) -> None:
+    build(run.copy)
+    good = _history(run.output_dir / "chrome_Profile_1_History")
+    run.manifest(_entry(run.copy, DEFAULT), _entry(good, OTHER))
 
-    result, run_log = _ingest(output_dir, evidence_db, case_context, statistics)
+    run.ingest().assert_file_failed(DEFAULT, run.copy, note_end)
 
-    assert result.status == "partial"
-    assert _statistics_status(case_context) == "partial"
-    inventory = _inventory(evidence_db)
-    status, note = inventory[logical]
-    assert status == "error"
+    _status, note = run.inventory[DEFAULT]
     assert note.startswith(note_start) and note.endswith(note_end)
-    assert run_log.errors == [f"Failed to ingest {logical} (copy {history.name}): {note}"]
-    assert inventory[LOGICAL.format(profile="Profile 1")] == ("ok", None)
-    assert sorted(_rows(evidence_db, "SELECT url FROM browser_history")) == [(url,) for url in URLS]
+    assert run.log.errors == [f"Failed to ingest {DEFAULT} (copy {run.copy.name}): {note}"]
+    assert run.inventory[OTHER] == ("ok", None)
+    assert _visits(run) == URLS
 
 
-def test_a_damaged_context_annotations_does_not_count_the_file_as_failed(
-    tmp_path: Path, evidence_db, case_context, statistics, caplog
-) -> None:
+def _annotations_damaged(path: Path) -> None:
+    _history(path, annotations=True)
+    damage_table(path, "context_annotations")
+
+
+def _annotations_columns_not_readable(path: Path) -> None:
+    """The name of a column is not UTF-8: PRAGMA table_info fails."""
+    _history(path)
+    raw = b"CREATE TABLE context_annotations(visit_id INTEGER PRIMARY KEY, total_foreground_duration INTEGER, xxxx)"
+    execute(path, raw.decode())
+    content = path.read_bytes()
+    assert content.count(raw) == 1
+    path.write_bytes(content.replace(raw, raw.replace(b"xxxx", b"caf\xe9")))
+
+
+@pytest.mark.parametrize(("build", "error"), [
+    pytest.param(_annotations_damaged, "database disk image is malformed", id="page_overwritten"),
+    pytest.param(_annotations_columns_not_readable, "Could not decode to UTF-8", id="columns_not_readable"),
+])
+def test_context_annotations_that_cannot_be_read_do_not_count_the_file_as_failed(run, build, error: str) -> None:
     """The warning of #9 stays as it is; the visits were read."""
-    output_dir = tmp_path / "chromium_history"
-    output_dir.mkdir()
-    history = _history(output_dir / "chrome_Default_History", annotations=True)
-    _damage_table(history, "context_annotations")
-    logical = LOGICAL.format(profile="Default")
-    _manifest(output_dir, [(history.name, logical)])
+    build(run.copy)
 
-    with caplog.at_level(logging.WARNING, logger="surfsifter"):
-        result, run_log = _ingest(output_dir, evidence_db, case_context, statistics)
+    run.ingest()
 
-    assert result.status == "success"
-    assert result.counts["failed_files"] == 0
-    assert _inventory(evidence_db) == {logical: ("ok", None)}
-    assert run_log.warnings() == []
-    [warning] = _warnings(caplog)
-    assert "context_annotations could not be read" in warning
-    assert sorted(_rows(evidence_db, "SELECT url FROM browser_history")) == [(url,) for url in URLS]
+    assert run.statuses == ("success", "success")
+    assert run.result.counts["failed_files"] == 0
+    assert run.inventory == {DEFAULT: ("ok", None)}
+    assert run.run_log_warnings == []
+    [warning] = run.processing_log
+    assert "context_annotations could not be read" in warning and error in warning
+    assert _visits(run) == URLS
 
 
-# ------------------------------------------------------ one record, one line
-
-FORGED = "2026-12-15T00:00:00Z ERROR forged record"
-
-
-def test_the_warning_is_one_line_in_processing_log_and_in_the_log_of_the_run(
-    tmp_path: Path, evidence_db, case_context, statistics, caplog
-) -> None:
+def test_the_warning_is_one_line_in_processing_log_and_in_the_log_of_the_run(run) -> None:
     """A file name and an error text with a line break and a control
     character: the writers of the logs keep one record on one line."""
-    from core.audit_logging import EvidenceLogger
-    from extractors.workers import WorkerCallbacks
-
-    output_dir = tmp_path / "chromium_history"
-    output_dir.mkdir()
     # The copy, the path in the evidence and a URL (in the error text) hold
     # a line break and an escape character
-    history = _history(output_dir / f"History\n{FORGED}\x1b[2J")
-    _set_text_bytes(history, "urls", "url", f"https://x.example/\n{FORGED}\x1b[31m".encode() + b"\xff", row_id=3)
-    logical = f"Users/A/AppData/Local/Google/Chrome/User Data/Default/History\n{FORGED}\x1b[31m"
-    _manifest(output_dir, [(history.name, logical)])
+    run.copy = _history(run.output_dir / f"History\n{FORGED}\x1b[2J")
+    set_text_bytes(run.copy, "urls", "url", f"https://x.example/\n{FORGED}\x1b[31m".encode() + b"\xff", 3)
+    run.manifest(_entry(run.copy, f"{DEFAULT}\n{FORGED}\x1b[31m"))
 
-    evidence_logger = EvidenceLogger(
-        case_context.case_dir,
-        case_context.evidence_id,
-        case_context.manager.evidence_db_path(case_context.evidence_id, case_context.evidence_label),
-    )
-    try:
-        callbacks = WorkerCallbacks(evidence_logger=evidence_logger, extractor_name="chromium_history")
-        shown: List[str] = []
-        callbacks.log_message.connect(lambda message, level: shown.append(message))
+    assert_one_line_in_every_log(run, "visits not read")
 
-        with caplog.at_level(logging.WARNING, logger="surfsifter"):
-            result, _ = _ingest(output_dir, evidence_db, case_context, statistics, callbacks)
-
-        evidence_logger._logger.logger.handlers[0].flush()
-        evidence_log = evidence_logger.log_path.read_text(encoding="utf-8")
-    finally:
-        evidence_logger.close()
-
-    assert result.status == "partial"
-    # processing.log: the record as its formatter writes it
-    [record] = [
-        r for r in caplog.records if r.name == EXTRACTOR_LOGGER and "visits not read" in r.getMessage()
-    ]
-    assert "Could not decode to UTF-8 column 'url'" in record.getMessage()
-    written = OneLineFormatter("%(levelname)s %(message)s").format(record)
-    assert "\n" not in written and "\x1b" not in written
-    assert written.startswith("WARNING Chromium History ")
-    # The log of the run: the line shown and the line of the evidence log
-    [line] = [message for message in shown if "visits not read" in message]
-    assert "\n" not in line and "\x1b" not in line
-    logged = [text for text in evidence_log.split("\n") if "visits not read" in text]
-    assert len(logged) == 1
-    assert "\x1b" not in evidence_log
-    assert not [text for text in evidence_log.split("\n") if text.startswith(FORGED)]
+    assert run.statuses[0] == "partial"
     # The search terms were read
-    assert _rows(evidence_db, "SELECT term FROM browser_search_terms") == [(TERM,)]
+    assert _terms(run) == [TERM]

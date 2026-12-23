@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -66,6 +65,7 @@ from .._patterns import (
     get_all_browsers,
 )
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_parts import UnreadParts, read_all
 from .._parsers import (
     extract_profile_from_path,
     detect_browser_from_path,
@@ -81,6 +81,7 @@ from extractors._shared.extraction_warnings import (
     ExtractionWarningCollector,
     discover_unknown_tables,
 )
+from core.database import insert_browser_inventory, update_inventory_ingestion_status
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
@@ -109,7 +110,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
-    ingestion_tables = ("cookies", "extraction_warnings")
+    ingestion_tables = ("cookies", "browser_cache_inventory", "extraction_warnings")
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -382,21 +383,59 @@ class ChromiumCookiesExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {local_path.name}")
 
+            source_path = file_info.get("source_path", "")
+            inventory_id = None
             try:
+                inventory_id = insert_browser_inventory(
+                    evidence_conn,
+                    evidence_id=evidence_id,
+                    browser=file_info.get("browser", "unknown"),
+                    artifact_type="cookies",
+                    run_id=run_id,
+                    extracted_path=inventory_path(local_path, output_dir),
+                    extraction_status="ok",
+                    extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
+                    logical_path=source_path,
+                    profile=file_info.get("profile"),
+                    partition_index=file_info.get("partition_index"),
+                    extraction_tool=manifest_data.get("extraction_tool"),
+                    file_size_bytes=file_info.get("size_bytes"),
+                    file_md5=file_info.get("md5"),
+                    file_sha256=file_info.get("sha256"),
+                )
+
                 # A file that fails leaves no row
+                unread = UnreadParts("Chromium Cookies", source_path, local_path)
                 with file_unit(evidence_conn) as conn:
                     count, encrypted = self._ingest_file(
                         local_path, conn, evidence_id, file_info, run_id, callbacks,
                         warning_collector=warning_collector,
+                        unread=unread,
+                    )
+                    # A file read in part is not "ok" (#233)
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status=unread.status,
+                        records_parsed=count,
+                        notes=unread.note,
                     )
                 total_cookies += count
                 total_encrypted += encrypted
+                if unread:
+                    failed_files += 1
             except Exception as e:
-                LOGGER.warning("Failed to ingest %s: %s", local_path, e)
-                callbacks.on_log(f"Failed to parse {local_path.name}: {e}", level="warning")
+                error_msg = f"Failed to ingest {source_path} (copy {local_path}): {e}"
+                LOGGER.error(error_msg, exc_info=True)
+                callbacks.on_error(error_msg, "")
                 failed_files += 1
-                if stats:
-                    stats.report_failed(evidence_id, self.metadata.name, files=1)
+                if inventory_id is not None:
+                    update_inventory_ingestion_status(
+                        evidence_conn,
+                        inventory_id=inventory_id,
+                        status="error",
+                        notes=str(e),
+                    )
                 # Record file corruption in warnings
                 warning_collector.add_file_corrupt(
                     filename=inventory_path(local_path, output_dir),
@@ -423,6 +462,8 @@ class ChromiumCookiesExtractor(BaseExtractor):
                 records=total_cookies,
                 cookies=total_cookies,
             )
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
             status = "success" if failed_files == 0 else "partial"
             stats.finish_run(evidence_id, self.metadata.name, status=status)
 
@@ -630,9 +671,14 @@ class ChromiumCookiesExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: UnreadParts,
     ) -> tuple:
         """
         Ingest a single cookie database.
+
+        What cannot be read is added to ``unread`` and reported; the rest is
+        stored. Raises ``PartNotRead`` when no cookie could be read of a file
+        of which something was not read (#233).
 
         Args:
             local_path: Path to extracted cookie database
@@ -642,6 +688,7 @@ class ChromiumCookiesExtractor(BaseExtractor):
             run_id: Extraction run ID
             callbacks: Extractor callbacks
             warning_collector: Optional collector for schema warnings
+            unread: Takes what of the file could not be read
 
         Returns:
             (cookie_count, encrypted_count)
@@ -672,45 +719,44 @@ class ChromiumCookiesExtractor(BaseExtractor):
                 except Exception as e:
                     LOGGER.debug("Failed to discover unknown tables: %s", e)
 
-            # Parse cookies with schema warning support
-            for cookie in parse_cookies(
-                conn,
-                warning_collector=warning_collector,
-                source_file=source_path,
-            ):
-                try:
-                    insert_cookie_row(
-                        evidence_conn,
-                        evidence_id=evidence_id,
-                        browser=browser,
-                        name=cookie.name,
-                        domain=cookie.host_key,  # Chromium uses host_key for domain
-                        profile=profile,
-                        value=cookie.value,
-                        path=cookie.path,
-                        creation_utc=cookie.creation_utc_iso,
-                        expires_utc=cookie.expires_utc_iso,
-                        last_access_utc=cookie.last_access_utc_iso,
-                        is_secure=1 if cookie.is_secure else 0,
-                        is_httponly=1 if cookie.is_httponly else 0,
-                        samesite=cookie.samesite,
-                        samesite_raw=cookie.samesite_raw,  # Pass raw value
-                        encrypted=1 if cookie.is_encrypted else 0,
-                        encrypted_value=cookie.encrypted_value,
-                        source_path=source_path,
-                        discovered_by=f"{self.metadata.name}:{self.metadata.version}:{run_id}",
-                        run_id=run_id,
-                        # Partition the database was read from. DPAPI Decrypt
-                        # uses only the keys of this partition (#93).
-                        partition_index=file_info.get("partition_index"),
-                    )
-                    count += 1
-                    if cookie.is_encrypted:
-                        encrypted += 1
-                except sqlite3.Error:
-                    # A write error fails the whole file (the caller takes it back)
-                    raise
-                except Exception as e:
-                    LOGGER.debug("Failed to insert cookie: %s", e)
+            cookies = read_all(
+                parse_cookies(
+                    conn, warning_collector=warning_collector, source_file=source_path, unread=unread
+                ),
+                "cookies", unread,
+            )
+        unread.raise_if_nothing(cookies)
+        unread.report(callbacks, LOGGER)
+
+        for cookie in cookies:
+            insert_cookie_row(
+                evidence_conn,
+                evidence_id=evidence_id,
+                browser=browser,
+                name=cookie.name,
+                domain=cookie.host_key,  # Chromium uses host_key for domain
+                profile=profile,
+                value=cookie.value,
+                path=cookie.path,
+                creation_utc=cookie.creation_utc_iso,
+                expires_utc=cookie.expires_utc_iso,
+                last_access_utc=cookie.last_access_utc_iso,
+                # NULL when the flag could not be read
+                is_secure=None if cookie.is_secure is None else int(cookie.is_secure),
+                is_httponly=None if cookie.is_httponly is None else int(cookie.is_httponly),
+                samesite=cookie.samesite,
+                samesite_raw=cookie.samesite_raw,  # Pass raw value
+                encrypted=1 if cookie.is_encrypted else 0,
+                encrypted_value=cookie.encrypted_value,
+                source_path=source_path,
+                discovered_by=f"{self.metadata.name}:{self.metadata.version}:{run_id}",
+                run_id=run_id,
+                # Partition the database was read from. DPAPI Decrypt
+                # uses only the keys of this partition (#93).
+                partition_index=file_info.get("partition_index"),
+            )
+            count += 1
+            if cookie.is_encrypted:
+                encrypted += 1
 
         return count, encrypted

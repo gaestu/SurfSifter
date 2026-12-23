@@ -122,9 +122,9 @@ def parse_history_visits(conn: sqlite3.Connection) -> Iterator[HistoryVisit]:
         of the two columns. A column that is not there gives None. A table
         in which ``visit_id`` is not the only key column or not an integer
         column is not joined; a warning is logged when the visits have been
-        read. When the query with the join fails and the query without it
-        succeeds, the visits are read without it (both values None) and a
-        warning is logged; when that query fails too, ``PartNotRead``
+        read. When the columns of the table cannot be read, or the query with
+        the join fails and the query without it succeeds, the visits are read
+        without it (both values None) and a warning is logged; when that query fails too, ``PartNotRead``
         is raised and no such warning is logged.
     """
     # A table that is not there or cannot be read is never "no visit" (#208)
@@ -132,7 +132,12 @@ def parse_history_visits(conn: sqlite3.Connection) -> Iterator[HistoryVisit]:
 
     # Chromium added total_foreground_duration to context_annotations after
     # the table, so an older database can have the table without the column
-    annotation_columns = _context_annotation_columns(conn)
+    annotations_error: Optional[Exception] = None
+    try:
+        annotation_columns = _context_annotation_columns(conn)
+    except sqlite3.Error as error:
+        annotation_columns = {}
+        annotations_error = error
     foreground_expr = "NULL"
     page_end_expr = "NULL"
     annotation_join = ""
@@ -171,11 +176,13 @@ def parse_history_visits(conn: sqlite3.Connection) -> Iterator[HistoryVisit]:
                 "the query on visits and urls failed, also without context_annotations: "
                 f"{error_text(second_error)}"
             ) from second_error
+        annotations_error = error
+    if annotations_error is not None:
         LOGGER.warning(
             "Chromium History %s: context_annotations could not be read (%s); "
             "visits read without foreground duration and page end reason",
             _database_file(conn),
-            error,
+            annotations_error,
         )
     if not_keyed_by_visit:
         LOGGER.warning(
@@ -271,13 +278,10 @@ def _context_annotation_columns(conn: sqlite3.Connection) -> Dict[str, Tuple[str
     """Columns of ``context_annotations``: name -> (declared type in upper
     case, "" when none is declared; ``pk`` field, 0: no key column, 1 or
     more: place in the key), both from ``PRAGMA table_info``; empty when the
-    table is not there or its columns cannot be read."""
+    table is not there. Raises ``sqlite3.Error`` when they cannot be read."""
     if not table_exists(conn, "context_annotations"):
         return {}
-    try:
-        rows = conn.execute("PRAGMA table_info(context_annotations)").fetchall()
-    except sqlite3.Error:
-        return {}
+    rows = conn.execute("PRAGMA table_info(context_annotations)").fetchall()
     return {row[1]: (str(row[2] or "").upper(), row[5]) for row in rows}
 
 

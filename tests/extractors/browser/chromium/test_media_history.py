@@ -5,7 +5,10 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
+from extractors._shared.extraction_warnings import ExtractionWarningCollector
+from extractors._shared.unread_parts import UnreadParts
 from extractors.browser.chromium.media_history import MediaHistoryExtractor
 
 
@@ -68,19 +71,19 @@ def _file_entry() -> dict[str, Any]:
     }
 
 
+def _ingest(db_path: Path, run_id: str, evidence_db, evidence_id: int) -> dict[str, int]:
+    return MediaHistoryExtractor()._ingest_media_history_file(
+        db_path, _file_entry(), run_id, evidence_id, evidence_db, db_path.parent,
+        ExtractionWarningCollector("media_history", run_id, evidence_id), MagicMock(),
+        UnreadParts("Media History", db_path, db_path),
+    )
+
+
 def test_parse_playback_table_reads_joined_origin(evidence_db, case_context, tmp_path: Path) -> None:
     db_path = tmp_path / "Media History"
     _create_media_history_db(db_path, include_origin_table=True)
 
-    extractor = MediaHistoryExtractor()
-    counts = extractor._parse_media_history(
-        db_path,
-        _file_entry(),
-        "run-media",
-        case_context.evidence_id,
-        evidence_db,
-        callbacks=None,
-    )
+    counts = _ingest(db_path, "run-media", evidence_db, case_context.evidence_id)
 
     assert counts["playback"] == 1
 
@@ -119,15 +122,7 @@ def test_parse_playback_table_without_origin_table_defaults_origin(
     db_path = tmp_path / "Media History"
     _create_media_history_db(db_path, include_origin_table=False)
 
-    extractor = MediaHistoryExtractor()
-    counts = extractor._parse_media_history(
-        db_path,
-        _file_entry(),
-        "run-media-no-origin",
-        case_context.evidence_id,
-        evidence_db,
-        callbacks=None,
-    )
+    counts = _ingest(db_path, "run-media-no-origin", evidence_db, case_context.evidence_id)
 
     assert counts["playback"] == 1
     row = evidence_db.execute(

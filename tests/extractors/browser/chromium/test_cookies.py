@@ -20,13 +20,13 @@ from datetime import datetime, timezone
 
 import pytest
 
+from extractors._shared.unread_parts import UnreadParts
 from extractors.browser.chromium.cookies import ChromiumCookiesExtractor
 from extractors.browser.chromium._parsers import (
     ChromiumCookie,
     parse_cookies,
     get_cookie_stats,
 )
-from extractors.browser.chromium.cookies._parsers import _resolve_column_names
 from tests.fixtures.file_list_discovery import (
     EWF_PATHS,
     PartitionFS,
@@ -510,6 +510,7 @@ class TestIngestionPartition:
 
         count, encrypted = ChromiumCookiesExtractor()._ingest_file(
             db_path, evidence_db, case_context.evidence_id, file_info, "run-1", mock_callbacks(),
+            unread=UnreadParts("Chromium Cookies", self.SOURCE, db_path),
         )
         evidence_db.commit()
 
@@ -607,87 +608,6 @@ class TestErrorHandling:
 # =============================================================================
 # Test Legacy Schema Support (Chromium <67 / CefSharp)
 # =============================================================================
-
-class TestResolveColumnNames:
-    """Test _resolve_column_names with various schema layouts."""
-
-    def _make_db(self, tmp_path, schema_sql):
-        """Helper to create a cookie db with a given schema."""
-        db_path = tmp_path / "Cookies"
-        conn = sqlite3.connect(db_path)
-        conn.execute(schema_sql)
-        conn.commit()
-        return conn
-
-    def test_modern_schema(self, tmp_path):
-        """Modern schema returns modern names."""
-        conn = self._make_db(tmp_path, """
-            CREATE TABLE cookies (
-                host_key TEXT, name TEXT, value TEXT, path TEXT,
-                creation_utc INTEGER, expires_utc INTEGER, last_access_utc INTEGER,
-                is_secure INTEGER, is_httponly INTEGER, samesite INTEGER,
-                is_persistent INTEGER, has_expires INTEGER, priority INTEGER,
-                encrypted_value BLOB
-            )
-        """)
-        result = _resolve_column_names(conn)
-        conn.close()
-        assert result is not None
-        assert result["is_secure"] == "is_secure"
-        assert result["is_httponly"] == "is_httponly"
-        assert result["is_persistent"] == "is_persistent"
-        assert result["samesite"] == "samesite"
-
-    def test_legacy_schema(self, tmp_path):
-        """Old CefSharp schema maps legacy names correctly."""
-        conn = self._make_db(tmp_path, """
-            CREATE TABLE cookies (
-                host_key TEXT, name TEXT, value TEXT, path TEXT,
-                creation_utc INTEGER, expires_utc INTEGER, last_access_utc INTEGER,
-                secure INTEGER, httponly INTEGER, firstpartyonly INTEGER,
-                persistent INTEGER, has_expires INTEGER, priority INTEGER,
-                encrypted_value BLOB
-            )
-        """)
-        result = _resolve_column_names(conn)
-        conn.close()
-        assert result is not None
-        assert result["is_secure"] == "secure"
-        assert result["is_httponly"] == "httponly"
-        assert result["is_persistent"] == "persistent"
-        assert result["samesite"] == "firstpartyonly"
-
-    def test_no_cookies_table(self, tmp_path):
-        """Returns empty mapping when cookies table is missing."""
-        db_path = tmp_path / "Cookies"
-        conn = sqlite3.connect(db_path)
-        # No table at all — PRAGMA table_info returns nothing
-        result = _resolve_column_names(conn)
-        conn.close()
-        # Even with no matching columns, it returns a dict (not None)
-        assert result is not None
-
-    def test_mixed_columns_prefers_modern(self, tmp_path):
-        """If both modern and legacy names exist, modern wins."""
-        conn = self._make_db(tmp_path, """
-            CREATE TABLE cookies (
-                host_key TEXT, name TEXT, value TEXT, path TEXT,
-                creation_utc INTEGER, expires_utc INTEGER, last_access_utc INTEGER,
-                is_secure INTEGER, secure INTEGER,
-                is_httponly INTEGER, httponly INTEGER,
-                samesite INTEGER, firstpartyonly INTEGER,
-                is_persistent INTEGER, persistent INTEGER,
-                has_expires INTEGER, priority INTEGER,
-                encrypted_value BLOB
-            )
-        """)
-        result = _resolve_column_names(conn)
-        conn.close()
-        assert result["is_secure"] == "is_secure"
-        assert result["is_httponly"] == "is_httponly"
-        assert result["is_persistent"] == "is_persistent"
-        assert result["samesite"] == "samesite"
-
 
 class TestLegacySchemaParsing:
     """Test parse_cookies against old Chromium / CefSharp cookie schemas."""

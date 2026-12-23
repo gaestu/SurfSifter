@@ -30,7 +30,6 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
-from urllib.parse import urlparse
 
 from PySide6.QtWidgets import QWidget
 
@@ -69,8 +68,9 @@ from .._patterns import (
     get_all_browsers,
 )
 from extractors._shared.file_unit import file_unit
-from extractors._shared.unread_parts import PartNotRead, UnreadParts
+from extractors._shared.unread_parts import UnreadParts, read_all
 from .._parsers import (
+    domain_and_scheme,
     parse_downloads,
     get_download_stats,
     extract_profile_from_path,
@@ -813,16 +813,6 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             **read.record(),
         }
 
-    @staticmethod
-    def _domain_and_scheme(url: str) -> tuple[Optional[str], Optional[str]]:
-        """Domain and scheme of a URL; (None, None) for one that is malformed
-        ("http://[x"): the URL is stored all the same."""
-        try:
-            parsed = urlparse(url)
-        except ValueError:
-            return None, None
-        return parsed.netloc or None, parsed.scheme or None
-
     def _ingest_file(
         self,
         local_path: Path,
@@ -884,13 +874,7 @@ class ChromiumDownloadsExtractor(BaseExtractor):
                 except Exception as e:
                     LOGGER.debug("Failed to discover unknown tables: %s", e)
 
-            downloads = []
-            try:
-                for download in parse_downloads(conn, unread=unread):
-                    downloads.append(download)
-            except PartNotRead as error:
-                # What was read before the error is stored
-                unread.add("downloads", error)
+            downloads = read_all(parse_downloads(conn, unread=unread), "downloads", unread)
         unread.raise_if_nothing(downloads)
         unread.report(callbacks, LOGGER)
 
@@ -946,7 +930,7 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             for found_url, context in contexts:
                 if not found_url or found_url.startswith(("javascript:", "data:")):
                     continue
-                domain, scheme = self._domain_and_scheme(found_url)
+                domain, scheme = domain_and_scheme(found_url)
                 url_records.append({
                     "url": found_url,
                     "domain": domain,

@@ -23,23 +23,21 @@ strict and raises ``PartNotRead`` also for a single row, so that no caller
 can miss what was not read.
 
     unread = UnreadParts("Safari History", source_path, local_path)
-    visits = []
-    try:
-        for visit in parse_history_visits(local_path, unread=unread):
-            visits.append(visit)
-    except PartNotRead as error:
-        unread.add("visits", error)
+    visits = read_all(parse_history_visits(local_path, unread=unread), "visits", unread)
     unread.raise_if_nothing(visits)
     unread.report(callbacks, LOGGER)
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import sqlite3
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Collection, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar
+from typing import (
+    Any, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar,
+)
 
 from .log_text import EVIDENCE_TEXT_LIMIT
 from .sqlite_helpers import SQLiteReadError, open_copy_readonly, table_exists
@@ -48,9 +46,11 @@ __all__ = [
     "PartNotRead",
     "RowsNotRead",
     "UnreadParts",
+    "column_list",
     "error_text",
     "has_table",
     "open_copy",
+    "read_all",
     "read_rows",
     "require_tables",
     "table_columns",
@@ -165,6 +165,21 @@ class UnreadParts:
             callbacks.on_log(message, "warning")
 
 
+def read_all(records: Iterable[T], part: str, unread: Optional[UnreadParts]) -> List[T]:
+    """The records of ``part`` as a list. When reading them ends with
+    ``PartNotRead``, that is added to ``unread`` and the records before it
+    are returned; without ``unread`` it is raised."""
+    read: List[T] = []
+    try:
+        for record in records:
+            read.append(record)
+    except PartNotRead as error:
+        if unread is None:
+            raise
+        unread.add(part, error)
+    return read
+
+
 def error_text(error: BaseException) -> str:
     """The text of the SQLite error behind ``error`` (``safe_execute`` puts
     "Query execution failed: " before it)."""
@@ -235,6 +250,35 @@ def table_columns(conn: sqlite3.Connection, table: str) -> Set[str]:
     return {row[0].lower() for row in rows if isinstance(row[0], str)}
 
 
+def column_list(
+    columns: Collection[str],
+    names: Iterable[str],
+    *,
+    of: str = "",
+    older: Optional[Mapping[str, Sequence[str]]] = None,
+) -> str:
+    """
+    The part of a SELECT for columns that not every version of a browser has:
+    one that is not in the file is read as NULL, so that it does not cost the
+    whole table.
+
+    Args:
+        columns: What the table has (``table_columns``)
+        names: The columns to read
+        of: The table or its alias in the query, when it joins tables
+        older: Name -> the names older versions used for it; the row has the
+            value under the name of ``names``
+    """
+    prefix = f"{of}." if of else ""
+    items = []
+    for name in names:
+        found = next(
+            (given for given in (name, *(older or {}).get(name, ())) if given.lower() in columns), None
+        )
+        items.append(f"NULL AS {name}" if found is None else f"{prefix}{found} AS {name}")
+    return ", ".join(items)
+
+
 def read_rows(
     conn: sqlite3.Connection,
     query: str,
@@ -245,6 +289,9 @@ def read_rows(
     order_by: str = "",
     texts: Sequence[str] = (),
     side_texts: Sequence[str] = (),
+    side_numbers: Sequence[str] = (),
+    side_values: Sequence[str] = (),
+    side_blobs: Sequence[str] = (),
     unread: Optional[UnreadParts] = None,
     part: str = "",
     unit: str = "row(s)",
@@ -269,6 +316,10 @@ def read_rows(
             the row one that cannot be used
         side_texts: The same for columns a row can do without: the row is
             kept with None, and the value is counted
+        side_numbers: The same for columns that must hold a number or NULL
+            (times, flags, counts)
+        side_values: The same for columns that hold a text or a number
+        side_blobs: The same for columns that must hold a blob or NULL
         unread: Counts the rows and values that cannot be used, as ``unit``
             of ``part``. Without it one raises ``PartNotRead``.
 
@@ -279,24 +330,34 @@ def read_rows(
         PartNotRead: The query failed, or reading stopped at an error of
             SQLite after some rows
     """
+    side_checks = [
+        (name, check)
+        for names, check in (
+            (side_texts, _not_a_text), (side_numbers, _not_a_number),
+            (side_values, _not_a_value), (side_blobs, _not_a_blob),
+        )
+        for name in names
+    ]
     attempts = [f"{query} ORDER BY {order_by}", query] if order_by else [query]
     failed: Optional[sqlite3.Error] = None
-    # Rows of the sorted read, which the second one gives again
+    # Digests of the rows of the sorted read, which the second one gives again
     seen: Counter = Counter()
     rows_seen = rows_read = 0
     for attempt in attempts:
         again = failed is not None
         try:
             for names, values in _fetched(conn, attempt, params):
-                if again and seen[values] > 0:
-                    seen[values] -= 1
-                    continue
-                if order_by and not again:
-                    seen[values] += 1
+                if order_by:
+                    key = _row_digest(values)
+                    if again and seen[key] > 0:
+                        seen[key] -= 1
+                        continue
+                    if not again:
+                        seen[key] += 1
                 rows_seen += 1
                 row = dict(zip(names, values))
                 try:
-                    unusable = _drop_side_values(row, side_texts, strict=unread is None)
+                    unusable = _drop_side_values(row, side_checks, strict=unread is None)
                     _refuse_values(row, texts)
                     record = convert(row)
                 except Exception as error:
@@ -339,6 +400,12 @@ def _fetched(
         yield names, values
 
 
+def _row_digest(values: Tuple[Any, ...]) -> bytes:
+    """A key for a row. Not the values themselves: a file can be made so that
+    their hashes are all the same, and a dictionary is very slow then."""
+    return hashlib.blake2b(repr(values).encode("utf-8", "surrogatepass"), digest_size=16).digest()
+
+
 class _UndecodedText(bytes):
     """A text value of a database that is not valid UTF-8."""
 
@@ -372,10 +439,36 @@ def _not_a_text(name: str, value: object) -> Optional[Exception]:
     return None
 
 
-def _drop_side_values(row: Dict[str, Any], names: Sequence[str], *, strict: bool) -> List[Exception]:
+def _not_a_number(name: str, value: object) -> Optional[Exception]:
+    """What is wrong with a value that should be a number or NULL."""
+    if value is None or isinstance(value, (int, float)):
+        return None
+    return TypeError(f"{name} is {'bytes' if isinstance(value, bytes) else type(value).__name__}, not a number")
+
+
+def _not_a_value(name: str, value: object) -> Optional[Exception]:
+    """What is wrong with a value that should be a text, a number or NULL."""
+    if isinstance(value, bytes) and not isinstance(value, _UndecodedText):
+        return TypeError(f"{name} is bytes, not a text or a number")
+    return _not_a_text(name, value) if isinstance(value, _UndecodedText) else None
+
+
+def _not_a_blob(name: str, value: object) -> Optional[Exception]:
+    """What is wrong with a value that should be a blob or NULL."""
+    if value is None or type(value) is bytes:
+        return None
+    return TypeError(f"{name} is {'str' if isinstance(value, bytes) else type(value).__name__}, not a blob")
+
+
+def _drop_side_values(
+    row: Dict[str, Any],
+    checks: Sequence[Tuple[str, Callable[[str, object], Optional[Exception]]]],
+    *,
+    strict: bool,
+) -> List[Exception]:
     errors = []
-    for name in names:
-        error = _not_a_text(name, row[name])
+    for name, check in checks:
+        error = check(name, row[name])
         if error is not None:
             if strict:
                 raise error

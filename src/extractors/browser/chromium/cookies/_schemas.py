@@ -102,13 +102,6 @@ LEGACY_COLUMN_ALIASES: Dict[str, List[str]] = {
     "samesite": ["firstpartyonly"],    # Chromium <76
 }
 
-# All legacy names (flat set for schema detection)
-LEGACY_COLUMN_NAMES: Set[str] = {
-    alias
-    for aliases in LEGACY_COLUMN_ALIASES.values()
-    for alias in aliases
-}
-
 
 # =============================================================================
 # SameSite Attribute Mapping

@@ -42,7 +42,7 @@ from ...._shared.sqlite_companions import (
     copy_sqlite_companions,
 )
 from ...._shared.listed_file_read import read_listed_file
-from ...._shared.unread_parts import PartNotRead, UnreadParts
+from ...._shared.unread_parts import UnreadParts, read_all
 from .._discovery import discover_safari_files
 from .._patterns import get_patterns, extract_user_from_path, get_browser_display_name
 from .._parsers import parse_history_visits, get_history_stats, cocoa_to_iso
@@ -397,13 +397,8 @@ class SafariHistoryExtractor(BaseExtractor):
 
             try:
                 unread = UnreadParts("Safari History", source_path, local_path)
-                visits = []
-                try:
-                    for visit in parse_history_visits(local_path, unread=unread):
-                        visits.append(visit)
-                except PartNotRead as error:
-                    # What was read before the error is stored (#233)
-                    unread.add("visits", error)
+                # What was read before an error is stored (#233)
+                visits = read_all(parse_history_visits(local_path, unread=unread), "visits", unread)
                 unread.raise_if_nothing(visits)
                 unread.report(callbacks, LOGGER)
 

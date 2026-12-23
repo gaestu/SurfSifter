@@ -20,12 +20,22 @@ import io
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from extractors._shared.sqlite_helpers import open_copy_readonly
+from extractors._shared.unread_parts import (
+    PartNotRead,
+    UnreadParts,
+    column_list,
+    has_table,
+    read_all,
+    read_rows,
+    require_tables,
+    table_columns,
+)
 from core.logging import get_logger
 
+from .._parsers import domain_and_scheme
 from ._schemas import (
     ICON_TYPES,
     KNOWN_FAVICONS_DB_TABLES,
@@ -261,12 +271,22 @@ def parse_favicons_database(
     extractor_version: str,
     callbacks: Optional["ExtractorCallbacks"] = None,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> Tuple[int, int, List[Dict[str, Any]]]:
     """
     Parse a Chromium Favicons SQLite database.
 
+    What cannot be read is added to ``unread`` and reported, the rest is
+    stored (#233). The URL of a page whose icon has no picture, or whose
+    icon could not be read, is in the ``url_list``; it has no mapping, as
+    there is no icon to point to.
+
     Returns:
         Tuple of (favicon_count, mapping_count, url_list)
+
+    Raises:
+        PartNotRead: Something could not be read and nothing was; without
+            ``unread`` as soon as something cannot be read
     """
     from core.database import insert_favicon_mappings, insert_favicon_with_status
 
@@ -276,207 +296,125 @@ def parse_favicons_database(
 
     source_file = file_info.get("source_path", db_path.name)
 
+    def add_url(url: Optional[str], context: str, timestamp: Optional[str]) -> None:
+        # No deduplication
+        if url:
+            domain, scheme = domain_and_scheme(url)
+            url_list.append({
+                "url": url,
+                "domain": domain,
+                "scheme": scheme,
+                "context": f"{context}:{browser}:{profile}",
+                "timestamp": timestamp,
+            })
+
     try:
         # Read-only: an open that may write would move the -wal into the
         # copy and delete it (#151)
         conn = open_copy_readonly(db_path, callbacks=callbacks)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
+        try:
+            cursor = conn.cursor()
+            discover_unknown_tables(
+                cursor, KNOWN_FAVICONS_DB_TABLES, FAVICON_TABLE_PATTERNS,
+                source_file, warning_collector, "favicons"
+            )
+            for table, known_columns in (
+                ("favicon_bitmaps", KNOWN_FAVICON_BITMAPS_COLUMNS),
+                ("icon_mapping", KNOWN_ICON_MAPPING_COLUMNS),
+            ):
+                discover_unknown_columns(
+                    cursor, table, known_columns, source_file, warning_collector, "favicons"
+                )
+            icons = read_all(_icon_rows(conn, unread), "icons", unread)
+            pages = read_all(_page_rows(conn, unread), "page mappings", unread)
+        finally:
+            conn.close()
+        if unread is not None:
+            unread.raise_if_nothing(icons, pages)
+            unread.report(callbacks, LOGGER)
 
-        # Get table list
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        tables = {row[0] for row in cursor.fetchall()}
-
-        # Discover unknown tables
-        discover_unknown_tables(
-            cursor, KNOWN_FAVICONS_DB_TABLES, FAVICON_TABLE_PATTERNS,
-            source_file, warning_collector, "favicons"
+        # Report unknown icon types
+        track_unknown_icon_types(
+            {icon["icon_type"] for icon in icons if icon["icon_type"] is not None},
+            source_file, warning_collector,
         )
-
-        # Track icon types for warning
-        found_icon_types: Set[int] = set()
 
         # Map icon_id -> favicon DB id
         icon_id_map: Dict[int, int] = {}
 
-        # Parse favicon_bitmaps + favicons tables
-        if "favicon_bitmaps" in tables and "favicons" in tables:
-            # Discover unknown columns
-            discover_unknown_columns(
-                cursor, "favicon_bitmaps", KNOWN_FAVICON_BITMAPS_COLUMNS,
-                source_file, warning_collector, "favicons"
+        # A picture is stored once: the row of an icon with an address goes
+        # before one without. A write error is not caught here; the caller
+        # takes the file back
+        for icon in sorted(icons, key=lambda icon: not icon["icon_url"]):
+            icon_data = icon["image_data"]
+            icon_sha256 = hashlib.sha256(icon_data).hexdigest()
+            icon_md5 = hashlib.md5(icon_data).hexdigest()
+            icon_url = icon["icon_url"] or ""
+            last_updated = webkit_to_iso8601(icon["last_updated"])
+
+            # Write icon to disk
+            ext = detect_image_extension(icon_data)
+            icon_dir = output_dir / "icons" / browser / icon_sha256[:2]
+            icon_dir.mkdir(parents=True, exist_ok=True)
+            icon_path = icon_dir / f"{icon_sha256}.{ext}"
+            icon_path.write_bytes(icon_data)
+
+            # Relative path for storage
+            rel_path = f"chromium_favicons/icons/{browser}/{icon_sha256[:2]}/{icon_sha256}.{ext}"
+
+            # Insert favicon record (no icon_data, only disk path).
+            # A bitmap already stored from this database writes no
+            # row; its pages are mapped to the existing row, but it
+            # is not counted again (#116).
+            favicon_id, inserted = insert_favicon_with_status(
+                evidence_conn, evidence_id,
+                browser=browser,
+                icon_url=icon_url,
+                profile=profile,
+                icon_md5=icon_md5,
+                icon_sha256=icon_sha256,
+                icon_type=icon["icon_type"],
+                width=icon["width"],
+                height=icon["height"],
+                last_updated_utc=last_updated,
+                last_requested_utc=webkit_to_iso8601(icon["last_requested"]),
+                run_id=run_id,
+                source_path=source_file,
+                partition_index=file_info.get("partition_index"),
+                fs_type=file_info.get("fs_type"),
+                logical_path=source_file,
+                forensic_path=source_file,
+                notes=f"Saved to: {rel_path}",
             )
 
-            # Check for optional columns
-            cursor.execute("PRAGMA table_info(favicon_bitmaps)")
-            fb_columns = {row[1] for row in cursor.fetchall()}
-            has_last_requested = "last_requested" in fb_columns
+            if favicon_id:
+                if inserted:
+                    favicon_count += 1
+                if icon["icon_id"] is not None:
+                    icon_id_map[icon["icon_id"]] = favicon_id
 
-            # Build query
-            select_cols = [
-                "fb.id", "fb.icon_id", "fb.last_updated", "fb.image_data",
-                "fb.width", "fb.height", "f.url as icon_url", "f.icon_type"
-            ]
-            if has_last_requested:
-                select_cols.append("fb.last_requested")
-
-            # The rows are read first: a table that cannot be read to its
-            # end keeps the rows read before the error. A write error is
-            # not caught here; the caller takes the file back.
-            bitmap_rows = []
-            try:
-                cursor.execute(f"""
-                    SELECT {', '.join(select_cols)}
-                    FROM favicon_bitmaps fb
-                    JOIN favicons f ON fb.icon_id = f.id
-                    WHERE fb.image_data IS NOT NULL
-                """)
-                for row in cursor:
-                    bitmap_rows.append(row)
-            except Exception as e:
-                LOGGER.debug("Error reading favicon_bitmaps: %s", e)
-                if warning_collector:
-                    warning_collector.add_warning(
-                        warning_type="database_parse_error",
-                        category="database",
-                        severity="error",
-                        artifact_type="favicons",
-                        source_file=source_file,
-                        item_name="favicon_bitmaps",
-                        item_value=str(e),
-                    )
-
-            for row in bitmap_rows:
-                icon_data = row["image_data"]
-                if icon_data is None or len(icon_data) > MAX_ICON_SIZE_BYTES:
-                    continue
-
-                icon_sha256 = hashlib.sha256(icon_data).hexdigest()
-                icon_md5 = hashlib.md5(icon_data).hexdigest()
-
-                last_updated = webkit_to_iso8601(row["last_updated"])
-                last_requested = None
-                if has_last_requested:
-                    last_requested = webkit_to_iso8601(row["last_requested"])
-
-                icon_type = row["icon_type"] if row["icon_type"] else 1
-                found_icon_types.add(icon_type)
-                icon_url = row["icon_url"]
-
-                # Write icon to disk
-                ext = detect_image_extension(icon_data)
-                icon_dir = output_dir / "icons" / browser / icon_sha256[:2]
-                icon_dir.mkdir(parents=True, exist_ok=True)
-                icon_path = icon_dir / f"{icon_sha256}.{ext}"
-                icon_path.write_bytes(icon_data)
-
-                # Relative path for storage
-                rel_path = f"chromium_favicons/icons/{browser}/{icon_sha256[:2]}/{icon_sha256}.{ext}"
-
-                # Insert favicon record (no icon_data, only disk path).
-                # A bitmap already stored from this database writes no
-                # row; its pages are mapped to the existing row, but it
-                # is not counted again (#116).
-                favicon_id, inserted = insert_favicon_with_status(
-                    evidence_conn, evidence_id,
-                    browser=browser,
-                    icon_url=icon_url,
-                    profile=profile,
-                    icon_md5=icon_md5,
-                    icon_sha256=icon_sha256,
-                    icon_type=icon_type,
-                    width=row["width"],
-                    height=row["height"],
-                    last_updated_utc=last_updated,
-                    last_requested_utc=last_requested,
-                    run_id=run_id,
-                    source_path=source_file,
-                    partition_index=file_info.get("partition_index"),
-                    fs_type=file_info.get("fs_type"),
-                    logical_path=source_file,
-                    forensic_path=source_file,
-                    notes=f"Saved to: {rel_path}",
+                # Cross-post to images table
+                _cross_post_favicon_to_images(
+                    evidence_conn, evidence_id, run_id,
+                    icon_data, icon_md5, icon_sha256, icon_url,
+                    browser, profile, file_info, output_dir,
+                    extractor_name, extractor_version,
                 )
+                add_url(icon_url, "favicon_icon", last_updated)
 
-                if favicon_id:
-                    if inserted:
-                        favicon_count += 1
-                    icon_id_map[row["icon_id"]] = favicon_id
-
-                    # Cross-post to images table
-                    _cross_post_favicon_to_images(
-                        evidence_conn, evidence_id, run_id,
-                        icon_data, icon_md5, icon_sha256, icon_url,
-                        browser, profile, file_info, output_dir,
-                        extractor_name, extractor_version,
-                    )
-
-                    # Collect icon URL (no deduplication)
-                    if icon_url:
-                        parsed = urlparse(icon_url)
-                        url_list.append({
-                            "url": icon_url,
-                            "domain": parsed.netloc or None,
-                            "scheme": parsed.scheme or None,
-                            "context": f"favicon_icon:{browser}:{profile}",
-                            "timestamp": last_updated,
-                        })
-
-        # Report unknown icon types
-        track_unknown_icon_types(found_icon_types, source_file, warning_collector)
-
-        # Parse icon_mapping table
-        if "icon_mapping" in tables and icon_id_map:
-            discover_unknown_columns(
-                cursor, "icon_mapping", KNOWN_ICON_MAPPING_COLUMNS,
-                source_file, warning_collector, "favicons"
-            )
-
-            mappings = []
-            try:
-                cursor.execute("SELECT page_url, icon_id FROM icon_mapping")
-
-                for row in cursor:
-                    icon_id = row["icon_id"]
-                    if icon_id in icon_id_map:
-                        page_url = row["page_url"]
-                        mappings.append({
-                            "favicon_id": icon_id_map[icon_id],
-                            "page_url": page_url,
-                            "browser": browser,
-                            "profile": profile,
-                            "run_id": run_id,
-                        })
-                        # Collect page URL (no deduplication)
-                        if page_url:
-                            parsed = urlparse(page_url)
-                            url_list.append({
-                                "url": page_url,
-                                "domain": parsed.netloc or None,
-                                "scheme": parsed.scheme or None,
-                                "context": f"favicon_page:{browser}:{profile}",
-                                "timestamp": None,
-                            })
-
-            except Exception as e:
-                LOGGER.debug("Error reading icon_mapping: %s", e)
-                if warning_collector:
-                    warning_collector.add_warning(
-                        warning_type="database_parse_error",
-                        category="database",
-                        severity="error",
-                        artifact_type="favicons",
-                        source_file=source_file,
-                        item_name="icon_mapping",
-                        item_value=str(e),
-                    )
-
-            # The mappings read before an error are written; a write error
-            # is not caught here (the caller takes the file back)
-            if mappings:
-                mapping_count = insert_favicon_mappings(evidence_conn, evidence_id, mappings)
-
-        conn.close()
+        mappings = []
+        for page_url, icon_id in pages:
+            if icon_id in icon_id_map:
+                mappings.append({
+                    "favicon_id": icon_id_map[icon_id],
+                    "page_url": page_url,
+                    "browser": browser,
+                    "profile": profile,
+                    "run_id": run_id,
+                })
+            add_url(page_url, "favicon_page", None)
+        if mappings:
+            mapping_count = insert_favicon_mappings(evidence_conn, evidence_id, mappings)
 
     except Exception as e:
         LOGGER.error("Failed to parse favicons from %s: %s", db_path, e)
@@ -496,6 +434,64 @@ def parse_favicons_database(
     return favicon_count, mapping_count, url_list
 
 
+def _icon_rows(conn: sqlite3.Connection, unread: Optional[UnreadParts]) -> Iterator[Dict[str, Any]]:
+    """The icons that have a picture. A picture whose icon has no row in
+    ``favicons`` is kept without address and type, and counted."""
+    require_tables(conn, "favicons", "favicon_bitmaps")
+
+    def icon(row: Dict[str, Any]) -> Dict[str, Any]:
+        _check_picture(row["image_data"])
+        if row["icon_id"] is not None and row["favicon_id"] is None:
+            error = ValueError("the table favicons has no row for the icon of a picture")
+            if unread is None:
+                raise error
+            unread.rows("icons", "value(s) of kept row(s)").add(error)
+        # 0 is an icon without a type
+        return {**row, "icon_type": 1 if row["icon_type"] == 0 else row["icon_type"]}
+
+    optional = column_list(table_columns(conn, "favicon_bitmaps"), ("last_requested",), of="fb")
+    yield from read_rows(
+        conn,
+        f"""
+        SELECT fb.icon_id, fb.last_updated, fb.image_data, fb.width, fb.height,
+            f.id AS favicon_id, f.url AS icon_url, f.icon_type, {optional}
+        FROM favicon_bitmaps fb
+        LEFT JOIN favicons f ON fb.icon_id = f.id
+        WHERE fb.image_data IS NOT NULL
+        """,
+        "favicon_bitmaps and favicons",
+        icon,
+        side_texts=("icon_url",),
+        side_numbers=("icon_id", "last_updated", "width", "height", "icon_type", "last_requested"),
+        unread=unread, part="icons",
+    )
+
+
+def _check_picture(data: Any) -> None:
+    """Raise for a picture that is not stored."""
+    if not isinstance(data, bytes):
+        raise TypeError(f"the picture is {type(data).__name__}, not a blob")
+    if len(data) > MAX_ICON_SIZE_BYTES:
+        raise ValueError(f"the picture has {len(data)} bytes, more than {MAX_ICON_SIZE_BYTES}")
+
+
+def _page_rows(
+    conn: sqlite3.Connection, unread: Optional[UnreadParts]
+) -> Iterator[Tuple[str, Optional[int]]]:
+    """Page URL and icon id of the pages with an icon."""
+    require_tables(conn, "icon_mapping")
+    yield from read_rows(
+        conn, "SELECT page_url, icon_id FROM icon_mapping", "icon_mapping", _page_from_row,
+        texts=("page_url",), side_numbers=("icon_id",), unread=unread, part="page mappings",
+    )
+
+
+def _page_from_row(row: Dict[str, Any]) -> Tuple[str, Optional[int]]:
+    if row["page_url"] is None:
+        raise TypeError("page_url is NULL")
+    return row["page_url"], row["icon_id"]
+
+
 # =============================================================================
 # Top Sites Database Parsing
 # =============================================================================
@@ -513,12 +509,21 @@ def parse_top_sites_database(
     extractor_version: str,
     callbacks: Optional["ExtractorCallbacks"] = None,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> Tuple[int, List[Dict[str, Any]]]:
     """
-    Parse a Chromium Top Sites SQLite database.
+    Parse a Chromium Top Sites SQLite database: the table ``top_sites``, in
+    older versions ``thumbnails``.
+
+    What cannot be read is added to ``unread`` and reported, the rest is
+    stored (#233).
 
     Returns:
         Tuple of (count, url_list)
+
+    Raises:
+        PartNotRead: Something could not be read and nothing was; without
+            ``unread`` as soon as something cannot be read
     """
     from core.database import insert_top_sites
 
@@ -531,154 +536,87 @@ def parse_top_sites_database(
         # Read-only: an open that may write would move the -wal into the
         # copy and delete it (#151)
         conn = open_copy_readonly(db_path, callbacks=callbacks)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-
-        # Get table list
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        tables = {row[0] for row in cursor.fetchall()}
-
-        # Discover unknown tables
-        discover_unknown_tables(
-            cursor, KNOWN_TOP_SITES_DB_TABLES, TOP_SITES_TABLE_PATTERNS,
-            source_file, warning_collector, "top_sites"
-        )
-
-        records: List[Dict[str, Any]] = []
-
-        # Parse top_sites table (modern)
-        if "top_sites" in tables:
+        try:
+            cursor = conn.cursor()
+            discover_unknown_tables(
+                cursor, KNOWN_TOP_SITES_DB_TABLES, TOP_SITES_TABLE_PATTERNS,
+                source_file, warning_collector, "top_sites"
+            )
             discover_unknown_columns(
                 cursor, "top_sites", KNOWN_TOP_SITES_TABLE_COLUMNS,
                 source_file, warning_collector, "top_sites"
             )
+            sites = read_all(_top_site_rows(conn, unread), "top sites", unread)
+            # The table of older versions
+            if not sites:
+                discover_unknown_columns(
+                    cursor, "thumbnails", KNOWN_THUMBNAILS_COLUMNS,
+                    source_file, warning_collector, "top_sites"
+                )
+                sites = read_all(_thumbnail_rows(conn, unread), "top sites", unread)
+        finally:
+            conn.close()
+        if unread is not None:
+            unread.raise_if_nothing(sites)
+            unread.report(callbacks, LOGGER)
 
-            cursor.execute("PRAGMA table_info(top_sites)")
-            columns = {row[1] for row in cursor.fetchall()}
+        # A write error is not caught here; the caller takes the file back
+        records: List[Dict[str, Any]] = []
+        for site in sites:
+            record = {
+                "browser": browser,
+                "profile": profile,
+                "url": site["url"],
+                "title": site["title"],
+                "url_rank": site["url_rank"],
+                "run_id": run_id,
+                "source_path": source_file,
+                "partition_index": file_info.get("partition_index"),
+                "fs_type": file_info.get("fs_type"),
+                "logical_path": source_file,
+                "forensic_path": source_file,
+            }
+            if "thumbnail" in site:
+                record["last_forced_time_utc"] = webkit_to_iso8601(site["last_updated"])
+                record["thumbnail_path"] = None
+            thumbnail_data = site.get("thumbnail")
+            if thumbnail_data:
+                thumb_sha256 = hashlib.sha256(thumbnail_data).hexdigest()
+                thumb_md5 = hashlib.md5(thumbnail_data).hexdigest()
+                ext = detect_image_extension(thumbnail_data)
 
-            if "url" in columns:
-                try:
-                    cursor.execute("SELECT url, title, url_rank FROM top_sites")
+                # Write to disk
+                thumb_dir = output_dir / "thumbnails" / browser / thumb_sha256[:2]
+                thumb_dir.mkdir(parents=True, exist_ok=True)
+                thumb_path = thumb_dir / f"{thumb_sha256}.{ext}"
+                thumb_path.write_bytes(thumbnail_data)
 
-                    for row in cursor:
-                        records.append({
-                            "browser": browser,
-                            "profile": profile,
-                            "url": row["url"],
-                            "title": row["title"],
-                            "url_rank": row["url_rank"],
-                            "run_id": run_id,
-                            "source_path": source_file,
-                            "partition_index": file_info.get("partition_index"),
-                            "fs_type": file_info.get("fs_type"),
-                            "logical_path": source_file,
-                            "forensic_path": source_file,
-                        })
+                record["thumbnail_path"] = (
+                    f"chromium_favicons/thumbnails/{browser}/{thumb_sha256[:2]}/{thumb_sha256}.{ext}"
+                )
 
-                except Exception as e:
-                    LOGGER.debug("Error reading top_sites table: %s", e)
-                    if warning_collector:
-                        warning_collector.add_warning(
-                            warning_type="database_parse_error",
-                            category="database",
-                            severity="error",
-                            artifact_type="top_sites",
-                            source_file=source_file,
-                            item_name="top_sites",
-                            item_value=str(e),
-                        )
-
-        # Parse thumbnails table (legacy) - also cross-post to images
-        if "thumbnails" in tables and not records:
-            discover_unknown_columns(
-                cursor, "thumbnails", KNOWN_THUMBNAILS_COLUMNS,
-                source_file, warning_collector, "top_sites"
-            )
-
-            # The rows are read first: a table that cannot be read to its
-            # end keeps the rows read before the error. A write error is
-            # not caught here; the caller takes the file back.
-            thumbnail_rows = []
-            try:
-                cursor.execute("""
-                    SELECT url, title, url_rank, thumbnail, last_updated
-                    FROM thumbnails
-                """)
-                for row in cursor:
-                    thumbnail_rows.append(row)
-            except Exception as e:
-                LOGGER.debug("Error reading thumbnails table: %s", e)
-                if warning_collector:
-                    warning_collector.add_warning(
-                        warning_type="database_parse_error",
-                        category="database",
-                        severity="error",
-                        artifact_type="top_sites",
-                        source_file=source_file,
-                        item_name="thumbnails",
-                        item_value=str(e),
-                    )
-
-            for row in thumbnail_rows:
-                thumbnail_data = row["thumbnail"]
-                thumbnail_path = None
-
-                # Process thumbnail if present
-                if thumbnail_data and len(thumbnail_data) <= MAX_ICON_SIZE_BYTES:
-                    thumb_sha256 = hashlib.sha256(thumbnail_data).hexdigest()
-                    thumb_md5 = hashlib.md5(thumbnail_data).hexdigest()
-                    ext = detect_image_extension(thumbnail_data)
-
-                    # Write to disk
-                    thumb_dir = output_dir / "thumbnails" / browser / thumb_sha256[:2]
-                    thumb_dir.mkdir(parents=True, exist_ok=True)
-                    thumb_path = thumb_dir / f"{thumb_sha256}.{ext}"
-                    thumb_path.write_bytes(thumbnail_data)
-
-                    thumbnail_path = f"chromium_favicons/thumbnails/{browser}/{thumb_sha256[:2]}/{thumb_sha256}.{ext}"
-
-                    # Cross-post thumbnail to images table
-                    _cross_post_thumbnail_to_images(
-                        evidence_conn, evidence_id, run_id,
-                        thumbnail_data, thumb_md5, thumb_sha256,
-                        row["url"], browser, profile, file_info,
-                        output_dir, extractor_name, extractor_version,
-                    )
-
-                last_updated = webkit_to_iso8601(row["last_updated"]) if row["last_updated"] else None
-
-                records.append({
-                    "browser": browser,
-                    "profile": profile,
-                    "url": row["url"],
-                    "title": row["title"],
-                    "url_rank": row["url_rank"],
-                    "thumbnail_path": thumbnail_path,
-                    "last_forced_time_utc": last_updated,
-                    "run_id": run_id,
-                    "source_path": source_file,
-                    "partition_index": file_info.get("partition_index"),
-                    "fs_type": file_info.get("fs_type"),
-                    "logical_path": source_file,
-                    "forensic_path": source_file,
-                })
+                # Cross-post thumbnail to images table
+                _cross_post_thumbnail_to_images(
+                    evidence_conn, evidence_id, run_id,
+                    thumbnail_data, thumb_md5, thumb_sha256,
+                    site["url"], browser, profile, file_info,
+                    output_dir, extractor_name, extractor_version,
+                )
+            records.append(record)
 
         if records:
             count = insert_top_sites(evidence_conn, evidence_id, records)
             # Collect URLs (no deduplication)
-            for rec in records:
-                url = rec.get("url")
-                if url:
-                    parsed = urlparse(url)
+            for record in records:
+                if record["url"]:
+                    domain, scheme = domain_and_scheme(record["url"])
                     url_list.append({
-                        "url": url,
-                        "domain": parsed.netloc or None,
-                        "scheme": parsed.scheme or None,
+                        "url": record["url"],
+                        "domain": domain,
+                        "scheme": scheme,
                         "context": f"top_sites:{browser}:{profile}",
-                        "timestamp": rec.get("last_forced_time_utc"),
+                        "timestamp": record.get("last_forced_time_utc"),
                     })
-
-        conn.close()
 
     except Exception as e:
         LOGGER.error("Failed to parse top sites from %s: %s", db_path, e)
@@ -696,6 +634,53 @@ def parse_top_sites_database(
         raise
 
     return count, url_list
+
+
+def _top_site_rows(conn: sqlite3.Connection, unread: Optional[UnreadParts]) -> Iterator[Dict[str, Any]]:
+    """The rows of ``top_sites`` (database version 4 and later). A file has
+    this table or ``thumbnails`` (components/history/core/browser/
+    top_sites_database.cc)."""
+    if not has_table(conn, "top_sites") and has_table(conn, "thumbnails"):
+        return
+    if not has_table(conn, "top_sites"):
+        raise PartNotRead("the file has no table top_sites and no table thumbnails")
+    yield from read_rows(
+        conn, "SELECT url, title, url_rank FROM top_sites", "top_sites", _site_from_row,
+        texts=("url",), side_texts=("title",), side_numbers=("url_rank",),
+        unread=unread, part="top sites",
+    )
+
+
+def _thumbnail_rows(conn: sqlite3.Connection, unread: Optional[UnreadParts]) -> Iterator[Dict[str, Any]]:
+    """The rows of ``thumbnails``, with the picture of the page; nothing in a
+    file of a later version."""
+    if not has_table(conn, "thumbnails"):
+        return
+
+    def site(row: Dict[str, Any]) -> Dict[str, Any]:
+        _site_from_row(row)
+        if row["thumbnail"] is not None:
+            try:
+                _check_picture(row["thumbnail"])
+            except ValueError as error:
+                if unread is None:
+                    raise
+                unread.rows("top sites", "picture(s)").add(error)
+                row["thumbnail"] = None
+        return row
+
+    yield from read_rows(
+        conn, "SELECT url, title, url_rank, thumbnail, last_updated FROM thumbnails", "thumbnails", site,
+        texts=("url",), side_texts=("title",), side_numbers=("url_rank", "last_updated"),
+        side_blobs=("thumbnail",),
+        unread=unread, part="top sites",
+    )
+
+
+def _site_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    if row["url"] is None:
+        raise TypeError("url is NULL")
+    return row
 
 
 # =============================================================================

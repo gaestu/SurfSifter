@@ -26,18 +26,30 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Iterable, Iterator, Optional, Dict, Any, List, Union
+from typing import Iterable, Iterator, Optional, Dict, Any, List, Tuple, Union
+from urllib.parse import urlparse
 
 from ..._shared.sqlite_helpers import safe_execute, table_exists
 from ..._shared.timestamps import webkit_to_datetime, webkit_to_iso
 from ..._shared.unread_parts import (
     PartNotRead,
     UnreadParts,
+    column_list,
     read_rows,
     require_tables,
     table_columns,
 )
 from ._patterns import EmbeddedRootPaths
+
+
+def domain_and_scheme(url: str) -> Tuple[Optional[str], Optional[str]]:
+    """Domain and scheme of a URL; (None, None) for one that is malformed
+    ("http://[x"): the URL is stored all the same."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None, None
+    return parsed.netloc or None, parsed.scheme or None
 
 
 # ===========================================================================
@@ -532,10 +544,7 @@ def parse_downloads(
         error and ``url_chain_complete`` False.
     """
     require_tables(conn, "downloads")
-    columns = table_columns(conn, "downloads")
-    optional = ",\n            ".join(
-        name if name in columns else f"NULL AS {name}" for name in _OPTIONAL_DOWNLOAD_COLUMNS
-    )
+    optional = column_list(table_columns(conn, "downloads"), _OPTIONAL_DOWNLOAD_COLUMNS)
     query = f"""
         SELECT
             id,

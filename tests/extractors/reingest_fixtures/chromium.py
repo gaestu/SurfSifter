@@ -132,6 +132,10 @@ def autofill(out: Path, mp):
     CREATE TABLE autofill_profiles (guid TEXT NOT NULL, company_name TEXT DEFAULT '', street_address TEXT DEFAULT '',
         city TEXT DEFAULT '', state TEXT DEFAULT '', zipcode TEXT DEFAULT '', country_code TEXT DEFAULT '',
         date_modified INTEGER DEFAULT 0);
+    CREATE TABLE credit_cards (guid VARCHAR PRIMARY KEY, name_on_card VARCHAR, expiration_month INTEGER,
+        expiration_year INTEGER, card_number_encrypted BLOB, date_modified INTEGER NOT NULL DEFAULT 0,
+        origin VARCHAR DEFAULT '', use_count INTEGER NOT NULL DEFAULT 0, use_date INTEGER NOT NULL DEFAULT 0,
+        billing_address_id VARCHAR, nickname VARCHAR);
     CREATE TABLE keywords (id INTEGER PRIMARY KEY, short_name TEXT, keyword TEXT, favicon_url TEXT, url TEXT,
         date_created INTEGER DEFAULT 0, last_modified INTEGER DEFAULT 0);
     INSERT INTO autofill VALUES ('email','t@example.com',13300000000000000,13300000000000000,5);

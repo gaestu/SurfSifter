@@ -4,10 +4,14 @@ Chromium Autofill Parser Modules
 This module contains parser functions for each artifact type extracted from
 Chromium Web Data and Login Data databases. Each parser:
 
-1. Checks if the target table exists
+1. Checks if the target table exists; one that every version of Chromium has
+   and that is not there is a part that could not be read
 2. Discovers unknown columns for schema warnings
 3. Parses records with proper timestamp conversion
-4. Returns parsed records and collected warnings
+4. Returns the parsed records
+
+What could not be read goes to ``unread`` (#233), and the records that were
+read are returned; without ``unread`` a parser raises ``PartNotRead``.
 
 All parsers accept an optional ExtractionWarningCollector to report:
 - Unknown columns in known tables
@@ -20,9 +24,19 @@ Initial implementation with schema warning support
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar, TYPE_CHECKING
 
-from ...._shared.timestamps import webkit_to_datetime, unix_to_datetime
+from ...._shared.timestamps import unix_to_datetime, webkit_to_iso
+from ...._shared.unread_parts import (
+    PartNotRead,
+    UnreadParts,
+    column_list,
+    has_table,
+    read_all,
+    read_rows,
+    require_tables,
+    table_columns,
+)
 from ._schemas import (
     # Token type mapping
     TOKEN_TYPES,
@@ -55,58 +69,122 @@ from core.logging import get_logger
 
 LOGGER = get_logger("extractors.browser.chromium.autofill._parsers")
 
+T = TypeVar("T")
+
 
 # =============================================================================
 # Helper Functions
 # =============================================================================
 
-def table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
-    """Check if a table exists in the database."""
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-        (table_name,)
+def _table_rows(
+    conn: sqlite3.Connection,
+    table: str,
+    convert: Callable[[Dict[str, Any]], T],
+    *,
+    part: str,
+    unread: Optional[UnreadParts],
+    known_columns: Set[str],
+    artifact_type: str,
+    source_file: str,
+    warning_collector: Optional["ExtractionWarningCollector"],
+    needed: Sequence[str] = (),
+    texts: Sequence[str] = (),
+    side_texts: Sequence[str] = (),
+    side_numbers: Sequence[str] = (),
+    side_values: Sequence[str] = (),
+    blobs: Sequence[str] = (),
+    others: Sequence[str] = (),
+) -> Iterator[T]:
+    """
+    The records ``convert`` makes of the rows of ``table``.
+
+    The row holds the columns named here that the table has; one that it does
+    not have (versions of Chromium differ) is no key of the row: a record
+    without the key gets the default of the evidence table, one with None
+    gets NULL (so this is not ``column_list``). ``needed``
+    are columns every version has: without one the query fails. For
+    ``texts``, ``side_texts``, ``side_numbers`` and ``side_values`` see ``read_rows``;
+    ``blobs`` come as bytes, whatever the table declares, and ``others``
+    as they are.
+
+    Raises:
+        PartNotRead: The file has no such table, or it could not be read
+    """
+    require_tables(conn, table)
+    columns = table_columns(conn, table)
+    _warn_unknown_columns(conn, table, known_columns, source_file, artifact_type, warning_collector)
+
+    def there(names: Sequence[str]) -> List[str]:
+        return [name for name in names if name in columns or name in needed]
+
+    selected = [
+        *there([*texts, *side_texts, *side_numbers, *side_values, *others]),
+        *(f"CAST({name} AS BLOB) AS {name}" for name in there(blobs)),
+    ]
+    if not selected:
+        raise PartNotRead(f"the table {table} has none of the columns that are read")
+    yield from read_rows(
+        conn, f"SELECT {', '.join(selected)} FROM {table}", table, convert,
+        texts=there(texts), side_texts=there(side_texts), side_numbers=there(side_numbers),
+        side_values=there(side_values),
+        unread=unread, part=part,
     )
-    return cursor.fetchone() is not None
 
 
-def get_table_columns(conn: sqlite3.Connection, table_name: str) -> Set[str]:
-    """Get column names for a table."""
-    cursor = conn.cursor()
-    cursor.execute(f"PRAGMA table_info('{table_name}')")
-    return {row[1] for row in cursor.fetchall()}
+def _optional_table_rows(
+    conn: sqlite3.Connection, table: str, convert: Callable[[Dict[str, Any]], T], **options: Any
+) -> Iterator[T]:
+    """``_table_rows`` of a table that not every version of the browser has:
+    without it there is nothing to read."""
+    if has_table(conn, table):
+        yield from _table_rows(conn, table, convert, **options)
 
 
-def discover_and_warn_unknown_columns(
+def _warn_unknown_columns(
     conn: sqlite3.Connection,
     table_name: str,
     known_columns: Set[str],
     source_file: str,
     artifact_type: str,
     warning_collector: Optional["ExtractionWarningCollector"],
-) -> Set[str]:
-    """
-    Get table columns and warn about any unknown ones.
+) -> None:
+    """Warn about the columns of a table that are not known."""
+    if not warning_collector:
+        return
+    # Import here to avoid circular imports
+    from extractors._shared.extraction_warnings import discover_unknown_columns
 
-    Returns the set of actual columns in the table.
-    """
-    columns = get_table_columns(conn, table_name)
+    for col_info in discover_unknown_columns(conn, table_name, known_columns):
+        warning_collector.add_unknown_column(
+            table_name=table_name,
+            column_name=col_info["name"],
+            column_type=col_info["type"],
+            source_file=source_file,
+            artifact_type=artifact_type,
+        )
 
-    if warning_collector:
-        # Import here to avoid circular imports
-        from extractors._shared.extraction_warnings import discover_unknown_columns
 
-        unknown = discover_unknown_columns(conn, table_name, known_columns)
-        for col_info in unknown:
-            warning_collector.add_unknown_column(
-                table_name=table_name,
-                column_name=col_info["name"],
-                column_type=col_info["type"],
-                source_file=source_file,
-                artifact_type=artifact_type,
-            )
+def _provenance(
+    browser: str, file_entry: Dict[str, Any], run_id: str, discovered_by: str
+) -> Dict[str, Any]:
+    """Where a record comes from: the same columns in every table."""
+    return {
+        "browser": browser,
+        "profile": file_entry.get("profile"),
+        "run_id": run_id,
+        "source_path": file_entry["logical_path"],
+        "discovered_by": discovered_by,
+        "partition_index": file_entry.get("partition_index"),
+        "fs_type": file_entry.get("fs_type"),
+        "logical_path": file_entry["logical_path"],
+        "forensic_path": file_entry.get("forensic_path"),
+    }
 
-    return columns
+
+def _webkit_times(row: Dict[str, Any], *columns: str) -> Dict[str, Optional[str]]:
+    """``<column>_utc`` for each of the WebKit times the row has; no entry
+    for a time that is 0 or empty."""
+    return {f"{column}_utc": webkit_to_iso(row[column]) for column in columns if row.get(column)}
 
 
 def track_and_warn_unknown_values(
@@ -155,72 +233,29 @@ def parse_autofill_table(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
-    """
-    Parse Chromium autofill table (name-value pairs from web forms).
+    """Parse Chromium autofill table (name-value pairs from web forms); every
+    version has it."""
+    provenance = _provenance(browser, file_entry, run_id, discovered_by)
 
-    Args:
-        conn: SQLite connection to Web Data
-        browser: Browser identifier
-        file_entry: File metadata dict
-        run_id: Extraction run ID
-        discovered_by: Provenance string
-        warning_collector: Optional warning collector for schema discovery
+    def record(row: Dict[str, Any]) -> Dict[str, Any]:
+        if row["name"] is None:
+            raise TypeError("name is NULL")
+        found = {**provenance, "name": row["name"], "value": row["value"]}
+        found.update(_webkit_times(row, "date_created", "date_last_used"))
+        if "count" in row:
+            found["count"] = row["count"]
+        return found
 
-    Returns:
-        List of parsed autofill records
-    """
-    if not table_exists(conn, "autofill"):
-        return []
-
-    source_file = file_entry.get("logical_path", "")
-
-    # Get columns and warn about unknowns
-    columns = discover_and_warn_unknown_columns(
-        conn, "autofill", KNOWN_AUTOFILL_COLUMNS,
-        source_file, "autofill", warning_collector
-    )
-
-    # Build dynamic SELECT
-    select_cols = ["name", "value"]
-    if "date_created" in columns:
-        select_cols.append("date_created")
-    if "date_last_used" in columns:
-        select_cols.append("date_last_used")
-    if "count" in columns:
-        select_cols.append("count")
-
-    cursor = conn.cursor()
-    cursor.execute(f"SELECT {', '.join(select_cols)} FROM autofill")
-
-    records = []
-    for row in cursor:
-        record = {
-            "browser": browser,
-            "profile": file_entry.get("profile"),
-            "name": row["name"],
-            "value": row["value"],
-            "run_id": run_id,
-            "source_path": file_entry["logical_path"],
-            "discovered_by": discovered_by,
-            "partition_index": file_entry.get("partition_index"),
-            "fs_type": file_entry.get("fs_type"),
-            "logical_path": file_entry["logical_path"],
-            "forensic_path": file_entry.get("forensic_path"),
-        }
-
-        if "date_created" in columns and row["date_created"]:
-            dt = webkit_to_datetime(row["date_created"])
-            record["date_created_utc"] = dt.isoformat() if dt else None
-        if "date_last_used" in columns and row["date_last_used"]:
-            dt = webkit_to_datetime(row["date_last_used"])
-            record["date_last_used_utc"] = dt.isoformat() if dt else None
-        if "count" in columns:
-            record["count"] = row["count"]
-
-        records.append(record)
-
-    return records
+    part = "autofill entries"
+    return read_all(_table_rows(
+        conn, "autofill", record, part=part, unread=unread,
+        known_columns=KNOWN_AUTOFILL_COLUMNS, artifact_type="autofill",
+        source_file=file_entry.get("logical_path", ""), warning_collector=warning_collector,
+        needed=("name", "value"),
+        texts=("name",), side_texts=("value",), side_numbers=("date_created", "date_last_used", "count"),
+    ), part, unread)
 
 
 # =============================================================================
@@ -235,67 +270,26 @@ def parse_autofill_profiles_table(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
-    """
-    Parse Chromium autofill_profiles table (legacy address storage).
+    """Parse Chromium autofill_profiles table (legacy address storage); newer
+    versions do not have it."""
+    provenance = _provenance(browser, file_entry, run_id, discovered_by)
+    texts = ("guid", "full_name", "company_name", "street_address", "city", "state", "zipcode", "country_code")
 
-    Args:
-        conn: SQLite connection to Web Data
-        browser: Browser identifier
-        file_entry: File metadata dict
-        run_id: Extraction run ID
-        discovered_by: Provenance string
-        warning_collector: Optional warning collector for schema discovery
+    def record(row: Dict[str, Any]) -> Dict[str, Any]:
+        found = {**provenance, "guid": row.get("guid")}
+        found.update((col, row[col]) for col in (*texts, "use_count") if col in row)
+        found.update(_webkit_times(row, "date_modified", "use_date"))
+        return found
 
-    Returns:
-        List of parsed profile records
-    """
-    if not table_exists(conn, "autofill_profiles"):
-        return []
-
-    source_file = file_entry.get("logical_path", "")
-
-    # Get columns and warn about unknowns
-    columns = discover_and_warn_unknown_columns(
-        conn, "autofill_profiles", KNOWN_AUTOFILL_PROFILES_COLUMNS,
-        source_file, "autofill_profiles", warning_collector
-    )
-
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM autofill_profiles")
-
-    records = []
-    for row in cursor:
-        record = {
-            "browser": browser,
-            "profile": file_entry.get("profile"),
-            "guid": row["guid"] if "guid" in columns else None,
-            "run_id": run_id,
-            "source_path": file_entry["logical_path"],
-            "discovered_by": discovered_by,
-            "partition_index": file_entry.get("partition_index"),
-            "fs_type": file_entry.get("fs_type"),
-            "logical_path": file_entry["logical_path"],
-            "forensic_path": file_entry.get("forensic_path"),
-        }
-
-        # Copy known columns
-        for col in ["full_name", "company_name", "street_address", "city",
-                    "state", "zipcode", "country_code", "use_count"]:
-            if col in columns:
-                record[col] = row[col]
-
-        # Convert timestamps
-        if "date_modified" in columns and row["date_modified"]:
-            dt = webkit_to_datetime(row["date_modified"])
-            record["date_modified_utc"] = dt.isoformat() if dt else None
-        if "use_date" in columns and row["use_date"]:
-            dt = webkit_to_datetime(row["use_date"])
-            record["use_date_utc"] = dt.isoformat() if dt else None
-
-        records.append(record)
-
-    return records
+    part = "address profiles"
+    return read_all(_optional_table_rows(
+        conn, "autofill_profiles", record, part=part, unread=unread,
+        known_columns=KNOWN_AUTOFILL_PROFILES_COLUMNS, artifact_type="autofill_profiles",
+        source_file=file_entry.get("logical_path", ""), warning_collector=warning_collector,
+        side_texts=texts, side_numbers=("use_count", "date_modified", "use_date"),
+    ), part, unread)
 
 
 # =============================================================================
@@ -310,67 +304,27 @@ def parse_credit_cards_table(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
-    """
-    Parse Chromium credit_cards table.
+    """Parse Chromium credit_cards table; every version has it."""
+    provenance = _provenance(browser, file_entry, run_id, discovered_by)
+    texts = ("guid", "name_on_card", "nickname")
+    numbers = ("expiration_month", "expiration_year", "use_count")
 
-    Args:
-        conn: SQLite connection to Web Data
-        browser: Browser identifier
-        file_entry: File metadata dict
-        run_id: Extraction run ID
-        discovered_by: Provenance string
-        warning_collector: Optional warning collector for schema discovery
+    def record(row: Dict[str, Any]) -> Dict[str, Any]:
+        found = {**provenance, "guid": row.get("guid")}
+        found.update((col, row[col]) for col in (*texts, *numbers, "card_number_encrypted") if col in row)
+        found.update(_webkit_times(row, "date_modified", "use_date"))
+        return found
 
-    Returns:
-        List of parsed credit card records
-    """
-    if not table_exists(conn, "credit_cards"):
-        return []
-
-    source_file = file_entry.get("logical_path", "")
-
-    # Get columns and warn about unknowns
-    columns = discover_and_warn_unknown_columns(
-        conn, "credit_cards", KNOWN_CREDIT_CARDS_COLUMNS,
-        source_file, "credit_cards", warning_collector
-    )
-
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM credit_cards")
-
-    records = []
-    for row in cursor:
-        record = {
-            "browser": browser,
-            "profile": file_entry.get("profile"),
-            "guid": row["guid"] if "guid" in columns else None,
-            "run_id": run_id,
-            "source_path": file_entry["logical_path"],
-            "discovered_by": discovered_by,
-            "partition_index": file_entry.get("partition_index"),
-            "fs_type": file_entry.get("fs_type"),
-            "logical_path": file_entry["logical_path"],
-            "forensic_path": file_entry.get("forensic_path"),
-        }
-
-        # Copy known columns
-        for col in ["name_on_card", "expiration_month", "expiration_year",
-                    "card_number_encrypted", "nickname", "use_count"]:
-            if col in columns:
-                record[col] = row[col]
-
-        # Convert timestamps
-        if "date_modified" in columns and row["date_modified"]:
-            dt = webkit_to_datetime(row["date_modified"])
-            record["date_modified_utc"] = dt.isoformat() if dt else None
-        if "use_date" in columns and row["use_date"]:
-            dt = webkit_to_datetime(row["use_date"])
-            record["use_date_utc"] = dt.isoformat() if dt else None
-
-        records.append(record)
-
-    return records
+    part = "credit cards"
+    return read_all(_table_rows(
+        conn, "credit_cards", record, part=part, unread=unread,
+        known_columns=KNOWN_CREDIT_CARDS_COLUMNS, artifact_type="credit_cards",
+        source_file=file_entry.get("logical_path", ""), warning_collector=warning_collector,
+        side_texts=texts, side_numbers=(*numbers, "date_modified", "use_date"),
+        blobs=("card_number_encrypted",),
+    ), part, unread)
 
 
 # =============================================================================
@@ -386,84 +340,33 @@ def parse_iban_table(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
-    """
-    Parse Chromium IBAN table (local_ibans or masked_ibans).
+    """Parse Chromium IBAN table (local_ibans or masked_ibans); not every
+    version has them."""
+    provenance = _provenance(browser, file_entry, run_id, discovered_by)
+    texts = ("guid", "nickname", "value", "prefix", "suffix")
+    numbers = ("instrument_id", "length", "use_count")
 
-    Args:
-        conn: SQLite connection to Web Data
-        table_name: IBAN table name
-        browser: Browser identifier
-        file_entry: File metadata dict
-        run_id: Extraction run ID
-        discovered_by: Provenance string
-        warning_collector: Optional warning collector for schema discovery
+    def record(row: Dict[str, Any]) -> Dict[str, Any]:
+        found = {**provenance, "source_table": table_name}
+        found.update((col, row[col]) for col in (*texts, *numbers) if col in row)
+        if row.get("value_encrypted"):
+            found["value_encrypted"] = row["value_encrypted"]
+        found.update(_webkit_times(row, "use_date", "date_modified"))
+        return found
 
-    Returns:
-        List of parsed IBAN records
-    """
-    if not table_exists(conn, table_name):
-        return []
-
-    source_file = file_entry.get("logical_path", "")
-    known_columns = (
-        KNOWN_LOCAL_IBANS_COLUMNS if table_name == "local_ibans" else KNOWN_MASKED_IBANS_COLUMNS
-    )
-
-    columns = discover_and_warn_unknown_columns(
-        conn, table_name, known_columns, source_file, "autofill_ibans", warning_collector
-    )
-
-    cursor = conn.cursor()
-    cursor.execute(f"SELECT * FROM {table_name}")
-
-    records = []
-    for row in cursor:
-        record = {
-            "browser": browser,
-            "profile": file_entry.get("profile"),
-            "source_table": table_name,
-            "run_id": run_id,
-            "source_path": file_entry["logical_path"],
-            "discovered_by": discovered_by,
-            "partition_index": file_entry.get("partition_index"),
-            "fs_type": file_entry.get("fs_type"),
-            "logical_path": file_entry["logical_path"],
-            "forensic_path": file_entry.get("forensic_path"),
-        }
-
-        # Common identity/display fields (present in one or both tables)
-        for col in [
-            "guid",
-            "instrument_id",
-            "nickname",
-            "value",
-            "prefix",
-            "suffix",
-            "length",
-            "use_count",
-        ]:
-            if col in columns:
-                record[col] = row[col]
-
-        # Encrypted value (local_ibans)
-        if "value_encrypted" in columns and row["value_encrypted"]:
-            record["value_encrypted"] = row["value_encrypted"]
-
-        # Timestamps (WebKit)
-        if "use_date" in columns and row["use_date"]:
-            dt = webkit_to_datetime(row["use_date"])
-            record["use_date_utc"] = dt.isoformat() if dt else None
-        if "date_modified" in columns and row["date_modified"]:
-            dt = webkit_to_datetime(row["date_modified"])
-            record["date_modified_utc"] = dt.isoformat() if dt else None
-
-        records.append(record)
-
-    if records:
-        LOGGER.debug("Parsed %d IBAN records from %s", len(records), table_name)
-
-    return records
+    part = f"IBANs ({table_name})"
+    return read_all(_optional_table_rows(
+        conn, table_name, record, part=part, unread=unread,
+        known_columns=(
+            KNOWN_LOCAL_IBANS_COLUMNS if table_name == "local_ibans" else KNOWN_MASKED_IBANS_COLUMNS
+        ),
+        artifact_type="autofill_ibans",
+        source_file=file_entry.get("logical_path", ""), warning_collector=warning_collector,
+        side_texts=texts, side_numbers=("length", "use_count", "use_date", "date_modified"),
+        blobs=("value_encrypted",), side_values=("instrument_id",),
+    ), part, unread)
 
 
 def parse_iban_tables(
@@ -474,6 +377,7 @@ def parse_iban_tables(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
     """
     Parse all Chromium IBAN tables.
@@ -492,6 +396,7 @@ def parse_iban_tables(
                 run_id,
                 discovered_by,
                 warning_collector=warning_collector,
+                unread=unread,
             )
         )
     return all_records
@@ -509,85 +414,36 @@ def parse_keywords_table(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
-    """
-    Parse Chromium keywords table (search engines).
+    """Parse Chromium keywords table (search engines); every version has it."""
+    provenance = _provenance(browser, file_entry, run_id, discovered_by)
+    texts = ("short_name", "keyword", "url", "favicon_url", "suggest_url")
+    more_texts = ("new_tab_url", "image_url", "search_url_post_params")
 
-    Args:
-        conn: SQLite connection to Web Data
-        browser: Browser identifier
-        file_entry: File metadata dict
-        run_id: Extraction run ID
-        discovered_by: Provenance string
-        warning_collector: Optional warning collector for schema discovery
+    def record(row: Dict[str, Any]) -> Dict[str, Any]:
+        found = {**provenance, **{col: row.get(col) for col in (*texts, "prepopulate_id")}}
+        found.update((col, row[col]) for col in ("usage_count", "is_active", *more_texts) if col in row)
+        found.update(_webkit_times(row, "date_created", "last_modified", "last_visited"))
+        if "suggestions_url_post_params" in row:
+            found["suggest_url_post_params"] = row["suggestions_url_post_params"]
+        return found
 
-    Returns:
-        List of parsed search engine records
-    """
-    if not table_exists(conn, "keywords"):
-        return []
+    part = "search engines"
+    not_read_before = len(unread.reasons) if unread is not None else 0
+    records = read_all(_table_rows(
+        conn, "keywords", record, part=part, unread=unread,
+        known_columns=KNOWN_KEYWORDS_COLUMNS, artifact_type="search_engines",
+        source_file=file_entry.get("logical_path", ""), warning_collector=warning_collector,
+        side_texts=(*texts, *more_texts, "suggestions_url_post_params"),
+        side_numbers=(
+            "prepopulate_id", "usage_count", "is_active", "date_created", "last_modified", "last_visited",
+        ),
+    ), part, unread)
 
-    source_file = file_entry.get("logical_path", "")
-
-    # Get columns and warn about unknowns
-    columns = discover_and_warn_unknown_columns(
-        conn, "keywords", KNOWN_KEYWORDS_COLUMNS,
-        source_file, "search_engines", warning_collector
-    )
-
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM keywords")
-
-    records = []
-    for row in cursor:
-        record = {
-            "browser": browser,
-            "profile": file_entry.get("profile"),
-            "short_name": row["short_name"] if "short_name" in columns else None,
-            "keyword": row["keyword"] if "keyword" in columns else None,
-            "url": row["url"] if "url" in columns else None,
-            "favicon_url": row["favicon_url"] if "favicon_url" in columns else None,
-            "suggest_url": row["suggest_url"] if "suggest_url" in columns else None,
-            "prepopulate_id": row["prepopulate_id"] if "prepopulate_id" in columns else None,
-            "run_id": run_id,
-            "source_path": file_entry["logical_path"],
-            "discovered_by": discovered_by,
-            "partition_index": file_entry.get("partition_index"),
-            "fs_type": file_entry.get("fs_type"),
-            "logical_path": file_entry["logical_path"],
-            "forensic_path": file_entry.get("forensic_path"),
-        }
-
-        # Usage statistics
-        if "usage_count" in columns:
-            record["usage_count"] = row["usage_count"]
-
-        # Timestamps
-        if "date_created" in columns and row["date_created"]:
-            dt = webkit_to_datetime(row["date_created"])
-            record["date_created_utc"] = dt.isoformat() if dt else None
-        if "last_modified" in columns and row["last_modified"]:
-            dt = webkit_to_datetime(row["last_modified"])
-            record["last_modified_utc"] = dt.isoformat() if dt else None
-        if "last_visited" in columns and row["last_visited"]:
-            dt = webkit_to_datetime(row["last_visited"])
-            record["last_visited_utc"] = dt.isoformat() if dt else None
-
-        # Status flags
-        if "is_active" in columns:
-            record["is_active"] = row["is_active"]
-
-        # Additional URL templates
-        for col in ["new_tab_url", "image_url", "search_url_post_params"]:
-            if col in columns:
-                record[col] = row[col]
-        if "suggestions_url_post_params" in columns:
-            record["suggest_url_post_params"] = row["suggestions_url_post_params"]
-
-        records.append(record)
-
-    # Mark likely default based on usage (heuristic)
-    if records:
+    # Mark likely default based on usage (heuristic); not when something of
+    # the table was not read: it can be the most used one or its count
+    if records and (unread is None or len(unread.reasons) == not_read_before):
         max_usage = max((r.get("usage_count") or 0) for r in records)
         for r in records:
             if (r.get("usage_count") or 0) == max_usage and max_usage > 0:
@@ -603,50 +459,35 @@ def parse_keywords_table(
 def _load_parent_table_metadata(
     conn: sqlite3.Connection,
     parent_table: str,
+    unread: Optional[UnreadParts],
 ) -> Dict[str, Dict[str, Any]]:
     """
     Load parent-table usage metadata keyed by guid.
 
     Returns:
-        Dict[guid, {"parent_use_count", "parent_use_date_utc", "parent_date_modified_utc"}]
+        Dict[guid, {"parent_use_count", "parent_use_date_utc", "parent_date_modified_utc"}];
+        empty when the version has no such table
     """
-    if not table_exists(conn, parent_table):
-        return {}
+    part = f"use of the addresses ({parent_table})"
 
-    parent_columns = get_table_columns(conn, parent_table)
-    if "guid" not in parent_columns:
-        return {}
+    def rows() -> Iterator[Tuple[str, Dict[str, Any]]]:
+        if not has_table(conn, parent_table):
+            return
+        columns = table_columns(conn, parent_table)
+        if "guid" not in columns:
+            return
+        numbers = ("use_count", "use_date", "date_modified")
+        yield from read_rows(
+            conn, f"SELECT guid, {column_list(columns, numbers)} FROM {parent_table}", parent_table,
+            _parent_metadata, texts=("guid",), side_numbers=numbers, unread=unread, part=part,
+        )
 
-    select_cols = ["guid"]
-    if "use_count" in parent_columns:
-        select_cols.append("use_count")
-    if "use_date" in parent_columns:
-        select_cols.append("use_date")
-    if "date_modified" in parent_columns:
-        select_cols.append("date_modified")
+    return {guid: metadata for guid, metadata in read_all(rows(), part, unread) if guid}
 
-    cursor = conn.cursor()
-    cursor.execute(f"SELECT {', '.join(select_cols)} FROM {parent_table}")
 
-    metadata: Dict[str, Dict[str, Any]] = {}
-    for row in cursor:
-        guid = row["guid"] if "guid" in row.keys() else None
-        if not guid:
-            continue
-
-        parent_info: Dict[str, Any] = {}
-        if "use_count" in row.keys():
-            parent_info["parent_use_count"] = row["use_count"]
-        if "use_date" in row.keys() and row["use_date"]:
-            dt = webkit_to_datetime(row["use_date"])
-            parent_info["parent_use_date_utc"] = dt.isoformat() if dt else None
-        if "date_modified" in row.keys() and row["date_modified"]:
-            dt = webkit_to_datetime(row["date_modified"])
-            parent_info["parent_date_modified_utc"] = dt.isoformat() if dt else None
-
-        metadata[guid] = parent_info
-
-    return metadata
+def _parent_metadata(row: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    metadata = {f"parent_{name}": value for name, value in _webkit_times(row, "use_date", "date_modified").items()}
+    return row["guid"], {**metadata, "parent_use_count": row["use_count"]}
 
 
 def parse_token_table(
@@ -659,70 +500,53 @@ def parse_token_table(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Parse a token-based address table (e.g., address_type_tokens).
+    Parse a token-based address table (e.g., address_type_tokens); not every
+    version has it.
 
-    Args:
-        conn: SQLite connection to Web Data
-        parent_table: Parent table name (for reference)
-        token_table: Token table to parse
-        browser: Browser identifier
-        file_entry: File metadata dict
-        run_id: Extraction run ID
-        discovered_by: Provenance string
-        warning_collector: Optional warning collector for schema discovery
-
-    Returns:
-        List of parsed token records
+    A token whose parent row could not be read is kept without the use count
+    and the times of the address.
     """
-    if not table_exists(conn, token_table):
-        return []
-
     source_file = file_entry.get("logical_path", "")
-
-    # Get columns and warn about unknowns
-    columns = discover_and_warn_unknown_columns(
-        conn, token_table, KNOWN_TOKEN_TABLE_COLUMNS,
-        source_file, "autofill_profile_tokens", warning_collector
-    )
-    parent_metadata = _load_parent_table_metadata(conn, parent_table)
-
-    cursor = conn.cursor()
-    cursor.execute(f"SELECT * FROM {token_table}")
-
-    records = []
     found_token_types: Set[int] = set()
 
-    for row in cursor:
-        guid = row["guid"] if "guid" in columns else None
-        token_type = row["type"] if "type" in columns else 0
-        token_value = row["value"] if "value" in columns else None
-
+    def record(row: Dict[str, Any]) -> Dict[str, Any]:
+        guid = row.get("guid")
         if not guid:
-            continue
-
+            raise ValueError("guid is empty")
+        token_type = row.get("type", 0)
+        if not isinstance(token_type, int):
+            raise TypeError(f"type is {type(token_type).__name__}, not an integer")
         found_token_types.add(token_type)
-
-        record = {
+        return {
             "browser": browser,
             "profile": file_entry.get("profile"),
             "guid": guid,
             "token_type": token_type,
             "token_type_name": get_token_type_name(token_type),
-            "token_value": token_value,
+            "token_value": row.get("value"),
             "source_table": token_table,
             "parent_table": parent_table,
             "run_id": run_id,
             "source_path": file_entry["logical_path"],
             "discovered_by": discovered_by,
         }
-        parent_info = parent_metadata.get(guid, {})
-        record["parent_use_count"] = parent_info.get("parent_use_count")
-        record["parent_use_date_utc"] = parent_info.get("parent_use_date_utc")
-        record["parent_date_modified_utc"] = parent_info.get("parent_date_modified_utc")
 
-        records.append(record)
+    part = f"address details ({token_table})"
+    records = read_all(_optional_table_rows(
+        conn, token_table, record, part=part, unread=unread,
+        known_columns=KNOWN_TOKEN_TABLE_COLUMNS, artifact_type="autofill_profile_tokens",
+        source_file=source_file, warning_collector=warning_collector,
+        texts=("guid",), side_texts=("value",), others=("type",),
+    ), part, unread)
+    if records:
+        parents = _load_parent_table_metadata(conn, parent_table, unread)
+        for found in records:
+            parent = parents.get(found["guid"], {})
+            for name in ("parent_use_count", "parent_use_date_utc", "parent_date_modified_utc"):
+                found[name] = parent.get(name)
 
     # Track unknown token types
     track_and_warn_unknown_values(
@@ -730,9 +554,6 @@ def parse_token_table(
         source_file, "autofill_profile_tokens", warning_collector,
         table_name=token_table,
     )
-
-    if records:
-        LOGGER.debug("Parsed %d tokens from %s", len(records), token_table)
 
     return records
 
@@ -745,19 +566,12 @@ def parse_all_token_tables(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
     """
     Parse all token-based address tables for a browser.
 
     Iterates over ADDRESS_TOKEN_TABLES and parses each applicable one.
-
-    Args:
-        conn: SQLite connection to Web Data
-        browser: Browser identifier
-        file_entry: File metadata dict
-        run_id: Extraction run ID
-        discovered_by: Provenance string
-        warning_collector: Optional warning collector for schema discovery
 
     Returns:
         Combined list of token records from all tables
@@ -773,6 +587,7 @@ def parse_all_token_tables(
             conn, parent_table, token_table,
             browser, file_entry, run_id, discovered_by,
             warning_collector=warning_collector,
+            unread=unread,
         )
         all_records.extend(records)
 
@@ -791,104 +606,63 @@ def parse_logins_table(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Parse Chromium logins table (saved credentials).
+    Parse Chromium logins table (saved credentials); every version has it.
 
     Also loads related security metadata from insecure_credentials,
     breached, and password_notes tables.
-
-    Args:
-        conn: SQLite connection to Login Data
-        browser: Browser identifier
-        file_entry: File metadata dict
-        run_id: Extraction run ID
-        discovered_by: Provenance string
-        warning_collector: Optional warning collector for schema discovery
-
-    Returns:
-        List of parsed credential records
     """
-    if not table_exists(conn, "logins"):
-        return []
-
-    source_file = file_entry.get("logical_path", "")
-
-    # Get columns and warn about unknowns
-    columns = discover_and_warn_unknown_columns(
-        conn, "logins", KNOWN_LOGINS_COLUMNS,
-        source_file, "credentials", warning_collector
-    )
+    provenance = _provenance(browser, file_entry, run_id, discovered_by)
+    texts = ("action_url", "username_element", "username_value", "password_element", "signon_realm")
 
     # Load security metadata from related tables
     insecure_urls = _load_insecure_credentials(conn)
     breached_urls = _load_breached_credentials(conn)
     password_notes = _load_password_notes(conn)
 
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM logins")
-
-    records = []
-    for row in cursor:
-        origin_url = row["origin_url"] if "origin_url" in columns else ""
-        signon_realm = row["signon_realm"] if "signon_realm" in columns else None
-
-        record = {
-            "browser": browser,
-            "profile": file_entry.get("profile"),
-            "origin_url": origin_url,
-            "action_url": row["action_url"] if "action_url" in columns else None,
-            "username_element": row["username_element"] if "username_element" in columns else None,
-            "username_value": row["username_value"] if "username_value" in columns else None,
-            "password_element": row["password_element"] if "password_element" in columns else None,
-            "signon_realm": signon_realm,
-            "run_id": run_id,
-            "source_path": file_entry["logical_path"],
-            "discovered_by": discovered_by,
-            "partition_index": file_entry.get("partition_index"),
-            "fs_type": file_entry.get("fs_type"),
-            "logical_path": file_entry["logical_path"],
-            "forensic_path": file_entry.get("forensic_path"),
-        }
+    def record(row: Dict[str, Any]) -> Dict[str, Any]:
+        origin_url = row["origin_url"]
+        if origin_url is None:
+            raise TypeError("origin_url is NULL")
+        found = {**provenance, "origin_url": origin_url, **{col: row.get(col) for col in texts}}
 
         # Encrypted password
-        if "password_value" in columns and row["password_value"]:
-            record["password_value_encrypted"] = row["password_value"]
+        if row.get("password_value"):
+            found["password_value_encrypted"] = row["password_value"]
 
-        # Timestamps
-        if "date_created" in columns and row["date_created"]:
-            dt = webkit_to_datetime(row["date_created"])
-            record["date_created_utc"] = dt.isoformat() if dt else None
-        if "date_last_used" in columns and row["date_last_used"]:
-            dt = webkit_to_datetime(row["date_last_used"])
-            record["date_last_used_utc"] = dt.isoformat() if dt else None
-        if "date_password_modified" in columns and row["date_password_modified"]:
-            dt = webkit_to_datetime(row["date_password_modified"])
-            record["date_password_modified_utc"] = dt.isoformat() if dt else None
-
-        # Usage/metadata
-        if "times_used" in columns:
-            record["times_used"] = row["times_used"]
-        if "blacklisted_by_user" in columns:
-            record["blacklisted_by_user"] = row["blacklisted_by_user"]
+        found.update(_webkit_times(row, "date_created", "date_last_used", "date_password_modified"))
+        found.update((col, row[col]) for col in ("times_used", "blacklisted_by_user") if col in row)
 
         # Security metadata
-        record["is_insecure"] = 1 if signon_realm in insecure_urls or origin_url in insecure_urls else 0
-        record["is_breached"] = 1 if signon_realm in breached_urls or origin_url in breached_urls else 0
+        signon_realm = row.get("signon_realm")
+        found["is_insecure"] = 1 if signon_realm in insecure_urls or origin_url in insecure_urls else 0
+        found["is_breached"] = 1 if signon_realm in breached_urls or origin_url in breached_urls else 0
         if signon_realm in password_notes:
-            record["password_notes"] = password_notes[signon_realm]
+            found["password_notes"] = password_notes[signon_realm]
         elif origin_url in password_notes:
-            record["password_notes"] = password_notes[origin_url]
+            found["password_notes"] = password_notes[origin_url]
+        return found
 
-        records.append(record)
-
-    return records
+    part = "logins"
+    return read_all(_table_rows(
+        conn, "logins", record, part=part, unread=unread,
+        known_columns=KNOWN_LOGINS_COLUMNS, artifact_type="credentials",
+        source_file=file_entry.get("logical_path", ""), warning_collector=warning_collector,
+        needed=("origin_url",),
+        texts=("origin_url",), side_texts=texts,
+        side_numbers=(
+            "date_created", "date_last_used", "date_password_modified", "times_used", "blacklisted_by_user",
+        ),
+        blobs=("password_value",),
+    ), part, unread)
 
 
 def _load_insecure_credentials(conn: sqlite3.Connection) -> Set[str]:
     """Load URLs flagged as insecure from insecure_credentials table."""
     try:
-        if not table_exists(conn, "insecure_credentials"):
+        if not has_table(conn, "insecure_credentials"):
             return set()
 
         cursor = conn.cursor()
@@ -902,7 +676,7 @@ def _load_insecure_credentials(conn: sqlite3.Connection) -> Set[str]:
 def _load_breached_credentials(conn: sqlite3.Connection) -> Set[str]:
     """Load URLs from breached table (known in data breaches)."""
     try:
-        if not table_exists(conn, "breached"):
+        if not has_table(conn, "breached"):
             return set()
 
         cursor = conn.cursor()
@@ -916,7 +690,7 @@ def _load_breached_credentials(conn: sqlite3.Connection) -> Set[str]:
 def _load_password_notes(conn: sqlite3.Connection) -> Dict[str, str]:
     """Load password notes from password_notes table."""
     try:
-        if not table_exists(conn, "password_notes"):
+        if not has_table(conn, "password_notes"):
             return {}
 
         cursor = conn.cursor()
@@ -939,122 +713,67 @@ def parse_edge_autofill_field_values(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Parse Edge-specific autofill_edge_field_values table.
+    Parse Edge-specific autofill_edge_field_values table; not every version
+    has it.
 
     Edge uses this table instead of/alongside the standard autofill table.
-    JOINs with autofill_edge_field_client_info for field name resolution.
-
-    Args:
-        conn: SQLite connection to Web Data
-        browser: Browser identifier
-        file_entry: File metadata dict
-        run_id: Extraction run ID
-        discovered_by: Provenance string
-        warning_collector: Optional warning collector for schema discovery
-
-    Returns:
-        List of parsed autofill records
+    The name of a field comes from autofill_edge_field_client_info; without
+    it the field has its field_id as name.
     """
-    if not table_exists(conn, "autofill_edge_field_values"):
-        return []
-
     source_file = file_entry.get("logical_path", "")
+    provenance = _provenance(browser, file_entry, run_id, discovered_by)
 
-    # Get columns and warn about unknowns for main table
-    discover_and_warn_unknown_columns(
-        conn, "autofill_edge_field_values", KNOWN_EDGE_AUTOFILL_FIELD_VALUES_COLUMNS,
-        source_file, "autofill", warning_collector
-    )
+    def record(row: Dict[str, Any]) -> Dict[str, Any]:
+        field_id = row["field_id"] or None
+        found = {
+            **provenance,
+            "name": field_id or "unknown",
+            "value": row["value"],
+            "field_id_hash": field_id,
+        }
+        # Edge uses Unix timestamps (seconds), NOT WebKit timestamps
+        for column in ("date_created", "date_last_used"):
+            if row.get(column):
+                dt = unix_to_datetime(row[column])
+                found[f"{column}_utc"] = dt.isoformat() if dt else None
+        if row.get("count") is not None:
+            found["count"] = row["count"]
+        return found
 
-    # Check if field_client_info table exists (for field name resolution)
-    has_client_info = table_exists(conn, "autofill_edge_field_client_info")
+    part = "autofill entries of Edge"
+    options: Dict[str, Any] = {
+        "unread": unread, "artifact_type": "autofill",
+        "source_file": source_file, "warning_collector": warning_collector,
+    }
+    records = read_all(_optional_table_rows(
+        conn, "autofill_edge_field_values", record, part=part,
+        known_columns=KNOWN_EDGE_AUTOFILL_FIELD_VALUES_COLUMNS, needed=("field_id", "value"),
+        side_texts=("field_id", "value"), side_numbers=("date_created", "date_last_used", "count"),
+        **options,
+    ), part, unread)
+    part = "field names of Edge"
+    names: Dict[str, Tuple[Optional[str], Optional[str]]] = dict(read_all(_optional_table_rows(
+        conn, "autofill_edge_field_client_info",
+        lambda row: (row["field_id"], (row["label"] or None, row["domain_value"] or None)), part=part,
+        known_columns=KNOWN_EDGE_FIELD_CLIENT_INFO_COLUMNS, needed=("field_id", "label", "domain_value"),
+        texts=("field_id",), side_texts=("label", "domain_value"),
+        **options,
+    ), part, unread))
 
-    if has_client_info:
-        # Warn about unknown columns in client info table too
-        discover_and_warn_unknown_columns(
-            conn, "autofill_edge_field_client_info", KNOWN_EDGE_FIELD_CLIENT_INFO_COLUMNS,
-            source_file, "autofill", warning_collector
-        )
-
-        query = """
-            SELECT
-                fv.field_id,
-                fv.value,
-                fv.count,
-                fv.date_created,
-                fv.date_last_used,
-                ci.label,
-                ci.domain_value
-            FROM autofill_edge_field_values fv
-            LEFT JOIN autofill_edge_field_client_info ci
-                ON fv.field_id = ci.field_id
-        """
-        LOGGER.debug("Using JOIN with autofill_edge_field_client_info for field name resolution")
-    else:
-        query = "SELECT * FROM autofill_edge_field_values"
-        LOGGER.debug("autofill_edge_field_client_info not found, using raw field_id")
-
-    cursor = conn.cursor()
-    cursor.execute(query)
-
-    records = []
-    for row in cursor:
-        field_id = str(row["field_id"]) if row["field_id"] else None
-
-        # Get human-readable label if available from JOIN
-        if has_client_info:
-            label = row["label"] if row["label"] else None
-            domain = row["domain_value"] if row["domain_value"] else None
-        else:
-            label = None
-            domain = None
-
-        # Use label as name if available, otherwise fall back to field_id hash
-        display_name = label or field_id or "unknown"
-
+    for found in records:
+        field_id = found["field_id_hash"]
+        label, domain = names.get(field_id, (None, None)) if field_id else (None, None)
         # Build notes with source info and domain context
         notes_parts = ["source:autofill_edge_field_values"]
         if domain:
             notes_parts.append(f"domain:{domain}")
-        if field_id and label:
+        if label:
+            found["name"] = label
             notes_parts.append(f"field_id_hash:{field_id}")
-
-        record = {
-            "browser": browser,
-            "profile": file_entry.get("profile"),
-            "name": display_name,
-            "value": row["value"] if row["value"] is not None else None,
-            "field_id_hash": field_id,
-            "run_id": run_id,
-            "source_path": file_entry["logical_path"],
-            "discovered_by": discovered_by,
-            "partition_index": file_entry.get("partition_index"),
-            "fs_type": file_entry.get("fs_type"),
-            "logical_path": file_entry["logical_path"],
-            "forensic_path": file_entry.get("forensic_path"),
-            "notes": "; ".join(notes_parts),
-        }
-
-        # Edge uses Unix timestamps (seconds), NOT WebKit timestamps
-        if row["date_created"]:
-            dt = unix_to_datetime(row["date_created"])
-            record["date_created_utc"] = dt.isoformat() if dt else None
-        if row["date_last_used"]:
-            dt = unix_to_datetime(row["date_last_used"])
-            record["date_last_used_utc"] = dt.isoformat() if dt else None
-        if row["count"] is not None:
-            record["count"] = row["count"]
-
-        records.append(record)
-
-    if records:
-        resolved_count = sum(1 for r in records if r["name"] != r.get("field_id_hash"))
-        LOGGER.debug(
-            "Parsed %d Edge autofill_edge_field_values entries (%d with resolved field names)",
-            len(records), resolved_count
-        )
+        found["notes"] = "; ".join(notes_parts)
 
     return records
 
@@ -1067,42 +786,22 @@ def parse_edge_autofill_block_list(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Parse Edge-specific autofill_edge_block_list table.
+    Parse Edge-specific autofill_edge_block_list table; not every version has
+    it.
 
     This table contains sites/domains where the user has disabled autofill.
-
-    Args:
-        conn: SQLite connection to Web Data
-        browser: Browser identifier
-        file_entry: File metadata dict
-        run_id: Extraction run ID
-        discovered_by: Provenance string
-        warning_collector: Optional warning collector for schema discovery
-
-    Returns:
-        List of parsed block list records
     """
-    if not table_exists(conn, "autofill_edge_block_list"):
-        return []
-
     source_file = file_entry.get("logical_path", "")
-
-    # Get columns and warn about unknowns
-    discover_and_warn_unknown_columns(
-        conn, "autofill_edge_block_list", KNOWN_EDGE_AUTOFILL_BLOCK_LIST_COLUMNS,
-        source_file, "autofill_block_list", warning_collector
-    )
-
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM autofill_edge_block_list")
-
-    records = []
+    provenance = _provenance(browser, file_entry, run_id, discovered_by)
+    texts = ("guid", "block_value", "meta_data", "device_model")
     found_block_value_types: Set[int] = set()
     found_attribute_flags: Set[int] = set()
+    part = "block list of Edge"
 
-    for row in cursor:
+    def record(row: Dict[str, Any]) -> Dict[str, Any]:
         block_value_type = row["block_value_type"]
         attribute_flag = row["attribute_flag"]
 
@@ -1115,15 +814,17 @@ def parse_edge_autofill_block_list(
         # Parse date_created - Edge uses Unix timestamp string or integer
         date_created = row["date_created"]
         date_created_utc = None
-        if date_created:
-            try:
-                if isinstance(date_created, str) and date_created.isdigit():
-                    date_created = int(date_created)
-                if isinstance(date_created, (int, float)):
-                    dt = unix_to_datetime(date_created)
-                    date_created_utc = dt.isoformat() if dt else None
-            except (ValueError, TypeError):
-                date_created_utc = str(date_created)
+        if isinstance(date_created, str) and date_created:
+            if date_created.isascii() and date_created.isdigit() and len(date_created) <= 20:
+                date_created = int(date_created)
+            else:
+                error = ValueError("date_created is a text and not a time")
+                if unread is None:
+                    raise error
+                unread.rows(part, "value(s) of kept row(s)").add(error)
+        if date_created and isinstance(date_created, (int, float)):
+            dt = unix_to_datetime(date_created)
+            date_created_utc = dt.isoformat() if dt else None
 
         # Parse date_modified - integer timestamp
         date_modified = row["date_modified"]
@@ -1132,29 +833,26 @@ def parse_edge_autofill_block_list(
             dt = unix_to_datetime(date_modified)
             date_modified_utc = dt.isoformat() if dt else None
 
-        record = {
-            "browser": browser,
-            "profile": file_entry.get("profile"),
-            "guid": row["guid"],
-            "block_value": row["block_value"],
+        return {
+            **provenance,
+            **{col: row[col] for col in texts},
             "block_value_type": block_value_type,
             "block_value_type_name": get_block_value_type_name(block_value_type) if block_value_type is not None else None,
             "attribute_flag": attribute_flag,
             "attribute_flag_name": get_attribute_flag_name(attribute_flag) if attribute_flag is not None else None,
-            "meta_data": row["meta_data"],
-            "device_model": row["device_model"],
             "date_created_utc": date_created_utc,
             "date_modified_utc": date_modified_utc,
-            "run_id": run_id,
-            "source_path": file_entry["logical_path"],
-            "discovered_by": discovered_by,
-            "partition_index": file_entry.get("partition_index"),
-            "fs_type": file_entry.get("fs_type"),
-            "logical_path": file_entry["logical_path"],
-            "forensic_path": file_entry.get("forensic_path"),
             "notes": "source:autofill_edge_block_list",
         }
-        records.append(record)
+
+    numbers = ("block_value_type", "attribute_flag", "date_modified")
+    records = read_all(_optional_table_rows(
+        conn, "autofill_edge_block_list", record, part=part, unread=unread,
+        known_columns=KNOWN_EDGE_AUTOFILL_BLOCK_LIST_COLUMNS, artifact_type="autofill_block_list",
+        source_file=source_file, warning_collector=warning_collector,
+        needed=(*texts, *numbers, "date_created"),
+        side_texts=texts, side_numbers=numbers, side_values=("date_created",),
+    ), part, unread)
 
     # Track unknown enum values
     track_and_warn_unknown_values(
@@ -1167,8 +865,5 @@ def parse_edge_autofill_block_list(
         source_file, "autofill_block_list", warning_collector,
         table_name="autofill_edge_block_list",
     )
-
-    if records:
-        LOGGER.debug("Parsed %d Edge autofill_edge_block_list entries", len(records))
 
     return records

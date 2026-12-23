@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- **Chromium cookies, autofill data, saved logins, icons, top sites and media history that cannot be read in full are reported, and what can be read is stored** (#233, second step, first part). It is the rule of the first step (below), now also for **Chromium Cookies, Chromium Autofill, Chromium Favicons & Top Sites and Media History**: a warning in `processing.log` and in the run log, the status `partial` and the reason in the Browser Inventory row of the file, and an ingestion that ends `partial`; an error when nothing of a file could be read.
+  - The tables of a file no longer depend on each other. In **Chromium Autofill**, a damaged table costs only its own rows. In **Media History**, a damaged list of origins no longer costs the playback. In **Chromium Favicons**, the addresses of the pages are kept when the icons cannot be read.
+  - One row that cannot be used is left out and counted. A value that a row can do without is stored empty and counted: a cookie whose Secure flag cannot be read is kept without it, for example.
+  - **A Cookies file of an older Chromium or of an embedded browser gave no cookie** when it lacks one of the columns `is_persistent`, `has_expires`, `priority` or `samesite` (under its current or older name). Only `processing.log` said so. Its cookies are read now: run **Ingest Results** of Chromium Cookies again.
+  - An icon or a picture of a page over 1 MB is still not stored; now it is counted, so the file is `partial`.
+  - The address of a page whose icon has no picture is now in the URL list too. Before, it was left out. An icon picture that belongs to no icon entry of the file was dropped without a word; it is stored without an address now, and counted.
+  - **Media History** ended `success` in the statistics whatever happened to its files, and so did **Chromium Favicons & Top Sites** and **Chromium Autofill**. They follow the failed files now.
+  - Every file of **Chromium Cookies** and **Chromium Favicons & Top Sites** now has a row in the Browser Inventory.
+  - **Chromium History**: when the columns of `context_annotations` cannot be read, the log says so, as it does when the table itself cannot be read.
+  - In an existing case, **Ingest Results** of these extractors shows whether a file was read in full. A new extraction is not needed.
+  - **Not covered:** the Chromium extractors that read JSON or session files (Bookmarks, Site Engagement, Permissions, Transport Security, Browser Config, Sync Data, Embedded Artifacts, Extensions, Sessions) follow next, then the other browsers, and Chromium Cache and Browser Storage last; the lists are in #233. The details of insecure and breached logins and the notes of logins are still never read (#257).
+  - For code: `extractors._shared.unread_parts` has `column_list` (a query over columns that not every version of a browser has), `read_all`, and `side_numbers`, `side_values` and `side_blobs` of `read_rows`; `chromium._parsers.domain_and_scheme` takes a URL that is malformed.
+
 - **Chromium Downloads and Firefox History store the partition of a download and of a visit** (#259). When the same path exists on two partitions, for example two Windows installations with the same user name, the stored rows did not say which one they come from. No view shows the partition of these rows today, so nothing wrong was displayed. The other extractors with downloads or visits stored it already.
   - Existing cases need a new ingestion: run **Ingest Results** of the two extractors. A new extraction is not needed. The tags of the downloads and visits stay.
 

@@ -25,6 +25,7 @@ from urllib.parse import urljoin
 
 from extractors._shared.unread_parts import (
     UnreadParts,
+    column_list,
     open_copy,
     read_rows,
     require_tables,
@@ -130,10 +131,7 @@ def parse_history_visits(
     """
     with open_copy(db_path) as conn:
         require_tables(conn, "history_items", "history_visits")
-        columns = table_columns(conn, "history_visits")
-        optional = ", ".join(
-            f"hv.{name}" if name in columns else f"NULL AS {name}" for name in _OPTIONAL_VISIT_COLUMNS
-        )
+        optional = column_list(table_columns(conn, "history_visits"), _OPTIONAL_VISIT_COLUMNS, of="hv")
         # Safari schema: history_items + history_visits
         # visit_time is Cocoa timestamp (seconds since 2001-01-01)
         yield from read_rows(

@@ -38,7 +38,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Any, Callable, Dict, List, Optional
 
 from PySide6.QtWidgets import QWidget
 
@@ -66,6 +66,7 @@ from ...._shared.file_list_discovery import (
 )
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_parts import PartNotRead, UnreadParts
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
@@ -412,6 +413,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
         total_search_engines = 0
         total_profile_tokens = 0
         total_block_list = 0
+        failed_files = 0
 
         callbacks.on_progress(0, len(files), "Parsing Chromium autofill databases")
 
@@ -452,14 +454,20 @@ class ChromiumAutofillExtractor(BaseExtractor):
                 )
 
                 # A file that fails leaves no row
+                unread = UnreadParts("Chromium Autofill", file_entry["logical_path"], db_path)
                 with file_unit(evidence_conn) as conn:
                     counts = self._parse_autofill_file(
                         db_path, file_entry, run_id, evidence_id, conn, callbacks,
                         warning_collector=warning_collector,
+                        unread=unread,
                     )
+                    # A file read in part is not "ok" (#233)
                     update_inventory_ingestion_status(
-                        conn, inventory_id=inventory_id, status="ok", records_parsed=sum(counts.values())
+                        conn, inventory_id=inventory_id, status=unread.status,
+                        records_parsed=sum(counts.values()), notes=unread.note,
                     )
+                if unread:
+                    failed_files += 1
 
                 total_autofill += counts.get("autofill", 0)
                 total_profiles += counts.get("profiles", 0)
@@ -471,9 +479,10 @@ class ChromiumAutofillExtractor(BaseExtractor):
                 total_block_list += counts.get("block_list", 0)
 
             except Exception as e:
-                error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
+                error_msg = f"Failed to ingest {file_entry['logical_path']} (copy {file_entry['extracted_path']}): {e}"
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
+                failed_files += 1
 
                 if inventory_id is not None:
                     update_inventory_ingestion_status(evidence_conn, inventory_id=inventory_id, status="error", notes=str(e))
@@ -493,7 +502,11 @@ class ChromiumAutofillExtractor(BaseExtractor):
                 records=total_records,
                 entries=total_records,
             )
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(
+                evidence_id, self.metadata.name, status="partial" if failed_files else "success"
+            )
 
         return {
             "autofill": total_autofill,
@@ -504,6 +517,7 @@ class ChromiumAutofillExtractor(BaseExtractor):
             "search_engines": total_search_engines,
             "profile_tokens": total_profile_tokens,
             "block_list": total_block_list,
+            "failed_files": failed_files,
         }
 
     # -------------------------------------------------------------------------
@@ -716,197 +730,101 @@ class ChromiumAutofillExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: UnreadParts,
     ) -> Dict[str, int]:
-        """Parse autofill file and insert records."""
+        """
+        Parse autofill file and insert records.
+
+        Every table is a part of its own: what cannot be read is added to
+        ``unread`` and reported, the rest is stored. Raises ``PartNotRead``
+        when nothing was read of a file of which something could not be read
+        (#233).
+        """
         if not db_path.exists():
             raise FileNotFoundError(f"Autofill file not found: {db_path}")
 
         file_type = file_entry["file_type"]
         browser = file_entry["browser"]
-
-        counts = {"autofill": 0, "profiles": 0, "credentials": 0, "credit_cards": 0, "ibans": 0, "search_engines": 0, "profile_tokens": 0, "block_list": 0}
-
         if file_type == "web_data":
-            counts = self._parse_web_data(
-                db_path, browser, file_entry, run_id, evidence_id, evidence_conn, callbacks,
-                warning_collector=warning_collector,
-            )
+            known_tables, patterns = KNOWN_WEB_DATA_TABLES, AUTOFILL_TABLE_PATTERNS
+            read, artifact_type = self._read_web_data, "autofill"
         elif file_type == "login_data":
-            counts["credentials"] = self._parse_login_data(
-                db_path, browser, file_entry, run_id, evidence_id, evidence_conn, callbacks,
-                warning_collector=warning_collector,
-            )
-
-        return counts
-
-    def _parse_web_data(
-        self,
-        db_path: Path,
-        browser: str,
-        file_entry: Dict,
-        run_id: str,
-        evidence_id: int,
-        evidence_conn,
-        callbacks: ExtractorCallbacks,
-        *,
-        warning_collector: Optional[ExtractionWarningCollector] = None,
-    ) -> Dict[str, int]:
-        """Parse Chromium Web Data SQLite database using modular parsers."""
-        counts = {"autofill": 0, "profiles": 0, "credentials": 0, "credit_cards": 0, "ibans": 0, "search_engines": 0, "profile_tokens": 0, "block_list": 0}
-
-        try:
-            conn = open_copy_readonly(db_path, callbacks=callbacks)
-            conn.row_factory = sqlite3.Row
-        except Exception as e:
-            LOGGER.error("Failed to open Web Data: %s", e)
-            if warning_collector:
-                warning_collector.add_file_corrupt(
-                    filename=file_entry.get("logical_path") or db_path.name,
-                    error=str(e),
-                    artifact_type="autofill",
-                )
-            # Reported by the caller as a file that could not be ingested
-            raise
+            known_tables, patterns = KNOWN_LOGIN_DATA_TABLES, ["login", "password", "credential"]
+            read, artifact_type = self._read_login_data, "credentials"
+        else:
+            raise PartNotRead(f"the type of the file is not known: {file_type}")
 
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
         source_file = file_entry.get("logical_path", db_path.name)
 
         try:
+            conn = open_copy_readonly(db_path, callbacks=callbacks)
+            conn.row_factory = sqlite3.Row
+        except Exception as e:
+            if warning_collector:
+                warning_collector.add_file_corrupt(
+                    filename=file_entry.get("logical_path") or db_path.name,
+                    error=str(e),
+                    artifact_type=artifact_type,
+                )
+            # Reported by the caller as a file that could not be ingested
+            raise
+        try:
             # Discover unknown tables for schema tracking
             if warning_collector:
-                unknown_tables = discover_unknown_tables(
-                    conn, KNOWN_WEB_DATA_TABLES, AUTOFILL_TABLE_PATTERNS
-                )
-                for table_info in unknown_tables:
-                    warning_collector.add_unknown_table(
-                        table_name=table_info["name"],
-                        columns=table_info["columns"],
-                        source_file=source_file,
-                        artifact_type="autofill",
-                    )
-
-            # Parse autofill table (name-value pairs)
-            autofill_records = parse_autofill_table(
+                try:
+                    unknown_tables = discover_unknown_tables(conn, known_tables, patterns)
+                    for table_info in unknown_tables:
+                        warning_collector.add_unknown_table(
+                            table_name=table_info["name"],
+                            columns=table_info["columns"],
+                            source_file=source_file,
+                            artifact_type=artifact_type,
+                        )
+                except Exception as e:
+                    LOGGER.debug("Failed to discover unknown tables: %s", e)
+            records = read(
                 conn, browser, file_entry, run_id, discovered_by,
-                warning_collector=warning_collector,
+                warning_collector=warning_collector, unread=unread,
             )
-            if autofill_records:
-                counts["autofill"] = insert_autofill_entries(evidence_conn, evidence_id, autofill_records)
+        finally:
+            conn.close()
+        unread.raise_if_nothing(*records.values())
+        unread.report(callbacks, LOGGER)
 
+        insert = {
+            "autofill": insert_autofill_entries,
+            "profiles": insert_autofill_profiles,
+            "credentials": insert_credentials,
+            "credit_cards": insert_credit_cards,
+            "ibans": insert_autofill_ibans,
+            "search_engines": insert_search_engines,
+            "profile_tokens": insert_autofill_profile_tokens,
+            "block_list": insert_autofill_block_list_entries,
+        }
+        return {
+            kind: insert[kind](evidence_conn, evidence_id, found) if found else 0
+            for kind, found in records.items()
+        }
+
+    def _read_web_data(self, conn: sqlite3.Connection, browser: str, *entry: Any, **options: Any) -> Dict[str, List[Dict]]:
+        """The records of a Chromium Web Data database, by kind."""
+        def read(parse: Callable) -> List[Dict]:
+            return parse(conn, browser, *entry, **options)
+
+        records = {"autofill": read(parse_autofill_table)}
+        if browser == "edge":
             # Edge-specific autofill tables
-            if browser == "edge":
-                edge_records = parse_edge_autofill_field_values(
-                    conn, browser, file_entry, run_id, discovered_by,
-                    warning_collector=warning_collector,
-                )
-                if edge_records:
-                    counts["autofill"] += insert_autofill_entries(evidence_conn, evidence_id, edge_records)
+            records["autofill"] += read(parse_edge_autofill_field_values)
+            records["block_list"] = read(parse_edge_autofill_block_list)
+        # Legacy address storage, and the modern token-based address tables
+        records["profiles"] = read(parse_autofill_profiles_table)
+        records["profile_tokens"] = read(parse_all_token_tables)
+        records["credit_cards"] = read(parse_credit_cards_table)
+        records["ibans"] = read(parse_iban_tables)
+        records["search_engines"] = read(parse_keywords_table)
+        return records
 
-                block_list_records = parse_edge_autofill_block_list(
-                    conn, browser, file_entry, run_id, discovered_by,
-                    warning_collector=warning_collector,
-                )
-                if block_list_records:
-                    counts["block_list"] = insert_autofill_block_list_entries(evidence_conn, evidence_id, block_list_records)
-
-            # Parse autofill profiles (legacy address storage)
-            profile_records = parse_autofill_profiles_table(
-                conn, browser, file_entry, run_id, discovered_by,
-                warning_collector=warning_collector,
-            )
-            if profile_records:
-                counts["profiles"] = insert_autofill_profiles(evidence_conn, evidence_id, profile_records)
-
-            # Parse modern token-based address tables
-            token_records = parse_all_token_tables(
-                conn, browser, file_entry, run_id, discovered_by,
-                warning_collector=warning_collector,
-            )
-            if token_records:
-                counts["profile_tokens"] = insert_autofill_profile_tokens(evidence_conn, evidence_id, token_records)
-
-            # Parse credit cards
-            credit_card_records = parse_credit_cards_table(
-                conn, browser, file_entry, run_id, discovered_by,
-                warning_collector=warning_collector,
-            )
-            if credit_card_records:
-                counts["credit_cards"] = insert_credit_cards(evidence_conn, evidence_id, credit_card_records)
-
-            # Parse IBAN tables (local_ibans, masked_ibans)
-            iban_records = parse_iban_tables(
-                conn, browser, file_entry, run_id, discovered_by,
-                warning_collector=warning_collector,
-            )
-            if iban_records:
-                counts["ibans"] = insert_autofill_ibans(evidence_conn, evidence_id, iban_records)
-
-            # Parse search engines (keywords table)
-            search_engine_records = parse_keywords_table(
-                conn, browser, file_entry, run_id, discovered_by,
-                warning_collector=warning_collector,
-            )
-            if search_engine_records:
-                counts["search_engines"] = insert_search_engines(evidence_conn, evidence_id, search_engine_records)
-
-        finally:
-            conn.close()
-
-        return counts
-
-    def _parse_login_data(
-        self,
-        db_path: Path,
-        browser: str,
-        file_entry: Dict,
-        run_id: str,
-        evidence_id: int,
-        evidence_conn,
-        callbacks: ExtractorCallbacks,
-        *,
-        warning_collector: Optional[ExtractionWarningCollector] = None,
-    ) -> int:
-        """Parse Chromium Login Data SQLite database using modular parser."""
-        try:
-            conn = open_copy_readonly(db_path, callbacks=callbacks)
-            conn.row_factory = sqlite3.Row
-        except Exception as e:
-            LOGGER.error("Failed to open Login Data: %s", e)
-            if warning_collector:
-                warning_collector.add_file_corrupt(
-                    filename=file_entry.get("logical_path") or db_path.name,
-                    error=str(e),
-                    artifact_type="credentials",
-                )
-            # Reported by the caller as a file that could not be ingested
-            raise
-
-        discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
-        source_file = file_entry.get("logical_path", db_path.name)
-
-        try:
-            # Discover unknown tables for schema tracking
-            if warning_collector:
-                unknown_tables = discover_unknown_tables(
-                    conn, KNOWN_LOGIN_DATA_TABLES, ["login", "password", "credential"]
-                )
-                for table_info in unknown_tables:
-                    warning_collector.add_unknown_table(
-                        table_name=table_info["name"],
-                        columns=table_info["columns"],
-                        source_file=source_file,
-                        artifact_type="credentials",
-                    )
-
-            # Parse logins table using modular parser
-            records = parse_logins_table(
-                conn, browser, file_entry, run_id, discovered_by,
-                warning_collector=warning_collector,
-            )
-
-            if records:
-                return insert_credentials(evidence_conn, evidence_id, records)
-            return 0
-
-        finally:
-            conn.close()
+    def _read_login_data(self, conn: sqlite3.Connection, *entry: Any, **options: Any) -> Dict[str, List[Dict]]:
+        """The records of a Chromium Login Data database."""
+        return {"credentials": parse_logins_table(conn, *entry, **options)}

@@ -12,6 +12,8 @@ from extractors._shared.unread_parts import (
     MAX_REASONS,
     PartNotRead,
     UnreadParts,
+    column_list,
+    read_all,
     read_rows,
     require_tables,
     table_columns,
@@ -153,6 +155,20 @@ def test_table_columns_are_lower_case_and_empty_without_the_table(database: Path
     assert table_columns(connect(database), "none") == set()
 
 
+def test_a_column_that_is_not_there_is_read_as_null(database: Path, connect) -> None:
+    conn = connect(database)
+    columns = table_columns(conn, "items")
+
+    listed = column_list(columns, ("name", "added", "label"), of="i", older={"label": ("title", "NAME")})
+
+    assert listed == "i.name AS name, NULL AS added, i.NAME AS label"
+    rows = read_rows(conn, f"SELECT {listed} FROM items i WHERE id = 1", "items", dict)
+    [row] = rows
+    assert row["added"] is None and row["name"] == row["label"] and row["name"].startswith("name 1 ")
+    # The name of today is taken before an older one
+    assert column_list({"new", "old"}, ("new",), older={"new": ("old",)}) == "new AS new"
+
+
 def test_a_column_name_that_is_not_utf8_costs_nothing(database: Path, connect) -> None:
     execute(database, "ALTER TABLE items ADD COLUMN zzzz TEXT")
     database.write_bytes(database.read_bytes().replace(b"zzzz", b"z\xff\xffz"))
@@ -281,6 +297,63 @@ def test_a_side_value_that_cannot_be_used_keeps_its_row(database: Path, connect,
     assert len(list(read_rows(connect(database), query, "items", dict, texts=("name",), **options))) == 2
     with pytest.raises(PartNotRead, match="^a row of items could not be read: "):
         list(read_rows(connect(database), query, "items", dict, side_texts=("name",)))
+
+
+@pytest.mark.parametrize(("value", "reason"), [
+    ("yesterday", "TypeError: id_number is str, not a number"),
+    (b"\x01", "TypeError: id_number is bytes, not a number"),
+])
+def test_a_side_number_that_cannot_be_used_keeps_its_row(
+    database: Path, connect, unread, value, reason: str
+) -> None:
+    conn = sqlite3.connect(database)
+    conn.execute("ALTER TABLE other ADD COLUMN id_number")
+    conn.executemany("INSERT INTO other VALUES (?, ?)", [(1, 7), (2, value), (3, None), (4, 1.5)])
+    conn.commit()
+    conn.close()
+    query, conn = "SELECT id, id_number FROM other", connect(database)
+
+    rows = list(read_rows(conn, query, "other", dict, side_numbers=("id_number",), unread=unread, part="others"))
+
+    assert [row["id_number"] for row in rows] == [7, None, None, 1.5]
+    assert unread.reasons == [f"others: 1 value(s) of kept row(s) not read, the first: {reason}"]
+    with pytest.raises(PartNotRead):
+        list(read_rows(conn, query, "other", dict, side_numbers=("id_number",)))
+
+
+@pytest.mark.parametrize(("kind", "values", "kept", "first"), [
+    ("side_values", ["a", 1, None, b"\x01", b"\xe9"], ["a", 1, None, None, None],
+     "TypeError: other_value is bytes, not a text or a number"),
+    ("side_blobs", [b"\x01", None, "a", 1, b"\xe9"], [b"\x01", None, None, None, None],
+     "TypeError: other_value is str, not a blob"),
+])
+def test_side_values_and_side_blobs(database: Path, connect, unread, kind, values, kept, first) -> None:
+    """The last value is stored as a text that is not UTF-8."""
+    conn = sqlite3.connect(database)
+    conn.execute("ALTER TABLE other ADD COLUMN other_value")
+    conn.executemany("INSERT INTO other VALUES (?, ?)", enumerate(values, start=1))
+    conn.execute("UPDATE other SET other_value = CAST(other_value AS TEXT) WHERE id = 5")
+    conn.commit()
+    conn.close()
+    query, conn = "SELECT id, other_value FROM other", connect(database)
+
+    rows = list(read_rows(conn, query, "other", dict, unread=unread, part="others", **{kind: ("other_value",)}))
+
+    assert [row["other_value"] for row in rows] == kept
+    count = sum(value is not None for value in values) - sum(value is not None for value in kept)
+    assert unread.reasons == [f"others: {count} value(s) of kept row(s) not read, the first: {first}"]
+
+
+def test_read_all_keeps_the_records_before_the_error(unread) -> None:
+    def records():
+        yield 1
+        yield 2
+        raise PartNotRead("reading items stopped after 2 row(s): x", rows_read=2)
+
+    assert read_all(records(), "items", unread) == [1, 2]
+    assert unread.reasons == ["items not read in full: reading items stopped after 2 row(s): x"]
+    with pytest.raises(PartNotRead):
+        read_all(records(), "items", None)
 
 
 def test_the_connection_is_as_before_between_two_rows(database: Path, connect) -> None:

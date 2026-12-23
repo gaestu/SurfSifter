@@ -35,6 +35,7 @@ from PySide6.QtWidgets import QWidget
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import (
+    inventory_path,
     missing_files,
     report_missing_files,
     resolve_stored_path,
@@ -57,6 +58,7 @@ from .._patterns import (
     get_artifact_patterns,
 )
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_parts import PartNotRead, UnreadParts
 from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     EmbeddedRoot,
@@ -64,6 +66,7 @@ from .._embedded_discovery import (
     discover_embedded_roots,
     EmbeddedRootPathIndex,
 )
+from core.database import insert_browser_inventory, update_inventory_ingestion_status
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
@@ -93,6 +96,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         "top_sites",
         "urls",
         "image_discoveries",
+        "browser_cache_inventory",
         "extraction_warnings",
     )
 
@@ -169,6 +173,7 @@ class ChromiumFaviconsExtractor(BaseExtractor):
             "run_id": run_id,
             "evidence_id": evidence_id,
             "extraction_timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "extraction_tool": f"{self.metadata.name} v{self.metadata.version}",
             "e01_context": self._get_e01_context(evidence_fs),
             "files": [],
             "status": "ok",
@@ -350,6 +355,8 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         failed_files = 0
         url_records: List[Dict[str, Any]] = []
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
+        parsers = {"favicons": parse_favicons_database, "top_sites": parse_top_sites_database}
+        names = {"favicons": "Chromium Favicons", "top_sites": "Chromium Top Sites"}
 
         callbacks.on_progress(0, len(files), "Processing databases")
 
@@ -378,81 +385,95 @@ class ChromiumFaviconsExtractor(BaseExtractor):
 
                 callbacks.on_progress(i + 1, len(files), f"Processing {browser} {artifact_type}")
 
+                source_path = file_info.get("source_path", "")
+                inventory_id = None
                 try:
+                    inventory_id = insert_browser_inventory(
+                        evidence_conn,
+                        evidence_id=evidence_id,
+                        browser=browser or "unknown",
+                        artifact_type=artifact_type or "favicons",
+                        run_id=run_id,
+                        extracted_path=inventory_path(db_path, output_dir),
+                        extraction_status="ok",
+                        extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
+                        logical_path=source_path,
+                        profile=profile,
+                        partition_index=file_info.get("partition_index"),
+                        fs_type=file_info.get("fs_type"),
+                        extraction_tool=manifest_data.get("extraction_tool"),
+                        file_size_bytes=file_info.get("size_bytes"),
+                        file_md5=file_info.get("md5"),
+                        file_sha256=file_info.get("sha256"),
+                    )
+                    parse = parsers.get(artifact_type)
+                    if parse is None:
+                        raise PartNotRead(f"the type of the file is not known: {artifact_type}")
+
+                    # A file that fails leaves no row
+                    unread = UnreadParts(names[artifact_type], source_path, db_path)
+                    with file_unit(evidence_conn) as conn:
+                        *counts, urls = parse(
+                            db_path=db_path,
+                            evidence_conn=conn,
+                            evidence_id=evidence_id,
+                            run_id=run_id,
+                            browser=browser,
+                            profile=profile,
+                            file_info=file_info,
+                            output_dir=output_dir,
+                            extractor_name=self.metadata.name,
+                            extractor_version=self.metadata.version,
+                            callbacks=callbacks,
+                            warning_collector=warning_collector,
+                            unread=unread,
+                        )
+                        urls = [
+                            url_info for url_info in urls
+                            if not url_info["url"].startswith(("javascript:", "data:"))
+                        ]
+                        # A file read in part is not "ok" (#233)
+                        update_inventory_ingestion_status(
+                            conn,
+                            inventory_id=inventory_id,
+                            status=unread.status,
+                            urls_parsed=len(urls),
+                            records_parsed=sum(counts),
+                            notes=unread.note,
+                        )
                     if artifact_type == "favicons":
-                        # A file that fails leaves no row
-                        with file_unit(evidence_conn) as conn:
-                            fc, mc, urls = parse_favicons_database(
-                                db_path=db_path,
-                                evidence_conn=conn,
-                                evidence_id=evidence_id,
-                                run_id=run_id,
-                                browser=browser,
-                                profile=profile,
-                                file_info=file_info,
-                                output_dir=output_dir,
-                                extractor_name=self.metadata.name,
-                                extractor_version=self.metadata.version,
-                                callbacks=callbacks,
-                                warning_collector=warning_collector,
-                            )
-                        favicon_count += fc
-                        mapping_count += mc
+                        favicon_count += counts[0]
+                        mapping_count += counts[1]
+                    else:
+                        top_sites_count += counts[0]
+                    if unread:
+                        failed_files += 1
 
-                        # Collect URLs without deduplication
-                        for url_info in urls:
-                            url = url_info.get("url")
-                            if url and not url.startswith(("javascript:", "data:")):
-                                url_records.append({
-                                    "url": url,
-                                    "domain": url_info.get("domain"),
-                                    "scheme": url_info.get("scheme"),
-                                    "discovered_by": discovered_by,
-                                    "run_id": run_id,
-                                    "source_path": file_info.get("source_path"),
-                                    "context": url_info.get("context", f"favicon:{browser}:{profile}"),
-                                    "first_seen_utc": url_info.get("timestamp"),
-                                })
-
-                    elif artifact_type == "top_sites":
-                        # A file that fails leaves no row
-                        with file_unit(evidence_conn) as conn:
-                            ts, urls = parse_top_sites_database(
-                                db_path=db_path,
-                                evidence_conn=conn,
-                                evidence_id=evidence_id,
-                                run_id=run_id,
-                                browser=browser,
-                                profile=profile,
-                                file_info=file_info,
-                                output_dir=output_dir,
-                                extractor_name=self.metadata.name,
-                                extractor_version=self.metadata.version,
-                                callbacks=callbacks,
-                                warning_collector=warning_collector,
-                            )
-                        top_sites_count += ts
-
-                        # Collect URLs without deduplication
-                        for url_info in urls:
-                            url = url_info.get("url")
-                            if url and not url.startswith(("javascript:", "data:")):
-                                url_records.append({
-                                    "url": url,
-                                    "domain": url_info.get("domain"),
-                                    "scheme": url_info.get("scheme"),
-                                    "discovered_by": discovered_by,
-                                    "run_id": run_id,
-                                    "source_path": file_info.get("source_path"),
-                                    "context": f"top_sites:{browser}:{profile}",
-                                    "first_seen_utc": url_info.get("timestamp"),
-                                })
+                    # Collect URLs without deduplication
+                    for url_info in urls:
+                        url_records.append({
+                            "url": url_info["url"],
+                            "domain": url_info["domain"],
+                            "scheme": url_info["scheme"],
+                            "discovered_by": discovered_by,
+                            "run_id": run_id,
+                            "source_path": file_info.get("source_path"),
+                            "context": url_info["context"],
+                            "first_seen_utc": url_info["timestamp"],
+                        })
 
                 except Exception as e:
-                    error_msg = f"Failed to ingest {artifact_type} from {db_path}: {e}"
+                    error_msg = f"Failed to ingest {artifact_type} from {source_path} (copy {db_path}): {e}"
                     LOGGER.error(error_msg, exc_info=True)
                     callbacks.on_error(error_msg, "")
                     failed_files += 1
+                    if inventory_id is not None:
+                        update_inventory_ingestion_status(
+                            evidence_conn,
+                            inventory_id=inventory_id,
+                            status="error",
+                            notes=str(e),
+                        )
 
             # Cross-post URLs to unified urls table for analysis
             urls_table_count = 0
@@ -474,7 +495,11 @@ class ChromiumFaviconsExtractor(BaseExtractor):
         total_records = favicon_count + mapping_count + top_sites_count
         if stats:
             stats.report_ingested(evidence_id, self.metadata.name, records=total_records, favicons=favicon_count, top_sites=top_sites_count)
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(
+                evidence_id, self.metadata.name, status="partial" if failed_files else "success"
+            )
 
         return {
             "records": total_records,
