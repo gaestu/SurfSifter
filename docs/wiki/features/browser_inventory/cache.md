@@ -22,3 +22,4 @@ Cache subtab - browser cache entries.
 
 ## Notes
 - Cache views are paginated to handle large datasets.
+- An entry of a Chromium cache without a time in the cache has no time here either, and comes after the entries with one (#256). The entries of a Service Worker CacheStorage of a newer browser version are all so. Rows ingested with v0.5.1-beta or earlier show 1 January 1970 or the time of the ingestion for them: run **Ingest Results** of Chromium Cache again.

@@ -354,11 +354,9 @@ def _process_blockfile_entry(
     run_folder: Optional[str] = None,
 ) -> None:
     """Process a single blockfile cache entry."""
+    # An entry without a time gives a URL without one (#256)
     timestamp = entry.last_used_time or entry.creation_time
-    if timestamp:
-        timestamp_str = timestamp.isoformat()
-    else:
-        timestamp_str = datetime.now(timezone.utc).isoformat()
+    timestamp_str = timestamp.isoformat() if timestamp else None
 
     parsed_url = urlparse(entry.url)
 

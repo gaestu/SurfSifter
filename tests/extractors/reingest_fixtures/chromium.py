@@ -509,14 +509,12 @@ FIXTURES = {
     ),
     "chromium_extensions": ReingestFixture(extensions, ("browser_extensions", "extraction_warnings")),
     "chromium_embedded_artifacts": ReingestFixture(embedded_artifacts, ("urls",)),
-    # Cache entries without a time of their own get the time of the ingestion
-    # as first and last seen. The run folder and the folder of the carved
+    # The run folder and the folder of the carved
     # pictures are named by the run id, so the stored paths of the copies
     # (and the picture's path in the source metadata) change with a new
     # extraction as the run id does; they are left out of the comparison.
     "cache_simple": ReingestFixture(cache, ("urls", "image_discoveries"),
                                     ingestion_time_columns={
-                                        "urls": ("first_seen_utc", "last_seen_utc"),
                                         "browser_cache_inventory": ("extracted_path",),
                                         "image_discoveries": ("source_metadata_json",),
                                     }),

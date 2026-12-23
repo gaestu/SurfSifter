@@ -310,6 +310,8 @@ class _TaggedRow:
     description: str
     # The values of the columns of _EMPTY_BEFORE_BY_TABLE
     later: Tuple[Any, ...] = ()
+    # The values of the columns the extractor leaves out (``not_compared``)
+    left_out: Tuple[Any, ...] = ()
     kinds: List[str] = field(default_factory=list)
     # Its place among the old rows that say the same, and their number; 0 if
     # the place does not count (see ExtractorRows._note_places)
@@ -342,8 +344,9 @@ class ExtractorRows:
         discovered_by_names: The names the extractor writes into
             ``discovered_by`` (default: its registered name)
         not_compared: Columns, by table, that the extractor fills with the
-            time of the ingestion; they are left out when a tag looks for
-            the equal new row
+            time of the ingestion, or that an earlier version filled with a
+            wrong value; they are left out when a tag looks for the equal
+            new row, unless a new row is equal in them too
 
     Raises:
         ValueError: A table does not exist, is one that is never replaced
@@ -552,6 +555,10 @@ class ExtractorRows:
     def _compared(self, table: str) -> List[str]:
         return _compared_columns(self.conn, table, self._not_compared.get(table, ()))
 
+    def _left_out(self, table: str) -> List[str]:
+        """The columns of ``table`` that the extractor leaves out of the comparison."""
+        return [column for column in self._not_compared.get(table, ()) if column in self._columns[table]]
+
     def _replaced_references(self, table: str) -> List[Tuple[str, str]]:
         """``(column, table)`` of the columns that point at a row this ingestion replaces."""
         return sorted(
@@ -614,8 +621,11 @@ class ExtractorRows:
             references = self._replaced_references(table)
             condition, params = self._owner_condition(table, alias="t")
             later = _EMPTY_BEFORE_BY_TABLE.get(table, ())
+            left_out = self._left_out(table)
+            before = len(later) + len(left_out)
             select = ", ".join(
-                f"t.{_quote(column)}" for column in [*later, *compared, *(column for column, _p in references)]
+                f"t.{_quote(column)}"
+                for column in [*later, *left_out, *compared, *(column for column, _p in references)]
             )
             by_id: Dict[int, _TaggedRow] = {}
             for kind in kinds:
@@ -627,7 +637,7 @@ class ExtractorRows:
                     [self.evidence_id, *params, self.evidence_id, kind],
                 ).fetchall()
                 for row in rows:
-                    old_id, values = int(row[0]), tuple(row[1 + len(later):])
+                    old_id, values = int(row[0]), tuple(row[1 + before:])
                     tagged = by_id.get(old_id)
                     if tagged is None:
                         tagged = by_id[old_id] = _TaggedRow(
@@ -635,6 +645,7 @@ class ExtractorRows:
                             signature=self._signature(table, values, len(compared), references),
                             description=_describe(compared, values[:len(compared)]),
                             later=tuple(row[1:1 + len(later)]),
+                            left_out=tuple(row[1 + len(later):1 + before]),
                         )
                     tagged.kinds.append(kind)
             if by_id:
@@ -645,12 +656,15 @@ class ExtractorRows:
 
     def _note_places(self, table: str) -> None:
         """Note the place of each tagged row from before a column of
-        ``_EMPTY_BEFORE_BY_TABLE`` among the old rows that say the same. The
-        new rows can differ in that column, so it matters which one gets the
-        tag; the equal rows of a file are written in the same order again."""
+        ``_EMPTY_BEFORE_BY_TABLE``, and of each one of a table with columns the
+        extractor leaves out, among the old rows that say the same. The new
+        rows can differ in that column, so it matters which one gets the tag;
+        the equal rows of a file are written in the same order again."""
         later = _EMPTY_BEFORE_BY_TABLE.get(table, ())
         empty = (None,) * len(later)
-        tagged_rows = {row.signature: [] for row in self._tagged[table] if row.later == empty} if later else {}
+        if not later and not self._left_out(table):
+            return
+        tagged_rows = {row.signature: [] for row in self._tagged[table] if row.later == empty}
         if not tagged_rows:
             return
         for tagged in self._tagged[table]:
@@ -696,8 +710,9 @@ class ExtractorRows:
         their ids. A column of ``_EMPTY_BEFORE_BY_TABLE`` counts only where
         the old row has a value in it; without one the row takes the new row
         at its own place among the equal ones (``_note_places``), if there are
-        as many as before. A tag whose row has no equal new row is removed and
-        returned in ``lost``.
+        as many as before. The columns the extractor leaves out do the same:
+        a new row that is equal in them too comes first, then the place. A tag
+        whose row has no equal new row is removed and returned in ``lost``.
 
         The new rows of a table are read once, whatever the number of tags.
         """
@@ -747,7 +762,10 @@ class ExtractorRows:
             waiting.setdefault(tagged.signature, {}).setdefault(tagged.later, []).append(tagged.old_id)
         empty = (None,) * len(later)
         own_values = {signature[:own] for signature in waiting}
-        select = ", ".join(_quote(column) for column in [*compared, *(column for column, _p in references), *later])
+        left_out = self._left_out(table)
+        select = ", ".join(
+            _quote(column) for column in [*compared, *(column for column, _p in references), *later, *left_out]
+        )
         # Read to the end before anything else runs on the connection
         candidates = [
             tuple(row) for row in self.conn.execute(
@@ -755,12 +773,29 @@ class ExtractorRows:
                 (self.evidence_id, self._marks[table]),
             ) if tuple(row)[1:own + 1] in own_values
         ]
-        found = self._found_by_place(table, tagged_rows, candidates)
-        for signature in {tagged.signature for tagged in tagged_rows if tagged.old_id in found}:
-            del waiting[signature]
+        found: Dict[int, int] = {}
+        if left_out:
+            found = self._equal_in_every_column(table, tagged_rows, candidates, len(left_out))
+            candidates = [row[:-len(left_out)] for row in candidates]
+        taken = set(found.values())
+        for old_id, new_id in self._found_by_place(table, tagged_rows, candidates).items():
+            if old_id not in found and new_id not in taken:
+                found[old_id] = new_id
+                taken.add(new_id)
+        for tagged in tagged_rows:
+            if tagged.old_id not in found:
+                continue
+            by_later = waiting[tagged.signature]
+            by_later[tagged.later].remove(tagged.old_id)
+            if not by_later[tagged.later]:
+                del by_later[tagged.later]
+            if not by_later:
+                del waiting[tagged.signature]
         for row in candidates:
             if not waiting:
                 break
+            if int(row[0]) in taken:
+                continue
             end = len(row) - len(later)
             signature = self._signature(table, row[1:end], own, references)
             by_later = waiting.get(signature)
@@ -775,6 +810,25 @@ class ExtractorRows:
                 del by_later[key]
                 if not by_later:
                     del waiting[signature]
+        return found
+
+    def _equal_in_every_column(
+        self, table: str, tagged_rows: List[_TaggedRow], candidates: List[Tuple[Any, ...]], left_out: int
+    ) -> Dict[int, int]:
+        """The new rows that equal a tagged row also in the ``left_out``
+        columns the extractor leaves out (the last ones of ``candidates``)."""
+        waiting: Dict[Tuple[Any, ...], List[int]] = {}
+        for tagged in reversed(tagged_rows):
+            waiting.setdefault((tagged.signature, tagged.later, tagged.left_out), []).append(tagged.old_id)
+        references = self._replaced_references(table)
+        own = len(self._compared(table))
+        end = 1 + own + len(references)
+        found: Dict[int, int] = {}
+        for row in candidates:
+            signature = self._signature(table, row[1:end], own, references)
+            old_ids = waiting.get((signature, row[end:-left_out], row[-left_out:]))
+            if old_ids:
+                found[old_ids.pop()] = int(row[0])
         return found
 
     def _found_by_place(

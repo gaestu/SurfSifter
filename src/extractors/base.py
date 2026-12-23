@@ -119,7 +119,10 @@ class BaseExtractor(ABC):
     # Columns, by table, that this extractor fills with the time of the
     # ingestion (not with a value read from the evidence). They differ
     # between two ingestions of the same output, so they are left out when
-    # a tag on a replaced row looks for the equal new row.
+    # a tag on a replaced row looks for the equal new row. Also a column that
+    # an earlier version filled with a wrong value, so that a tag on its row
+    # finds the corrected one (#256, #258). Where several rows are equal
+    # without these columns, one that is equal in them too comes first.
     ingestion_not_compared: dict = {}
 
     # Whether the ingestion also writes into rows of other extractors (DPAPI

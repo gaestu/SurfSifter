@@ -10,7 +10,6 @@ import hashlib
 import json
 import re
 import sqlite3
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 from urllib.parse import urlparse
@@ -274,10 +273,8 @@ def parse_and_ingest_cache_file(
         discovered_by = f"cache_simple:{extractor_version}:{run_id}"
         parsed_url = urlparse(entry.url)
 
-        if last_used_time:
-            timestamp_str = last_used_time.isoformat()
-        else:
-            timestamp_str = datetime.now(timezone.utc).isoformat()
+        # Without a time in the index the URL has none (#256)
+        timestamp_str = last_used_time.isoformat() if last_used_time else None
 
         # Build source_path from forensic provenance (prefer forensic > logical > workstation)
         source_path = (
@@ -310,7 +307,7 @@ def parse_and_ingest_cache_file(
                     "stream1_size": entry.stream1_size,
                     "content_encoding": http_info.get("content_encoding"),
                     "entry_version": entry.version,
-                    "last_used_time": timestamp_str if last_used_time else None,
+                    "last_used_time": timestamp_str,
                     "index_entry_size": index_entry_size,
                     "forensic_path": file_entry.get("forensic_path"),
                     "logical_path": file_entry.get("logical_path"),
@@ -484,7 +481,11 @@ def build_index_lookup(
 
             for entry in entries:
                 existing = cache_entries.get(entry.entry_hash)
-                if existing is None or entry.last_used_time > existing.last_used_time:
+                if (
+                    existing is None
+                    or existing.last_used_time is None
+                    or (entry.last_used_time is not None and entry.last_used_time > existing.last_used_time)
+                ):
                     cache_entries[entry.entry_hash] = entry
 
         except Exception as e:

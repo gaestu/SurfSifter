@@ -54,8 +54,15 @@ LOGGER = get_logger("extractors.cache_simple.appcache_ingestion")
 _WEBKIT_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
 
 
-def _webkit_to_datetime(microseconds: int) -> Optional[datetime]:
-    """Convert a Chromium/WebKit timestamp (microseconds since 1601-01-01) to datetime."""
+def _webkit_to_datetime(microseconds: Any) -> Optional[datetime]:
+    """Convert a Chromium/WebKit timestamp (microseconds since 1601-01-01) to datetime.
+
+    None for a value that is no number: SQLite stores any type in any column,
+    and one such value must not end the reading of the other groups.
+    """
+    if microseconds is not None and not isinstance(microseconds, (int, float)):
+        LOGGER.warning("A time in an Application Cache index is no number: %s", type(microseconds).__name__)
+        return None
     if not microseconds or microseconds <= 0:
         return None
     try:
@@ -215,7 +222,9 @@ def _read_appcache_index(index_path: Path) -> Dict[str, Any]:
     Returns:
         Dict with:
         - response_id_to_url: {response_id: url}
-        - response_id_to_entry: {response_id: entry_dict}
+        - response_id_to_entry: {response_id: entry_dict}; its group_time is
+          the last access to the group of its cache, else the creation of the
+          group, else None
         - groups: list of group dicts (manifest_url, origin, timestamps)
         - total_entries: count
     """
@@ -236,18 +245,14 @@ def _read_appcache_index(index_path: Path) -> Dict[str, Any]:
         except Exception as e:
             LOGGER.warning("Failed to read Groups table: %s", e)
 
-        # Build cache_id -> group lookup
-        cache_to_group: Dict[int, Dict] = {}
+        # Build cache_id -> group lookup. The two ids are counted separately:
+        # a group gets a new cache each time the site updates it
+        groups_by_id = {group["group_id"]: group for group in groups}
+        cache_to_group: Dict[int, Dict[str, Any]] = {}
         try:
-            for row in conn.execute(
-                "SELECT c.cache_id, c.group_id, g.origin, g.manifest_url "
-                "FROM Caches c JOIN Groups g ON c.group_id = g.group_id"
-            ):
-                cache_to_group[row["cache_id"]] = {
-                    "group_id": row["group_id"],
-                    "origin": row["origin"],
-                    "manifest_url": row["manifest_url"],
-                }
+            for row in conn.execute("SELECT cache_id, group_id FROM Caches"):
+                if row["group_id"] in groups_by_id:
+                    cache_to_group[row["cache_id"]] = groups_by_id[row["group_id"]]
         except Exception as e:
             LOGGER.warning("Failed to read Caches table: %s", e)
 
@@ -273,6 +278,7 @@ def _read_appcache_index(index_path: Path) -> Dict[str, Any]:
                     "flags": flags,
                     "origin": group_info.get("origin"),
                     "manifest_url": group_info.get("manifest_url"),
+                    "group_time": group_info.get("last_access_time") or group_info.get("creation_time"),
                 }
         except Exception as e:
             LOGGER.warning("Failed to read Entries table: %s", e)
@@ -476,14 +482,9 @@ def ingest_appcache_directory(
 
         parsed_url = urlparse(url)
 
-        # Determine timestamp from the group
-        group_time = None
-        for group in index_data["groups"]:
-            if group.get("group_id") == entry_info.get("cache_id"):
-                group_time = group.get("last_access_time") or group.get("creation_time")
-                break
-
-        timestamp_str = group_time.isoformat() if group_time else datetime.now(timezone.utc).isoformat()
+        # The time of the group; without one the URL has none (#256)
+        group_time = entry_info["group_time"]
+        timestamp_str = group_time.isoformat() if group_time else None
 
         has_body = response_id in blockfile_response_ids
         source_path = inventory_path(index_path, extraction_dir) if not base_forensic_path else base_forensic_path

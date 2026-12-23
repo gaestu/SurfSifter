@@ -1,7 +1,6 @@
 """Tests for Chromium simple cache index file parser (_index.py).
 
-Regression tests for the V9 24-byte entry format fix, plus V7/V8
-backward compatibility.
+Every version has entries of 24 bytes. An entry without a time has none (#256).
 """
 
 from __future__ import annotations
@@ -91,14 +90,14 @@ class TestV9IndexParsing:
     def test_single_entry_timestamp(self, tmp_path: Path):
         """V9 entry timestamp decodes to the correct date."""
         hash_val = 0x87527CAAB1C16077
-        size_chunks = 512  # 512 * 256 = 131072 bytes
-        in_memory = 0
+        # 512 chunks of 256 bytes, with other data in the lowest 8 bits
+        packed_size = 512 << 8 | 0x5A
 
         data = _build_index(
             magic=SIMPLE_INDEX_MAGIC,
             version=9,
-            entries=[(hash_val, _REF_US_SINCE_1601, size_chunks, in_memory)],
-            entry_struct_fmt='<QqII',
+            entries=[(hash_val, _REF_US_SINCE_1601, packed_size)],
+            entry_struct_fmt='<QqQ',
             cache_last_modified_us=_REF_US_SINCE_1601,
         )
         index_file = tmp_path / "the-real-index"
@@ -165,61 +164,42 @@ class TestV9IndexParsing:
 
 
 # ---------------------------------------------------------------------------
-# V7/V8 format (16-byte entries) — backward compatibility
+# Older versions
 # ---------------------------------------------------------------------------
 
-class TestV7IndexParsing:
-    """V7/V8 index files with 16-byte entries and legacy magic."""
+@pytest.mark.parametrize("version, size", [(7, 131_162), (8, 131_072)])
+@pytest.mark.parametrize("magic", [SIMPLE_INDEX_MAGIC, SIMPLE_INDEX_MAGIC_V7])
+def test_older_versions_have_the_same_entries(tmp_path: Path, version: int, size: int, magic: int):
+    """As EntryMetadata::Serialize of Chrome 60 (7) and 65 (8) writes them;
+    entries of 16 bytes were read before (#256). Version 7 has the plain size
+    in bytes."""
+    index_file = tmp_path / "the-real-index"
+    index_file.write_bytes(_build_index(
+        magic=magic, version=version,
+        entries=[(0x1234, _REF_US_SINCE_1601, 131_162), (0x5678, _REF_US_SINCE_1601, 131_162)],
+        entry_struct_fmt="<QqQ",
+    ))
 
-    def test_v7_entry_timestamp(self, tmp_path: Path):
-        """V7 entry parses correctly (uint32 seconds since 1601).
+    metadata, entries = parse_index_file(index_file)
 
-        Note: uint32 overflows for modern dates (~1737+), so V7/V8
-        timestamps for 2025 dates are inherently lossy in Chromium.
-        We test with a small value that fits uint32.
-        """
-        hash_val = 0x1234567890ABCDEF
-        # Use a small value that fits uint32 — too small to be a valid
-        # post-1970 date, but the parser should handle it gracefully
-        timestamp_seconds = 100_000_000  # ~1604 AD
-        size_flags = 512  # chunks, no flags
+    assert metadata is not None and metadata.version == version
+    assert entries == [IndexEntry(0x1234, _REF_DT, size), IndexEntry(0x5678, _REF_DT, size)]
 
-        data = _build_index(
-            magic=SIMPLE_INDEX_MAGIC_V7,
-            version=7,
-            entries=[(hash_val, timestamp_seconds, size_flags)],
-            entry_struct_fmt='<QII',
-        )
-        index_file = tmp_path / "index"
-        index_file.write_bytes(data)
 
-        metadata, entries = parse_index_file(index_file)
+@pytest.mark.parametrize("value", [
+    0, -1, 1, 4096, WINDOWS_EPOCH_OFFSET_MICROSECONDS, 2**63 - 1, -2**63,
+])
+def test_an_entry_without_a_time(tmp_path: Path, value: int):
+    """Not set, the size of a trailer (the cache of a CacheStorage), or out
+    of range. It was 1970 before (#256)."""
+    index_file = tmp_path / "the-real-index"
+    index_file.write_bytes(_build_index(
+        magic=SIMPLE_INDEX_MAGIC, version=9, entries=[(1, value, 256)], entry_struct_fmt="<QqQ",
+    ))
 
-        assert metadata is not None
-        assert metadata.version == 7
-        assert len(entries) == 1
+    _, [entry] = parse_index_file(index_file)
 
-        e = entries[0]
-        assert e.entry_hash == hash_val
-        assert e.entry_size == 512 * 256
-        # Timestamp is before Unix epoch, should be epoch fallback
-        assert e.last_used_time is not None
-
-    def test_v8_parses_same_as_v7(self, tmp_path: Path):
-        """V8 uses same 16-byte entry format as V7."""
-        data = _build_index(
-            magic=SIMPLE_INDEX_MAGIC_V7,
-            version=8,
-            entries=[(0xDEADBEEF, 100000, 256)],
-            entry_struct_fmt='<QII',
-        )
-        index_file = tmp_path / "index"
-        index_file.write_bytes(data)
-
-        metadata, entries = parse_index_file(index_file)
-        assert metadata is not None
-        assert metadata.version == 8
-        assert len(entries) == 1
+    assert entry.last_used_time is None
 
 
 # ---------------------------------------------------------------------------

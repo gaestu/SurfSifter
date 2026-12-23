@@ -51,6 +51,7 @@ from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns
 from extractors._shared.file_unit import file_unit
 from extractors._shared.log_text import EVIDENCE_TEXT_LIMIT
+from extractors._shared.timestamps import webkit_to_iso
 from extractors._shared.unread_json import JsonEntry, json_type, load_json_object, object_at, part_at, read_entries
 from extractors._shared.unread_parts import UnreadParts
 from .._parsers import detect_browser_from_path, domain_and_scheme, extract_profile_from_path
@@ -782,6 +783,10 @@ class ChromiumPermissionsExtractor(BaseExtractor):
 
                 if setting_code is not None:
                     found_setting_values.add(setting_code)
+                expiration = entry.integer("expiration")
+                # 0, which Chromium writes as the text "0", is no end (#256).
+                # A value that cannot be used is an end that is not known
+                has_end = bool(entry.data.get("expiration") if expiration is None else expiration)
                 return {
                     **source,
                     "origin": origin,
@@ -792,8 +797,8 @@ class ChromiumPermissionsExtractor(BaseExtractor):
                     "raw_type": perm_type,
                     "raw_value": setting_code,
                     "granted_at_utc": modified_utc,
-                    "expires_at_utc": entry.webkit_iso("expiration"),
-                    "expires_type": "expiring" if entry.data.get("expiration") else "permanent",
+                    "expires_at_utc": webkit_to_iso(expiration),
+                    "expires_type": "expiring" if has_end else "permanent",
                 }
 
             # A JSON text can hold characters SQLite cannot store

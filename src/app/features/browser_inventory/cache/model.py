@@ -156,7 +156,8 @@ def get_cache_entries(
     if browser:
         sql += _browser_condition(conn, browser, params)
 
-    sql += " ORDER BY last_seen_utc DESC LIMIT ? OFFSET ?"
+    # The id keeps the pages apart: many entries have no time (#256)
+    sql += " ORDER BY last_seen_utc DESC, id LIMIT ? OFFSET ?"
     params.append(limit)
     params.append(offset)
 

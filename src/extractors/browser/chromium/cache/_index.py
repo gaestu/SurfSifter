@@ -18,22 +18,25 @@ from ._schemas import (
     SIMPLE_INDEX_ACCEPTED_MAGICS,
     SIMPLE_INDEX_VERSION,
     SIMPLE_INDEX_MIN_VERSION,
-    SIMPLE_INDEX_V9_ENTRY_FORMAT_VERSION,
+    SIMPLE_INDEX_PACKED_SIZE_VERSION,
     WINDOWS_EPOCH_OFFSET_MICROSECONDS,
 )
 
 LOGGER = get_logger("extractors.cache_simple.index")
 
-# Seconds between Windows FILETIME epoch (1601) and Unix epoch (1970)
-_WINDOWS_EPOCH_OFFSET_SECONDS = 11644473600
+
+# One entry, the same in every version (simple_index.cc, EntryMetadata::Serialize)
+_ENTRY = struct.Struct("<QqQ")
+# The size without the in-memory data in the lowest 8 bits
+_PACKED_SIZE_MASK = ~0xFF
 
 
 @dataclass
 class IndexEntry:
     """Parsed entry from the cache index file."""
     entry_hash: int  # 64-bit hash of the cache key (URL)
-    last_used_time: datetime  # When the entry was last accessed
-    entry_size: int  # Size in bytes (stored as 256-byte chunks in file)
+    last_used_time: Optional[datetime]  # When the entry was last accessed; None: the index has no time for it
+    entry_size: int  # Size in bytes (since version 8 rounded up to 256)
 
 
 @dataclass
@@ -47,6 +50,23 @@ class IndexMetadata:
     cache_last_modified: Optional[datetime] = None
 
 
+def _last_used_time(value: int) -> Optional[datetime]:
+    """
+    The time an index entry holds, None when it holds none.
+
+    The field is in microseconds since 1601. It is 0 when the time is not
+    set. In the index of a CacheStorage cache it is no time in newer versions
+    (Chrome 65 still wrote one): Chromium keeps the size of the trailer to
+    prefetch there, a number far below 1970 (#256).
+    """
+    if value <= WINDOWS_EPOCH_OFFSET_MICROSECONDS:
+        return None
+    try:
+        return datetime.fromtimestamp((value - WINDOWS_EPOCH_OFFSET_MICROSECONDS) / 1_000_000, tz=timezone.utc)
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
 def parse_index_file(file_path: Path) -> Tuple[Optional[IndexMetadata], List[IndexEntry]]:
     """
     Parse a Chromium simple cache index file.
@@ -55,11 +75,9 @@ def parse_index_file(file_path: Path) -> Tuple[Optional[IndexMetadata], List[Ind
     1. Pickle header: payload_size (uint32) + CRC (uint32)
     2. Index metadata: magic (uint64), version (uint32), entry_count (uint64),
        cache_size (uint64), write_reason (uint32)
-    3. Entries (format depends on version):
-       V7-V8 (16 bytes): hash_key (uint64) + seconds_since_1601 (uint32)
-                          + size_chunks_and_flags (uint32)
-       V9+   (24 bytes): hash_key (uint64) + last_used_us_since_1601 (int64)
-                          + size_chunks (uint32) + in_memory_data (uint32)
+    3. Entries, 24 bytes each: hash_key (uint64), last used (int64, see
+       ``_last_used_time``), size (uint64; since version 8 its lowest 8 bits
+       are other data)
     4. Final data: cache_last_modified (int64)
 
     Args:
@@ -137,78 +155,20 @@ def parse_index_file(file_path: Path) -> Tuple[Optional[IndexMetadata], List[Ind
             write_reason=write_reason,
         )
 
-        # Parse entries — format depends on version.
-        # V7-V8 (16 bytes per entry):
-        #   hash_key (uint64) + last_used_seconds_since_1601 (uint32)
-        #   + size_chunks_and_flags (uint32)
-        # V9+ (24 bytes per entry):
-        #   hash_key (uint64) + last_used_us_since_1601 (int64)
-        #   + size_chunks (uint32) + in_memory_data (uint32)
-        is_v9_format = version >= SIMPLE_INDEX_V9_ENTRY_FORMAT_VERSION
-        entry_size_on_disk = 24 if is_v9_format else 16
-
+        # Each entry: hash_key (uint64), last_used (int64), size (uint64)
         for i in range(entry_count):
-            if len(data) < offset + entry_size_on_disk:
+            if len(data) < offset + _ENTRY.size:
                 LOGGER.warning("Index file truncated at entry %d/%d: %s", i, entry_count, file_path)
                 break
-
-            entry_hash = struct.unpack_from('<Q', data, offset)[0]
-            offset += 8
-
-            if is_v9_format:
-                # V9+: 8-byte Chrome timestamp (microseconds since 1601-01-01)
-                last_used_us = struct.unpack_from('<q', data, offset)[0]
-                offset += 8
-
-                size_chunks = struct.unpack_from('<I', data, offset)[0]
-                offset += 4
-                # in_memory_data (uint32) — not needed for forensics
-                offset += 4
-
-                entry_size_chunks = size_chunks & 0x3FFFFFFF
-                entry_size_bytes = entry_size_chunks * 256
-
-                # Convert Chrome timestamp to datetime
-                if last_used_us > WINDOWS_EPOCH_OFFSET_MICROSECONDS:
-                    try:
-                        unix_us = last_used_us - WINDOWS_EPOCH_OFFSET_MICROSECONDS
-                        last_used_time = datetime.fromtimestamp(
-                            unix_us / 1_000_000, tz=timezone.utc
-                        )
-                    except (ValueError, OSError):
-                        last_used_time = datetime.fromtimestamp(0, tz=timezone.utc)
-                elif last_used_us > 0:
-                    # Positive but before Unix epoch — still valid forensic data
-                    last_used_time = datetime.fromtimestamp(0, tz=timezone.utc)
-                else:
-                    last_used_time = datetime.fromtimestamp(0, tz=timezone.utc)
-            else:
-                # V7-V8: 4-byte timestamp (seconds since 1601-01-01)
-                last_used_seconds_since_1601 = struct.unpack_from('<I', data, offset)[0]
-                offset += 4
-
-                size_and_flags = struct.unpack_from('<I', data, offset)[0]
-                offset += 4
-
-                entry_size_chunks = size_and_flags & 0x3FFFFFFF
-                entry_size_bytes = entry_size_chunks * 256
-
-                # Convert from seconds since Windows FILETIME epoch (1601)
-                if last_used_seconds_since_1601 > _WINDOWS_EPOCH_OFFSET_SECONDS:
-                    try:
-                        unix_seconds = last_used_seconds_since_1601 - _WINDOWS_EPOCH_OFFSET_SECONDS
-                        last_used_time = datetime.fromtimestamp(
-                            unix_seconds, tz=timezone.utc
-                        )
-                    except (ValueError, OSError):
-                        last_used_time = datetime.fromtimestamp(0, tz=timezone.utc)
-                else:
-                    last_used_time = datetime.fromtimestamp(0, tz=timezone.utc)
-
+            entry_hash, last_used_us, packed_size = _ENTRY.unpack_from(data, offset)
+            offset += _ENTRY.size
             entries.append(IndexEntry(
                 entry_hash=entry_hash,
-                last_used_time=last_used_time,
-                entry_size=entry_size_bytes,
+                last_used_time=_last_used_time(last_used_us),
+                entry_size=(
+                    packed_size & _PACKED_SIZE_MASK
+                    if version >= SIMPLE_INDEX_PACKED_SIZE_VERSION else packed_size
+                ),
             ))
 
         # Parse final data: cache_last_modified (int64)

@@ -546,6 +546,36 @@ def test_columns_the_extractor_names_are_not_compared(evidence_db):
 
 
 # ---- tags: many of them
+@pytest.mark.parametrize("tagged, new, expected", [
+    # Corrected by this ingestion: the place among the equal rows decides
+    ([2], [None, "b"], [1]),
+    ([1], [None, "b"], [0]),
+    ([1, 2], [None, "b"], [0, 1]),
+    # Equal in the left-out column too: that one, in whatever order
+    ([2], ["old-2", "old-1"], [0]),
+    ([2], ["x", "y", "old-2"], [2]),
+    ([1, 2], ["x", "old-1"], [1, 0]),
+    # Another number of rows and none equal: the first, as without the column
+    ([2], ["x", "y", "z"], [0]),
+])
+def test_equal_rows_that_differ_in_a_column_that_is_left_out(evidence_db, tagged, new, expected):
+    """The same cache entry on two partitions (#256): the rows differ only
+    in the times and details, which are left out."""
+    old = [add_url(evidence_db, "https://a.example/", "extractor_a", last_seen_utc=f"old-{n}") for n in (1, 2)]
+    for number in tagged:
+        add_tag(evidence_db, f"tag-{number}", "url", old[number - 1])
+    rows = ExtractorRows(evidence_db, EVIDENCE, "extractor_a", ("urls",), not_compared={"urls": ("last_seen_utc",)})
+    rows.mark()
+    rows.note_tagged_rows()
+    rows.delete_earlier()
+    ids = [add_url(evidence_db, "https://a.example/", "extractor_a", "run-2", last_seen_utc=time) for time in new]
+
+    result = rows.carry_tags()
+
+    assert (result.carried, result.lost) == (len(tagged), [])
+    assert [tags_of(evidence_db, "url", ids[place]) for place in expected] == [[f"tag-{n}"] for n in tagged]
+
+
 def test_the_new_rows_are_read_once_whatever_the_number_of_tags(evidence_db):
     old = [add_url(evidence_db, f"https://a.example/{number}", "chromium_history") for number in range(400)]
     for row_id in old[::2]:

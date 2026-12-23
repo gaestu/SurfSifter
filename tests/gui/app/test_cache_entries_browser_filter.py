@@ -176,3 +176,22 @@ def test_an_entry_whose_details_are_no_object_is_shown_without_them(qtbot, env, 
 
     assert tab._model.total_count() == tab._model.rowCount() == 2
     assert tab._model.get_row_data(0).get("stream0_size") is None
+
+
+def test_pages_of_entries_without_a_time(env) -> None:
+    """Many entries have no time (#256): the pages hold every row once."""
+    conn = env.db.get_evidence_conn(env.evidence_id, env.label)
+    with conn:
+        insert_urls(conn, env.evidence_id, [
+            {"url": f"https://none.example/{i}", "discovered_by": "cache_simple:1:run", "source_path": f"x{i}",
+             "last_seen_utc": None if i % 3 else "2024-01-01T00:00:00+00:00", "run_id": "run"}
+            for i in range(700)
+        ])
+    with sqlite3.connect(env.ctx.evidence_db_path()) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = [row for offset in range(0, 700, 70)
+                for row in get_cache_entries(conn, env.evidence_id, limit=70, offset=offset)]
+    ids = [row["id"] for row in rows]
+    with_time = [row["id"] for row in rows if row["last_seen_utc"]]
+    assert ids == sorted(with_time) + sorted(set(ids) - set(with_time))
+    assert len(set(ids)) == 700

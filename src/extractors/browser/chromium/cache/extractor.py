@@ -257,10 +257,13 @@ class CacheSimpleExtractor(BaseExtractor):
     )
     # The names it writes into discovered_by
     ingestion_discovered_by = ("cache_simple", "cache_blockfile", "cache_blockfile_orphan", "cache_appcache")
-    # A cache entry without a time in the index gets the time of the
-    # ingestion as first and last seen: not compared when a tag looks for
-    # the equal new row
-    ingestion_not_compared = {"urls": ("first_seen_utc", "last_seen_utc")}
+    # Not compared when a tag looks for the equal new row, so that it finds
+    # the row of an earlier version (#256): that stored the time of the
+    # ingestion or 1970 for a cache entry without a time, and another
+    # index_entry_size in the details ("tags"). The path, the cache key and
+    # the file or the offset tell the entries apart, but for the same entry
+    # on two partitions: there an equal row, then the order decides
+    ingestion_not_compared = {"urls": ("first_seen_utc", "last_seen_utc", "tags")}
 
     @property
     def metadata(self) -> ExtractorMetadata:

@@ -217,6 +217,28 @@ class TestPermissions:
         run.ingest()
         assert run.values("SELECT url FROM urls") == ["https://a.example:443", "https://b.example:443"]
 
+    @pytest.mark.parametrize("entry, stored", [
+        ({}, (None, "permanent")),
+        ({"expiration": None}, (None, "permanent")),
+        ({"expiration": ""}, (None, "permanent")),
+        ({"expiration": 0}, (None, "permanent")),
+        # As Chromium writes a permission without an end (#256)
+        ({"expiration": "0"}, (None, "permanent")),
+        ({"expiration": TIME}, (ISO, "expiring")),
+        ({"expiration": int(TIME)}, (ISO, "expiring")),
+    ])
+    def test_the_end_of_a_permission(self, start, entry, stored):
+        run = start(ChromiumPermissionsExtractor, _exceptions(notifications={A: {"setting": 1, **entry}}))
+        run.ingest().assert_success(DEFAULT)
+        assert run.rows("SELECT expires_at_utc, expires_type FROM site_permissions") == [stored]
+
+    def test_an_end_that_cannot_be_used_is_counted_once(self, start):
+        run = start(ChromiumPermissionsExtractor, _exceptions(notifications={A: {"setting": 1, "expiration": "x"}}))
+        run.ingest()
+        assert run.rows("SELECT expires_at_utc, expires_type FROM site_permissions") == [(None, "expiring")]
+        status, note = run.inventory[DEFAULT]
+        assert status == "partial" and "1 value(s)" in note
+
     def test_a_type_of_the_registry_is_known(self, start):
         run = start(ChromiumPermissionsExtractor, _exceptions(keyboard_lock={A: {"setting": 1}}, new_type={A: {"setting": 1}}))
         run.ingest().assert_success(DEFAULT)
