@@ -44,12 +44,15 @@ import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, TypeVar, Union
 
 from core.logging import get_logger
+from extractors._shared.unread_parts import PartNotRead, RowsNotRead, UnreadParts
 
 
 LOGGER = get_logger("extractors.browser.ie_legacy.ese_reader")
+
+T = TypeVar("T")
 
 
 # ============================================================================
@@ -106,6 +109,8 @@ class ESERecord:
     """
     table_name: str
     values: Dict[str, Any] = field(default_factory=dict)
+    # Columns whose value could not be read (None in ``values``), with the error
+    unread: Dict[str, str] = field(default_factory=dict)
 
     def __getitem__(self, key: str) -> Any:
         return self.values.get(key)
@@ -121,6 +126,12 @@ class ESERecord:
 
     def items(self):
         return self.values.items()
+
+    def count_unread(self, columns: Sequence[str], counter: RowsNotRead) -> None:
+        """Count the values of ``columns`` that could not be read."""
+        for column in columns:
+            if column in self.unread:
+                counter.add(PartNotRead(f"{column} could not be read: {self.unread[column]}"))
 
 
 @dataclass
@@ -278,25 +289,37 @@ class ESEReader:
         table_name: str,
         columns: Optional[List[str]] = None,
         limit: Optional[int] = None,
+        *,
+        unread_records: Optional[RowsNotRead] = None,
     ) -> Iterator[ESERecord]:
         """
         Read records from a table.
+
+        A value that cannot be read is None and named in ``ESERecord.unread``.
+        A table whose pages are overwritten with zeros is read as one without
+        a record: the library gives no error for it.
 
         Args:
             table_name: Name of the table to read
             columns: Optional list of column names to include (None = all)
             limit: Optional maximum number of records to return
+            unread_records: Counts the records that cannot be read; they are
+                left out. Without it such a record raises ``PartNotRead``
 
         Yields:
             ESERecord objects with field values
+
+        Raises:
+            PartNotRead: The database has no such table, the table cannot be
+                read, or reading stopped after some records
         """
         if self._db is None:
             raise RuntimeError("Database not open")
 
         if self._backend == "libesedb":
-            yield from self._read_table_libesedb(table_name, columns, limit)
+            yield from self._read_table_libesedb(table_name, columns, limit, unread_records)
         elif self._backend == "dissect":
-            yield from self._read_table_dissect(table_name, columns, limit)
+            yield from self._read_table_dissect(table_name, columns, limit, unread_records)
 
     # ========================================================================
     # libesedb Backend Implementation
@@ -315,18 +338,22 @@ class ESEReader:
         table_name: str,
         columns: Optional[List[str]],
         limit: Optional[int],
+        unread_records: Optional[RowsNotRead] = None,
     ) -> Iterator[ESERecord]:
         """Read table using libesedb backend."""
-        table = self._get_libesedb_table(table_name)
+        try:
+            table = self._get_libesedb_table(table_name)
+            if table is not None:
+                # Build column name -> index mapping
+                col_map = {}
+                for i in range(table.number_of_columns):
+                    col = table.get_column(i)
+                    col_map[col.name] = (i, col)
+                number_of_records = table.number_of_records
+        except Exception as error:
+            raise PartNotRead(f"the table {table_name} could not be read: {error}") from error
         if table is None:
-            LOGGER.warning("Table not found: %s", table_name)
-            return
-
-        # Build column name -> index mapping
-        col_map = {}
-        for i in range(table.number_of_columns):
-            col = table.get_column(i)
-            col_map[col.name] = (i, col)
+            raise PartNotRead(f"the database has no table {table_name}")
 
         # Determine which columns to read
         if columns is None:
@@ -335,38 +362,55 @@ class ESEReader:
             read_columns = [c for c in columns if c in col_map]
 
         count = 0
-        for i in range(table.number_of_records):
+        for i in range(number_of_records):
             if limit is not None and count >= limit:
                 break
 
-            record = table.get_record(i)
-            values = {}
+            try:
+                record = table.get_record(i)
+            except Exception as error:
+                if unread_records is None:
+                    raise PartNotRead(
+                        f"record {i} of {table_name} could not be read: {error}", rows_read=i
+                    ) from error
+                unread_records.add(error)
+                continue
 
+            result = ESERecord(table_name=table_name)
             for col_name in read_columns:
                 col_idx, col_def = col_map[col_name]
                 try:
-                    value = self._get_libesedb_value(record, col_idx, col_def)
-                    values[col_name] = value
+                    result.values[col_name] = self._get_libesedb_value(record, col_idx, col_def)
                 except Exception as e:
                     LOGGER.debug(
                         "Failed to read column %s in record %d: %s",
                         col_name, i, e
                     )
-                    values[col_name] = None
+                    result.values[col_name] = None
+                    result.unread[col_name] = str(e)
 
-            yield ESERecord(table_name=table_name, values=values)
+            yield result
             count += 1
 
     def _get_libesedb_value(self, record, col_idx: int, col_def) -> Any:
         """Extract value from libesedb record."""
+        col_type = col_def.type
+        text = col_type in (pyesedb.column_types.TEXT, pyesedb.column_types.LARGE_TEXT)
+
+        # A long text or binary value lies outside the record, which holds
+        # its key only: get_value_data would give the key as if it were the
+        # value (#233). libesedb raises for a key of 8 bytes, which it does
+        # not support; the value is then one that could not be read.
+        if record.is_long_value(col_idx):
+            long_value = record.get_value_data_as_long_value(col_idx)
+            return long_value.get_data_as_string() if text else long_value.get_data()
+
         # Check for NULL
-        if not record.is_long_value(col_idx) and record.get_value_data(col_idx) is None:
+        if record.get_value_data(col_idx) is None:
             return None
 
-        col_type = col_def.type
-
         # Text types
-        if col_type in (pyesedb.column_types.TEXT, pyesedb.column_types.LARGE_TEXT):
+        if text:
             return record.get_value_data_as_string(col_idx)
 
         # Integer types
@@ -463,13 +507,13 @@ class ESEReader:
         table_name: str,
         columns: Optional[List[str]],
         limit: Optional[int],
+        unread_records: Optional[RowsNotRead] = None,
     ) -> Iterator[ESERecord]:
         """Read table using dissect.esedb backend."""
         try:
             table = self._db.table(table_name)
         except KeyError:
-            LOGGER.warning("Table not found: %s", table_name)
-            return
+            raise PartNotRead(f"the database has no table {table_name}") from None
 
         # Get column names
         all_columns = [col.name for col in table.columns]
@@ -479,22 +523,33 @@ class ESEReader:
             read_columns = [c for c in columns if c in all_columns]
 
         count = 0
-        for record in table.records():
-            if limit is not None and count >= limit:
-                break
+        records = iter(table.records())
+        while limit is None or count < limit:
+            # The library reads the records one after the other: after an
+            # error there is no next one (``unread_records`` stays unused)
+            try:
+                record = next(records)
+            except StopIteration:
+                return
+            except Exception as error:
+                raise PartNotRead(
+                    f"reading {table_name} stopped after {count} record(s): {error}",
+                    rows_read=count,
+                ) from error
 
-            values = {}
+            result = ESERecord(table_name=table_name)
             for col_name in read_columns:
                 try:
-                    values[col_name] = getattr(record, col_name, None)
+                    result.values[col_name] = getattr(record, col_name, None)
                 except Exception as e:
                     LOGGER.debug(
                         "Failed to read column %s: %s",
                         col_name, e
                     )
-                    values[col_name] = None
+                    result.values[col_name] = None
+                    result.unread[col_name] = str(e)
 
-            yield ESERecord(table_name=table_name, values=values)
+            yield result
             count += 1
 
 
@@ -509,23 +564,124 @@ class WebCacheReader(ESEReader):
     Provides helper methods for common WebCache operations.
     """
 
-    def get_containers(self) -> List[Dict[str, Any]]:
+    def get_containers(self, *, unread: Optional[UnreadParts] = None) -> List[Dict[str, Any]]:
         """
         Get list of containers from the Containers table.
 
+        Args:
+            unread: Counts the records that cannot be read, or whose id or
+                name cannot: containers that are then not known. Without it
+                such a record raises ``PartNotRead``
+
         Returns:
-            List of container metadata dicts
+            List of container metadata dicts; ``unread`` holds the columns
+            whose value could not be read, with the error
+
+        Raises:
+            PartNotRead: The database has no table ``Containers`` (every
+                WebCache has it) with these columns, or it cannot be read
         """
+        unread_records = unread.rows("Containers", "record(s)") if unread is not None else None
         containers = []
-        for record in self.read_table("Containers"):
+        for record in self.read_table("Containers", unread_records=unread_records):
+            try:
+                for name in ("ContainerId", "Name"):
+                    _require_value(record, name)
+            except _ValueNotRead as error:
+                if unread_records is None:
+                    raise
+                unread_records.add(error)
+                continue
             containers.append({
                 "container_id": record.get("ContainerId"),
                 "name": record.get("Name"),
                 "directory": record.get("Directory"),
                 "secure_directories": record.get("SecureDirectories"),
                 "partition_id": record.get("PartitionId"),
+                "unread": record.unread,
             })
         return containers
+
+
+class _ValueNotRead(PartNotRead):
+    """One value of a record could not be read."""
+
+
+def _require_value(record: ESERecord, column: str) -> None:
+    """Raise ``PartNotRead`` when the table has no such column, and
+    ``_ValueNotRead`` when the value of the record could not be read."""
+    if column in record.unread:
+        raise _ValueNotRead(f"{column} could not be read: {record.unread[column]}")
+    if column not in record:
+        raise PartNotRead(f"the table {record.table_name} has no column {column}")
+
+
+def read_containers(
+    reader: WebCacheReader,
+    containers: Sequence[Dict[str, Any]],
+    columns: Sequence[str],
+    convert: Callable[[ESERecord, Dict[str, Any]], Optional[T]],
+    unread: UnreadParts,
+    callbacks: Any,
+) -> List[T]:
+    """
+    The records of some containers of a WebCache, each through ``convert``.
+
+    What cannot be read is added to ``unread``, and the rest is read: a whole
+    container, a record, or a value of ``columns`` (its record is kept, with
+    None for the value; without its ``Url`` a record is left out).
+
+    A container that is listed and has no table is no error: databases that
+    were closed cleanly have such containers too (#233). The log of the run
+    names it.
+
+    Args:
+        reader: The open WebCache
+        containers: The containers to read, of ``get_containers``
+        columns: The columns ``convert`` uses besides ``Url``; no other is
+            read.
+        convert: Makes the row of a record and its container; None for a
+            record that gives no row. What it raises is a record that cannot
+            be used
+        unread: Takes what could not be read
+        callbacks: Callbacks of the run
+
+    Raises:
+        PartNotRead: Something could not be read and no record was
+    """
+    result: List[T] = []
+    tables = set(reader.tables())
+    for container in containers:
+        table_name = f"Container_{container.get('container_id')}"
+        name = f"{table_name} ({container.get('name')})"
+        if table_name not in tables:
+            callbacks.on_log(f"The container {name} has no table: nothing to read", "info")
+            continue
+
+        callbacks.on_log(f"Reading {name}", "info")
+        unread_records = unread.rows(name, "record(s)")
+        try:
+            for record in reader.read_table(
+                table_name, ["Url", *columns], unread_records=unread_records
+            ):
+                try:
+                    _require_value(record, "Url")
+                except _ValueNotRead as error:
+                    unread_records.add(error)
+                    continue
+                try:
+                    row = convert(record, container)
+                except Exception as error:
+                    unread_records.add(error)
+                    continue
+                if row is None:
+                    continue
+                result.append(row)
+                record.count_unread(columns, unread.rows(name, "value(s) of kept records"))
+        except PartNotRead as error:
+            unread.add(name, error)
+    unread.raise_if_nothing(result)
+    return result
 
 
 def check_ese_available() -> tuple[bool, str]:

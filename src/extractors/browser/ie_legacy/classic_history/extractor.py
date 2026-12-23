@@ -441,7 +441,10 @@ class IEClassicHistoryExtractor(BaseExtractor):
                 total_urls += len(url_records)
 
             except Exception as e:
-                error_msg = f"Failed to parse {file_entry.get('extracted_path')}: {e}"
+                error_msg = (
+                    f"Failed to parse {file_entry.get('logical_path', '')} "
+                    f"(copy {file_entry.get('extracted_path')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
@@ -643,6 +646,9 @@ class IEClassicHistoryExtractor(BaseExtractor):
         Full IE5 header/record parsing is deferred. Currently extracts URLs
         found as ASCII or UTF-16LE strings in the binary content.
 
+        An error goes to the caller, which reports the file as one that
+        could not be ingested; none of its rows are kept (#233).
+
         Returns:
             Tuple of (history_records, url_records)
         """
@@ -655,53 +661,49 @@ class IEClassicHistoryExtractor(BaseExtractor):
         history_records: List[Dict] = []
         url_records: List[Dict] = []
 
-        try:
-            data = dat_path.read_bytes()
-            urls_found = self._extract_urls_from_binary(data)
+        data = dat_path.read_bytes()
+        urls_found = self._extract_urls_from_binary(data)
 
-            callbacks.on_log(
-                f"Found {len(urls_found)} URLs in {dat_path.name}",
-                "info",
-            )
+        callbacks.on_log(
+            f"Found {len(urls_found)} URLs in {dat_path.name}",
+            "info",
+        )
 
-            for url in urls_found:
-                domain = None
-                scheme = None
-                try:
-                    parsed = urlparse(url)
-                    scheme = parsed.scheme or None
-                    domain = parsed.netloc or None
-                except Exception:
-                    pass
+        for url in urls_found:
+            domain = None
+            scheme = None
+            try:
+                parsed = urlparse(url)
+                scheme = parsed.scheme or None
+                domain = parsed.netloc or None
+            except Exception:
+                pass
 
-                history_records.append({
-                    "url": url,
-                    "title": "",
-                    "visit_time_utc": None,
-                    "visit_count": 1,
-                    "browser": browser,
-                    "profile": user,
-                    "source_path": source_path,
-                    "discovered_by": discovered_by,
-                    "run_id": run_id,
-                    "partition_index": partition_index,
-                    "notes": "Recovered from History.IE5 (regex extraction)",
-                })
+            history_records.append({
+                "url": url,
+                "title": "",
+                "visit_time_utc": None,
+                "visit_count": 1,
+                "browser": browser,
+                "profile": user,
+                "source_path": source_path,
+                "discovered_by": discovered_by,
+                "run_id": run_id,
+                "partition_index": partition_index,
+                "notes": "Recovered from History.IE5 (regex extraction)",
+            })
 
-                url_records.append({
-                    "url": url,
-                    "domain": domain,
-                    "scheme": scheme,
-                    "source_path": source_path,
-                    "discovered_by": discovered_by,
-                    "run_id": run_id,
-                    "first_seen_utc": None,
-                    "last_seen_utc": None,
-                    "notes": f"IE classic history (History.IE5), User: {user}",
-                })
-
-        except Exception as e:
-            LOGGER.warning("Error parsing History.IE5 file %s: %s", dat_path, e)
+            url_records.append({
+                "url": url,
+                "domain": domain,
+                "scheme": scheme,
+                "source_path": source_path,
+                "discovered_by": discovered_by,
+                "run_id": run_id,
+                "first_seen_utc": None,
+                "last_seen_utc": None,
+                "notes": f"IE classic history (History.IE5), User: {user}",
+            })
 
         return history_records, url_records
 

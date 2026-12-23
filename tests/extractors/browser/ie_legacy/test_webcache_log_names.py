@@ -183,7 +183,7 @@ class FakeWebCacheReader:
     def tables(self):
         return []
 
-    def get_containers(self):
+    def get_containers(self, **kwargs):
         return []
 
     def read_table(self, table_name, *args, **kwargs):

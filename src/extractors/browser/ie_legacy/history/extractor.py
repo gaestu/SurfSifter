@@ -32,6 +32,7 @@ from PySide6.QtWidgets import QWidget
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_unit import file_unit
+from ...._shared.unread_parts import UnreadParts
 from ...._shared.transaction_state import ESE_DATABASE, report_read_state
 from ...._shared.extracted_paths import (
     inventory_path,
@@ -46,8 +47,10 @@ from .._patterns import (
 )
 from .._ese_reader import (
     ESE_AVAILABLE,
+    ESERecord,
     WebCacheReader,
     check_ese_available,
+    read_containers,
 )
 from .._timestamps import filetime_to_iso, filetime_to_datetime
 from core.logging import get_logger
@@ -290,6 +293,7 @@ class IEHistoryExtractor(BaseExtractor):
                 )
 
                 # Parse and insert records; a file that fails leaves no row
+                unread = UnreadParts("IE History", file_entry.get("logical_path", ""), db_path)
                 with file_unit(evidence_conn) as conn:
                     records, urls = self._parse_and_insert_history(
                         db_path,
@@ -298,22 +302,29 @@ class IEHistoryExtractor(BaseExtractor):
                         evidence_id,
                         conn,
                         callbacks,
+                        unread=unread,
                     )
 
-                    # Update inventory with ingestion status
+                    # A file read in part is not "ok" (#233)
                     update_inventory_ingestion_status(
                         conn,
                         inventory_id=inventory_id,
-                        status="ok",
+                        status=unread.status,
                         urls_parsed=urls,
                         records_parsed=records,
+                        notes=unread.note,
                     )
 
                 total_records += records
                 total_urls += urls
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to parse {file_entry.get('extracted_path')}: {e}"
+                error_msg = (
+                    f"Failed to parse {file_entry.get('logical_path', '')} "
+                    f"(copy {file_entry.get('extracted_path')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
@@ -368,9 +379,15 @@ class IEHistoryExtractor(BaseExtractor):
         evidence_id: int,
         evidence_conn,
         callbacks: ExtractorCallbacks,
+        *,
+        unread: UnreadParts,
     ) -> tuple[int, int]:
         """
         Parse WebCache history and insert into database.
+
+        What cannot be read is added to ``unread`` and reported; the rest is
+        stored (#233). Raises when the database cannot be opened, or something
+        could not be read and no record gave a row.
 
         Returns:
             Tuple of (records_inserted, unique_urls)
@@ -381,118 +398,62 @@ class IEHistoryExtractor(BaseExtractor):
         partition_index = file_entry.get("partition_index", 0)
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
 
-        records = []
-        url_set = set()
+        def history_record(record: ESERecord, container: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            raw_url = record.get("Url")
+            if not raw_url:
+                return None
 
-        try:
-            with WebCacheReader(db_path) as reader:
-                # Log available tables
-                tables = reader.tables()
-                LOGGER.debug("WebCache tables: %s", tables)
+            # WebCache URLs have format: "Visited: username@http://..." or just "http://..."
+            # Also handle: "username@http://..." without "Visited: " prefix
+            url = self._extract_url_from_webcache_entry(raw_url)
 
-                # Get containers to find ALL History containers
-                # WebCache can have multiple History containers for different contexts
-                # Also include MSHist containers (per-day browsing history)
-                containers = reader.get_containers()
-                history_containers = [
-                    c for c in containers
-                    if (name := c.get("name")) and (
-                        name == "History"
-                        or name.startswith("MSHist")
-                    )
-                ]
+            # Skip empty URLs only (ingest all schemes: http, https, file, res, mailto, etc.)
+            if not url:
+                return None
 
-                if not history_containers:
-                    callbacks.on_log(f"No History container found in {db_path.name}", "warning")
-                    return 0, 0
+            accessed_time = record.get("AccessedTime")
+            # Build record for browser_history table
+            return {
+                "url": url,
+                "title": self._title_of(record),
+                "visit_time_utc": filetime_to_iso(accessed_time) if accessed_time else None,
+                "visit_count": record.get("AccessCount") or 1,
+                "browser": browser,
+                "profile": user,
+                "source_path": source_path,
+                "discovered_by": discovered_by,
+                "run_id": run_id,
+                "partition_index": partition_index,
+            }
 
+        with WebCacheReader(db_path) as reader:
+            # Get containers to find ALL History containers
+            # WebCache can have multiple History containers for different contexts
+            # Also include MSHist containers (per-day browsing history)
+            containers = reader.get_containers(unread=unread)
+            history_containers = [
+                c for c in containers
+                if (name := c.get("name")) and (
+                    name == "History"
+                    or name.startswith("MSHist")
+                )
+            ]
+            if history_containers:
                 callbacks.on_log(
                     f"Found {len(history_containers)} History container(s) in {db_path.name}",
                     "info"
                 )
+            else:
+                callbacks.on_log(f"No History container found in {db_path.name}", "warning")
 
-                # Process ALL History containers
-                for history_container in history_containers:
-                    container_id = history_container.get("container_id")
-                    history_table = f"Container_{container_id}"
-
-                    if history_table not in tables:
-                        callbacks.on_log(f"History table {history_table} not found", "warning")
-                        continue
-
-                    callbacks.on_log(f"Reading history from {history_table}", "info")
-
-                    # Parse history entries
-                    for record in reader.read_table(history_table):
-                        raw_url = record.get("Url")
-                        if not raw_url:
-                            continue
-
-                        # WebCache URLs have format: "Visited: username@http://..." or just "http://..."
-                        # Also handle: "username@http://..." without "Visited: " prefix
-                        url = self._extract_url_from_webcache_entry(raw_url)
-
-                        # Skip empty URLs only (ingest all schemes: http, https, file, res, mailto, etc.)
-                        if not url:
-                            continue
-
-                        # Convert timestamps
-                        accessed_time = record.get("AccessedTime")
-                        modified_time = record.get("ModifiedTime")
-                        expiry_time = record.get("ExpiryTime")
-                        access_count = record.get("AccessCount") or 1
-
-                        accessed_iso = filetime_to_iso(accessed_time) if accessed_time else None
-                        modified_iso = filetime_to_iso(modified_time) if modified_time else None
-
-                        # Try to get page title (some WebCache versions store it)
-                        # Note: WebCache typically does NOT store page titles.
-                        # ResponseHeaders contains binary property store data, not text.
-                        # Only use explicit title columns if they exist.
-                        title = record.get("PageTitle") or record.get("Title") or ""
-
-                        # Convert bytes to string if needed (ESE may return bytes)
-                        if isinstance(title, bytes):
-                            try:
-                                title = title.decode("utf-8", errors="replace")
-                            except Exception:
-                                title = ""
-
-                        # Validate title is actually readable text (not binary garbage)
-                        if title:
-                            # Check for binary data indicators (null bytes, excessive non-printable chars)
-                            non_printable = sum(1 for c in title[:100] if ord(c) < 32 and c not in '\t\n\r')
-                            if non_printable > 5 or '\x00' in title:
-                                title = ""  # Binary data, not a real title
-
-                        # Parse URL for domain
-                        try:
-                            parsed = urlparse(url)
-                            domain = parsed.netloc
-                        except Exception:
-                            domain = ""
-
-                        # Build record for browser_history table
-                        history_record = {
-                            "url": url,
-                            "title": title,
-                            "visit_time_utc": accessed_iso,
-                            "visit_count": access_count,
-                            "browser": browser,
-                            "profile": user,
-                            "source_path": source_path,
-                            "discovered_by": discovered_by,
-                            "run_id": run_id,
-                            "partition_index": partition_index,
-                        }
-
-                        records.append(history_record)
-                        url_set.add(url)
-
-        except Exception as e:
-            LOGGER.error("Failed to read WebCache %s: %s", db_path, e, exc_info=True)
-            callbacks.on_error(f"ESE parse error: {e}", str(db_path))
-            return 0, 0
+            # Process ALL History containers
+            records = read_containers(
+                reader, history_containers,
+                ("AccessedTime", "AccessCount", "PageTitle", "Title"),
+                history_record, unread, callbacks,
+            )
+        unread.report(callbacks, LOGGER)
+        url_set = {r["url"] for r in records}
 
         # Batch insert to browser_history table
         if records:
@@ -529,6 +490,28 @@ class IEHistoryExtractor(BaseExtractor):
                 insert_urls(evidence_conn, evidence_id, url_records)
 
         return len(records), len(url_set)
+
+    @staticmethod
+    def _title_of(record: ESERecord) -> str:
+        """
+        The page title of a history record (some WebCache versions store it).
+
+        Note: WebCache typically does NOT store page titles. ResponseHeaders
+        contains binary property store data, not text. Only explicit title
+        columns are used, if they exist.
+        """
+        title = record.get("PageTitle") or record.get("Title") or ""
+
+        # Convert bytes to string if needed (ESE may return bytes)
+        if isinstance(title, bytes):
+            title = title.decode("utf-8", errors="replace")
+
+        # Validate title is actually readable text (not binary garbage):
+        # null bytes, excessive non-printable chars
+        non_printable = sum(1 for c in title[:100] if ord(c) < 32 and c not in '\t\n\r')
+        if non_printable > 5 or '\x00' in title:
+            return ""  # Binary data, not a real title
+        return title
 
     def _extract_url_from_webcache_entry(self, raw_url: str) -> Optional[str]:
         """

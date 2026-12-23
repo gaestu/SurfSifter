@@ -14,6 +14,7 @@ Source: `src/extractors/browser/firefox/`
 - Ingestion (transform + store): parse_history_visits joins moz_historyvisits+moz_places and moz_inputhistory, converts PRTime to ISO, inserts via insert_browser_history_rows and insert_browser_inventory, and aggregates unique URLs into urls via insert_urls.
 - Outputs: Copied DBs + manifest.json + extracted_files audit records; browser_inventory entries; urls table entries.
 - Special behavior: Builds per-visit notes (visit_type, frecency, hidden, typed_input, from_visit) and aggregates first/last seen timestamps by URL.
+- Files read in part (see Extraction → What an ingestion does with the earlier rows, "A file that is read in part"): the visits (`moz_historyvisits`, `moz_places`), the typed input (`moz_inputhistory`) and the search queries (`moz_places_metadata_search_queries`) are read independently. If only the page and time of the search queries cannot be read (`moz_places_metadata`), the terms are stored without them. A visit or a search query whose page title is not valid UTF-8 is kept without it. A file without `moz_inputhistory` or without the search queries is an older one, not a damaged one.
 - Notes: No settings; searches all browsers of the family.
 
 ### FirefoxCookiesExtractor

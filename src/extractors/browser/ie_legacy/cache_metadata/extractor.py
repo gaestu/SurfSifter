@@ -32,6 +32,7 @@ from PySide6.QtWidgets import QWidget
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_unit import file_unit
+from ...._shared.unread_parts import PartNotRead, UnreadParts
 from ...._shared.transaction_state import ESE_DATABASE, report_read_state
 from ...._shared.extracted_paths import (
     inventory_path,
@@ -40,8 +41,10 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
 )
 from .._ese_reader import (
+    ESERecord,
     WebCacheReader,
     check_ese_available,
+    read_containers,
 )
 from .._timestamps import filetime_to_iso
 from core.logging import get_logger
@@ -248,6 +251,7 @@ class IECacheMetadataExtractor(BaseExtractor):
                 )
 
                 # Parse and insert records; a file that fails leaves no row
+                unread = UnreadParts("IE Cache Metadata", file_entry.get("logical_path", ""), db_path)
                 with file_unit(evidence_conn) as conn:
                     entries, urls = self._parse_cache_metadata(
                         db_path,
@@ -256,20 +260,28 @@ class IECacheMetadataExtractor(BaseExtractor):
                         evidence_id,
                         conn,
                         callbacks,
+                        unread=unread,
                     )
 
+                    # A file read in part is not "ok" (#233)
                     update_inventory_ingestion_status(
                         conn,
                         inventory_id=inventory_id,
-                        status="ok",
+                        status=unread.status,
                         records_parsed=entries,
+                        notes=unread.note,
                     )
 
                 total_entries += entries
                 total_urls += urls
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to parse {file_entry.get('extracted_path')}: {e}"
+                error_msg = (
+                    f"Failed to parse {file_entry.get('logical_path', '')} "
+                    f"(copy {file_entry.get('extracted_path')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
@@ -314,9 +326,15 @@ class IECacheMetadataExtractor(BaseExtractor):
         evidence_id: int,
         evidence_conn,
         callbacks: ExtractorCallbacks,
+        *,
+        unread: UnreadParts,
     ) -> tuple[int, int]:
         """
         Parse WebCache Content containers for cache metadata.
+
+        What cannot be read is added to ``unread`` and reported; the rest is
+        stored (#233). Raises when the database cannot be opened, or something
+        could not be read and no record gave a row.
 
         Returns:
             Tuple of (cache_entries, urls_inserted)
@@ -327,118 +345,109 @@ class IECacheMetadataExtractor(BaseExtractor):
         partition_index = file_entry.get("partition_index", 0)
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
 
-        total_entries = 0
-        url_records = []
+        def url_record(record: ESERecord, container: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            url = record.get("Url")
+            if not url:
+                return None
 
-        try:
-            with WebCacheReader(db_path) as reader:
-                containers = reader.get_containers()
+            # Determine if low integrity cache
+            is_low = "low" in container.get("name", "Content").lower()
 
-                # Find Content containers
-                content_containers = [
-                    c for c in containers
-                    if c.get("name") and (
-                        c.get("name").lower().startswith("content") or
-                        "cache" in c.get("name", "").lower()
-                    )
-                ]
+            # Extract metadata
+            accessed_time = record.get("AccessedTime")
+            modified_time = record.get("ModifiedTime")
 
-                if not content_containers:
-                    callbacks.on_log(f"No Content containers found in {db_path.name}", "info")
-                    return 0, 0
+            accessed_iso = filetime_to_iso(accessed_time) if accessed_time else None
+            modified_iso = filetime_to_iso(modified_time) if modified_time else None
 
+            # Size info
+            file_size = record.get("FileSize") or 0
+
+            # Cache directory
+            directory = container.get("directory", "")
+
+            # Response headers may contain content-type
+            content_type = ""
+            response_headers = record.get("ResponseHeaders")
+            if response_headers:
+                if isinstance(response_headers, bytes):
+                    try:
+                        headers = response_headers.decode("utf-8", errors="replace")
+                        for line in headers.split("\r\n"):
+                            if line.lower().startswith("content-type:"):
+                                content_type = line.split(":", 1)[1].strip()
+                                break
+                    except Exception:
+                        pass
+
+            # Build notes
+            notes_parts = []
+            if is_low:
+                notes_parts.append("protected_mode")
+            if content_type:
+                notes_parts.append(f"type={content_type}")
+            if file_size:
+                notes_parts.append(f"size={file_size}")
+            if directory:
+                notes_parts.append(f"dir={directory}")
+            notes_parts.append("cached_resource")
+
+            # Extract domain and scheme from URL
+            domain = None
+            scheme = None
+            try:
+                parsed = urlparse(url)
+                scheme = parsed.scheme or None
+                domain = parsed.netloc or None
+            except Exception:
+                pass
+
+            return {
+                "url": url,
+                "domain": domain,
+                "scheme": scheme,
+                "discovered_by": discovered_by,
+                "source_path": source_path,
+                "run_id": run_id,
+                "first_seen_utc": accessed_iso or modified_iso,
+                "last_seen_utc": accessed_iso or modified_iso,
+                "content_type": content_type or None,
+                "notes": "; ".join(notes_parts) if notes_parts else None,
+            }
+
+        with WebCacheReader(db_path) as reader:
+            containers = reader.get_containers(unread=unread)
+
+            # Find Content containers
+            content_containers = [
+                c for c in containers
+                if c.get("name") and (
+                    c.get("name").lower().startswith("content") or
+                    "cache" in c.get("name", "").lower()
+                )
+            ]
+            if content_containers:
                 callbacks.on_log(
                     f"Found {len(content_containers)} Content container(s)",
                     "info"
                 )
+            else:
+                callbacks.on_log(f"No Content containers found in {db_path.name}", "info")
 
-                for container in content_containers:
-                    container_id = container.get("container_id")
-                    container_name = container.get("name", "Content")
-                    table_name = f"Container_{container_id}"
+            for container in content_containers:
+                if "Directory" in container["unread"]:
+                    # It goes into the notes of every URL of the container
+                    unread.rows("Containers", "value(s) of kept records").add(
+                        PartNotRead(f"Directory could not be read: {container['unread']['Directory']}")
+                    )
 
-                    if table_name not in reader.tables():
-                        continue
-
-                    # Determine if low integrity cache
-                    is_low = "low" in container_name.lower()
-
-                    for record in reader.read_table(table_name):
-                        url = record.get("Url")
-                        if not url:
-                            continue
-
-                        total_entries += 1
-
-                        # Extract metadata
-                        accessed_time = record.get("AccessedTime")
-                        modified_time = record.get("ModifiedTime")
-                        expiry_time = record.get("ExpiryTime")
-                        sync_time = record.get("SyncTime")
-
-                        accessed_iso = filetime_to_iso(accessed_time) if accessed_time else None
-                        modified_iso = filetime_to_iso(modified_time) if modified_time else None
-                        expiry_iso = filetime_to_iso(expiry_time) if expiry_time else None
-
-                        # Size info
-                        file_size = record.get("FileSize") or 0
-
-                        # Cache directory
-                        directory = container.get("directory", "")
-
-                        # Response headers may contain content-type
-                        content_type = ""
-                        response_headers = record.get("ResponseHeaders")
-                        if response_headers:
-                            if isinstance(response_headers, bytes):
-                                try:
-                                    headers = response_headers.decode("utf-8", errors="replace")
-                                    for line in headers.split("\r\n"):
-                                        if line.lower().startswith("content-type:"):
-                                            content_type = line.split(":", 1)[1].strip()
-                                            break
-                                except Exception:
-                                    pass
-
-                        # Build notes
-                        notes_parts = []
-                        if is_low:
-                            notes_parts.append("protected_mode")
-                        if content_type:
-                            notes_parts.append(f"type={content_type}")
-                        if file_size:
-                            notes_parts.append(f"size={file_size}")
-                        if directory:
-                            notes_parts.append(f"dir={directory}")
-                        notes_parts.append("cached_resource")
-
-                        # Extract domain and scheme from URL
-                        domain = None
-                        scheme = None
-                        try:
-                            parsed = urlparse(url)
-                            scheme = parsed.scheme or None
-                            domain = parsed.netloc or None
-                        except Exception:
-                            pass
-
-                        url_records.append({
-                            "url": url,
-                            "domain": domain,
-                            "scheme": scheme,
-                            "discovered_by": discovered_by,
-                            "source_path": source_path,
-                            "run_id": run_id,
-                            "first_seen_utc": accessed_iso or modified_iso,
-                            "last_seen_utc": accessed_iso or modified_iso,
-                            "content_type": content_type or None,
-                            "notes": "; ".join(notes_parts) if notes_parts else None,
-                        })
-
-        except Exception as e:
-            LOGGER.error("Failed to read WebCache %s: %s", db_path, e, exc_info=True)
-            callbacks.on_error(f"ESE parse error: {e}", str(db_path))
-            return 0, 0
+            url_records = read_containers(
+                reader, content_containers,
+                ("AccessedTime", "ModifiedTime", "FileSize", "ResponseHeaders"),
+                url_record, unread, callbacks,
+            )
+        unread.report(callbacks, LOGGER)
+        total_entries = len(url_records)
 
         # Insert URLs in batch; a write error goes to the caller, whose
         # unit takes the rows of this file back and which reports the file

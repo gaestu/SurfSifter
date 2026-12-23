@@ -1,0 +1,392 @@
+"""
+What of one source file could not be read (issues #208 and #233).
+
+A file of an evidence can be readable in part: a table is missing or
+damaged, a row holds a value that cannot be used. A parser that ends without
+a row then makes the file look like an empty one. The pieces here keep the
+two apart, the same way for every extractor:
+
+- A parser raises ``PartNotRead`` where it would end without a row although
+  the part belongs to the file. A table that this or an older version of the
+  browser does not have is no such case.
+- ``UnreadParts`` collects what of one file was not read: whole parts
+  (``add``), single rows, and single values of rows that are kept (``rows``).
+  The extractor stores what was read, writes the warnings (``report``), gives
+  the Browser Inventory row ``status`` and ``note``, and counts the file as
+  failed when the object is true, so that the run does not end ``success``.
+- When something was not read and the file gave no row at all
+  (``raise_if_nothing``), the file goes the way of a file that could not be
+  ingested.
+
+A parser takes the ``UnreadParts`` as an optional argument. Without one it is
+strict and raises ``PartNotRead`` also for a single row, so that no caller
+can miss what was not read.
+
+    unread = UnreadParts("Safari History", source_path, local_path)
+    visits = []
+    try:
+        for visit in parse_history_visits(local_path, unread=unread):
+            visits.append(visit)
+    except PartNotRead as error:
+        unread.add("visits", error)
+    unread.raise_if_nothing(visits)
+    unread.report(callbacks, LOGGER)
+"""
+from __future__ import annotations
+
+import logging
+import sqlite3
+from collections import Counter
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Collection, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar
+
+from .log_text import EVIDENCE_TEXT_LIMIT
+from .sqlite_helpers import SQLiteReadError, open_copy_readonly, table_exists
+
+__all__ = [
+    "PartNotRead",
+    "RowsNotRead",
+    "UnreadParts",
+    "error_text",
+    "has_table",
+    "open_copy",
+    "read_rows",
+    "require_tables",
+    "table_columns",
+]
+
+T = TypeVar("T")
+
+# Reasons of one file that are written out; the names of the containers of a
+# WebCache are evidence, so there can be any number
+MAX_REASONS = 50
+
+
+class PartNotRead(Exception):
+    """
+    A part of a source file could not be read.
+
+    The text says what was found: the file has no such table, the check for
+    the table failed, the query failed, reading stopped, or a row could not
+    be read. ``rows_read`` is the number of rows handed over before reading
+    stopped, without those that were left out (0: nothing of the part was
+    read).
+    """
+
+    def __init__(self, reason: str, *, rows_read: int = 0) -> None:
+        super().__init__(reason)
+        self.rows_read = rows_read
+
+
+class RowsNotRead:
+    """Counts the rows of one part that could not be read, with the reason
+    of the first one."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.first = ""
+
+    def add(self, error: object) -> None:
+        """One more row that is left out."""
+        if self.count == 0:
+            self.first = _reason(error)
+        self.count += 1
+
+
+class UnreadParts:
+    """
+    What of one source file could not be read.
+
+    Args:
+        what: The artifact, as the log names it ("Firefox History")
+        source_path: Path of the file in the evidence
+        copy_path: Its copy in the case folder
+
+    The object is true when something was not read.
+    """
+
+    def __init__(self, what: str, source_path: object, copy_path: object) -> None:
+        self.what = what
+        self.source_path = source_path
+        self.copy_path = copy_path
+        self._parts: List[str] = []
+        # (part, unit) -> counter
+        self._rows: Dict[Tuple[str, str], RowsNotRead] = {}
+
+    def add(self, part: str, error: object) -> None:
+        """``part`` was not read, or not to its end (``PartNotRead.rows_read``)."""
+        in_full = " in full" if getattr(error, "rows_read", 0) else ""
+        self._parts.append(f"{_cut(part)} not read{in_full}: {_reason(error)}")
+
+    def rows(self, part: str, unit: str = "row(s)") -> RowsNotRead:
+        """The counter of the rows of ``part`` that are left out; ``unit``
+        when something else is counted ("record(s)", "URL chain(s)")."""
+        return self._rows.setdefault((part, unit), RowsNotRead())
+
+    @property
+    def reasons(self) -> List[str]:
+        """One text per part and per counter that has a row; after
+        ``MAX_REASONS`` only how many more there are."""
+        reasons = self._parts + [
+            f"{_cut(part)}: {rows.count} {unit} not read, the first: {rows.first}"
+            for (part, unit), rows in self._rows.items()
+            if rows.count
+        ]
+        more = len(reasons) - MAX_REASONS
+        return reasons if more <= 0 else [*reasons[:MAX_REASONS], f"and {more} more part(s) not read"]
+
+    def __bool__(self) -> bool:
+        return bool(self.reasons)
+
+    @property
+    def status(self) -> str:
+        """Ingestion status of the Browser Inventory row."""
+        return "partial" if self else "ok"
+
+    @property
+    def note(self) -> Optional[str]:
+        """Note of the Browser Inventory row; None when all was read."""
+        return "; ".join(self.reasons) or None
+
+    def raise_if_nothing(self, *records: Collection[Any]) -> None:
+        """Raise ``PartNotRead`` with the note when something was not read
+        and none of ``records``, all that was read of the file, has a row."""
+        if self and not any(records):
+            raise PartNotRead(self.note or "")
+
+    def report(self, callbacks: Any, logger: logging.Logger) -> None:
+        """One warning per reason, in ``processing.log`` and in the log of
+        the run. The texts hold evidence text; the writers of the logs keep
+        each record on one line."""
+        for reason in self.reasons:
+            message = f"{self.what} {self.source_path} (copy {self.copy_path}): {reason}"
+            logger.warning("%s", message)
+            callbacks.on_log(message, "warning")
+
+
+def error_text(error: BaseException) -> str:
+    """The text of the SQLite error behind ``error`` (``safe_execute`` puts
+    "Query execution failed: " before it)."""
+    cause = error.__cause__ if isinstance(error, SQLiteReadError) else None
+    return str(cause if cause is not None else error)
+
+
+def _reason(error: object) -> str:
+    """The text of a reason; an exception that is not a ``PartNotRead`` with
+    its type (the text of a ``KeyError`` alone says nothing)."""
+    if isinstance(error, BaseException) and not isinstance(error, PartNotRead):
+        return _cut(f"{type(error).__name__}: {error}")
+    return _cut(str(error))
+
+
+def _cut(text: str) -> str:
+    """The names and errors in a reason can be evidence text of any length."""
+    return text if len(text) <= EVIDENCE_TEXT_LIMIT else text[:EVIDENCE_TEXT_LIMIT] + "…"
+
+
+# =============================================================================
+# SQLite
+# =============================================================================
+
+
+@contextmanager
+def open_copy(path: Path) -> Iterator[sqlite3.Connection]:
+    """The copy of a database, opened read-only (an open that may write would
+    move the -wal into the copy, #151). Raises ``PartNotRead`` when it cannot
+    be opened."""
+    try:
+        conn = open_copy_readonly(path)
+    except sqlite3.Error as error:
+        raise PartNotRead(f"the database could not be opened: {error}") from error
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def has_table(conn: sqlite3.Connection, name: str) -> bool:
+    """Whether the database has the table; ``PartNotRead`` when the check
+    fails."""
+    try:
+        return table_exists(conn, name)
+    except SQLiteReadError as error:
+        raise PartNotRead(f"the check for table {name} failed: {error_text(error)}") from error
+
+
+def require_tables(conn: sqlite3.Connection, *names: str) -> None:
+    """Raise ``PartNotRead`` when one of the tables is not in the database
+    or the check for it fails."""
+    missing = [name for name in names if not has_table(conn, name)]
+    if missing:
+        raise PartNotRead("the file has no table " + " and no table ".join(missing))
+
+
+def table_columns(conn: sqlite3.Connection, table: str) -> Set[str]:
+    """The names of the columns of ``table``, in lower case; empty when the
+    table is not there. For a column that some versions of a browser do not
+    have. Raises ``PartNotRead`` when they cannot be read."""
+    try:
+        # A foreign column whose name is not UTF-8 costs nothing
+        with _undecoded_text_kept(conn):
+            rows = conn.execute("SELECT name FROM pragma_table_info(?)", (table,)).fetchall()
+    except sqlite3.Error as error:
+        raise PartNotRead(f"the columns of {table} could not be read: {error}") from error
+    return {row[0].lower() for row in rows if isinstance(row[0], str)}
+
+
+def read_rows(
+    conn: sqlite3.Connection,
+    query: str,
+    queried: str,
+    convert: Callable[[Dict[str, Any]], T],
+    params: Tuple[Any, ...] = (),
+    *,
+    order_by: str = "",
+    texts: Sequence[str] = (),
+    side_texts: Sequence[str] = (),
+    unread: Optional[UnreadParts] = None,
+    part: str = "",
+    unit: str = "row(s)",
+) -> Iterator[T]:
+    """
+    The rows of a query, each through ``convert``.
+
+    Args:
+        conn: Connection to the copy of the database
+        query: The query. An ORDER BY that carries meaning (the first row
+            of a group is used, a chain of URLs) belongs in here.
+        queried: The tables of the query, for the text of an error
+        convert: Makes the record of a row (column in lower case -> value);
+            what it raises is a row that cannot be used
+        params: Parameters of the query
+        order_by: An order that is only a convenience. SQLite sorts the
+            whole table first or follows an index, so one damaged page can
+            cost rows that are readable: when the sorted query fails or
+            stops, the rows not handed over yet are read in the order of
+            the file.
+        texts: Columns that must hold a text or NULL; another value makes
+            the row one that cannot be used
+        side_texts: The same for columns a row can do without: the row is
+            kept with None, and the value is counted
+        unread: Counts the rows and values that cannot be used, as ``unit``
+            of ``part``. Without it one raises ``PartNotRead``.
+
+    A text that is not UTF-8 is a value that cannot be used; without this,
+    SQLite's Python module would end the whole query there.
+
+    Raises:
+        PartNotRead: The query failed, or reading stopped at an error of
+            SQLite after some rows
+    """
+    attempts = [f"{query} ORDER BY {order_by}", query] if order_by else [query]
+    failed: Optional[sqlite3.Error] = None
+    # Rows of the sorted read, which the second one gives again
+    seen: Counter = Counter()
+    rows_seen = rows_read = 0
+    for attempt in attempts:
+        again = failed is not None
+        try:
+            for names, values in _fetched(conn, attempt, params):
+                if again and seen[values] > 0:
+                    seen[values] -= 1
+                    continue
+                if order_by and not again:
+                    seen[values] += 1
+                rows_seen += 1
+                row = dict(zip(names, values))
+                try:
+                    unusable = _drop_side_values(row, side_texts, strict=unread is None)
+                    _refuse_values(row, texts)
+                    record = convert(row)
+                except Exception as error:
+                    if unread is None:
+                        raise PartNotRead(
+                            f"a row of {queried} could not be read: {type(error).__name__}: {error}",
+                            rows_read=rows_read,
+                        ) from error
+                    unread.rows(part, unit).add(error)
+                    continue
+                for error in unusable:
+                    unread.rows(part, f"value(s) of kept {unit}").add(error)
+                rows_read += 1
+                yield record
+            return
+        except sqlite3.Error as error:
+            failed = error
+    if rows_seen == 0:
+        raise PartNotRead(f"the query on {queried} failed: {failed}") from failed
+    raise PartNotRead(
+        f"reading {queried} stopped after {rows_seen} row(s): {failed}", rows_read=rows_read
+    ) from failed
+
+
+def _fetched(
+    conn: sqlite3.Connection, query: str, params: Tuple[Any, ...]
+) -> Iterator[Tuple[List[str], Tuple[Any, ...]]]:
+    """The column names, in lower case, and the values of every row."""
+    cursor = conn.cursor()
+    cursor.row_factory = None
+    with _undecoded_text_kept(conn):
+        cursor.execute(query, params)
+    # SQLite may give a name as the table declares it, not as the query does
+    names = [column[0].lower() for column in cursor.description]
+    while True:
+        with _undecoded_text_kept(conn):
+            values = cursor.fetchone()
+        if values is None:
+            return
+        yield names, values
+
+
+class _UndecodedText(bytes):
+    """A text value of a database that is not valid UTF-8."""
+
+
+def _text_or_undecoded(value: bytes) -> object:
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return _UndecodedText(value)
+
+
+@contextmanager
+def _undecoded_text_kept(conn: sqlite3.Connection) -> Iterator[None]:
+    """A text that is not UTF-8 comes as ``_UndecodedText``. The setting of
+    the connection is changed for one call only: the caller may use the
+    connection between two rows."""
+    text_factory = conn.text_factory
+    conn.text_factory = _text_or_undecoded
+    try:
+        yield
+    finally:
+        conn.text_factory = text_factory
+
+
+def _not_a_text(name: str, value: object) -> Optional[Exception]:
+    """What is wrong with a value that should be a text or NULL."""
+    if isinstance(value, _UndecodedText):
+        return ValueError(f"the text of {name} is not valid UTF-8")
+    if value is not None and not isinstance(value, str):
+        return TypeError(f"{name} is {type(value).__name__}, not a text")
+    return None
+
+
+def _drop_side_values(row: Dict[str, Any], names: Sequence[str], *, strict: bool) -> List[Exception]:
+    errors = []
+    for name in names:
+        error = _not_a_text(name, row[name])
+        if error is not None:
+            if strict:
+                raise error
+            row[name] = None
+            errors.append(error)
+    return errors
+
+
+def _refuse_values(row: Dict[str, Any], texts: Sequence[str]) -> None:
+    for name, value in row.items():
+        if name in texts or isinstance(value, _UndecodedText):
+            error = _not_a_text(name, value)
+            if error is not None:
+                raise error

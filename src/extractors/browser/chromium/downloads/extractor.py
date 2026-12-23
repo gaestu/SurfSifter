@@ -27,10 +27,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
+from urllib.parse import urlparse
 
 from PySide6.QtWidgets import QWidget
 
@@ -45,6 +45,7 @@ from ...._shared.extraction_warnings import (
     track_unknown_values,
 )
 from ...._shared.extracted_paths import (
+    inventory_path,
     missing_files,
     report_missing_files,
     resolve_stored_path,
@@ -68,6 +69,7 @@ from .._patterns import (
     get_all_browsers,
 )
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_parts import PartNotRead, UnreadParts
 from .._parsers import (
     parse_downloads,
     get_download_stats,
@@ -86,6 +88,7 @@ from ._schemas import (
 )
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
+from core.database import insert_browser_inventory, update_inventory_ingestion_status
 from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.chromium.downloads")
@@ -115,7 +118,12 @@ class ChromiumDownloadsExtractor(BaseExtractor):
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
-    ingestion_tables = ("browser_downloads", "urls", "extraction_warnings")
+    ingestion_tables = (
+        "browser_downloads",
+        "urls",
+        "browser_cache_inventory",
+        "extraction_warnings",
+    )
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -434,23 +442,62 @@ class ChromiumDownloadsExtractor(BaseExtractor):
 
             callbacks.on_progress(i + 1, len(files), f"Parsing {local_path.name}")
 
+            source_path = file_info.get("source_path", "")
+            inventory_id = None
             try:
+                inventory_id = insert_browser_inventory(
+                    evidence_conn,
+                    evidence_id=evidence_id,
+                    browser=file_info.get("browser", "unknown"),
+                    artifact_type="downloads",
+                    run_id=run_id,
+                    extracted_path=inventory_path(local_path, output_dir),
+                    extraction_status="ok",
+                    extraction_timestamp_utc=manifest_data.get("extraction_timestamp_utc"),
+                    logical_path=source_path,
+                    profile=file_info.get("profile"),
+                    partition_index=file_info.get("partition_index"),
+                    extraction_tool=manifest_data.get("extraction_tool"),
+                    file_size_bytes=file_info.get("size_bytes"),
+                    file_md5=file_info.get("md5"),
+                    file_sha256=file_info.get("sha256"),
+                )
+
                 # A file that fails leaves no row
+                unread = UnreadParts("Chromium Downloads", source_path, local_path)
                 with file_unit(evidence_conn) as conn:
                     counts = self._ingest_file(
                         local_path, conn, evidence_id, file_info, run_id, callbacks,
                         warning_collector=warning_collector,
+                        unread=unread,
+                    )
+                    # A file read in part is not "ok" (#233)
+                    update_inventory_ingestion_status(
+                        conn,
+                        inventory_id=inventory_id,
+                        status=unread.status,
+                        urls_parsed=counts["urls_table"],
+                        records_parsed=counts["total"],
+                        notes=unread.note,
                     )
                 total_downloads += counts["total"]
                 total_complete += counts["complete"]
                 total_dangerous += counts["dangerous"]
                 total_urls += counts["urls_table"]
+                if unread:
+                    failed_files += 1
             except Exception as e:
-                LOGGER.warning("Failed to ingest %s: %s", local_path, e)
-                callbacks.on_log(f"Failed to parse {local_path.name}: {e}", level="warning")
+                error_msg = f"Failed to ingest {source_path} (copy {local_path}): {e}"
+                LOGGER.error(error_msg, exc_info=True)
+                callbacks.on_error(error_msg, "")
                 failed_files += 1
-                if collector:
-                    collector.report_failed(evidence_id, self.metadata.name, files=1)
+                if inventory_id is not None:
+                    update_inventory_ingestion_status(
+                        evidence_conn,
+                        inventory_id=inventory_id,
+                        status="error",
+                        notes=str(e),
+                    )
 
         # Flush schema warnings to database
         warning_count = warning_collector.flush_to_database(evidence_conn)
@@ -465,6 +512,8 @@ class ChromiumDownloadsExtractor(BaseExtractor):
                 records=total_downloads,
                 downloads=total_downloads,
             )
+            if failed_files:
+                collector.report_failed(evidence_id, self.metadata.name, files=failed_files)
             status = "success" if failed_files == 0 else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
@@ -764,6 +813,16 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             **read.record(),
         }
 
+    @staticmethod
+    def _domain_and_scheme(url: str) -> tuple[Optional[str], Optional[str]]:
+        """Domain and scheme of a URL; (None, None) for one that is malformed
+        ("http://[x"): the URL is stored all the same."""
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            return None, None
+        return parsed.netloc or None, parsed.scheme or None
+
     def _ingest_file(
         self,
         local_path: Path,
@@ -774,9 +833,14 @@ class ChromiumDownloadsExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: UnreadParts,
     ) -> Dict[str, int]:
         """
         Ingest downloads from a single History database.
+
+        What cannot be read is added to ``unread`` and reported; the rest is
+        stored. Raises ``PartNotRead`` when the file has downloads and none
+        could be read (#233).
 
         Args:
             local_path: Path to extracted History database
@@ -786,11 +850,11 @@ class ChromiumDownloadsExtractor(BaseExtractor):
             run_id: Run ID for provenance
             callbacks: Extractor callbacks
             warning_collector: Optional collector for schema warnings
+            unread: Takes what of the file could not be read
 
         Returns:
             Dict with counts: total, complete, dangerous, urls_table
         """
-        from urllib.parse import urlparse
         from core.database import insert_browser_download_row, insert_urls
 
         browser = file_info.get("browser", "unknown")
@@ -820,83 +884,78 @@ class ChromiumDownloadsExtractor(BaseExtractor):
                 except Exception as e:
                     LOGGER.debug("Failed to discover unknown tables: %s", e)
 
-            for download in parse_downloads(conn):
-                try:
-                    # Track state and danger_type for schema warnings
-                    # Note: parse_downloads returns string values, we need raw int from _parsers
-                    # For now, track the mapped string values
-                    found_states.add(download.state)
-                    found_danger_types.add(download.danger_type)
+            downloads = []
+            try:
+                for download in parse_downloads(conn, unread=unread):
+                    downloads.append(download)
+            except PartNotRead as error:
+                # What was read before the error is stored
+                unread.add("downloads", error)
+        unread.raise_if_nothing(downloads)
+        unread.report(callbacks, LOGGER)
 
-                    # Extract filename from target_path
-                    target_path = download.target_path
-                    filename = target_path.split("/")[-1].split("\\")[-1] if target_path else ""
+        for download in downloads:
+            # Track state and danger_type for schema warnings
+            # Note: parse_downloads returns string values, we need raw int from _parsers
+            # For now, track the mapped string values
+            found_states.add(download.state)
+            found_danger_types.add(download.danger_type)
 
-                    # Get primary URL from chain (last URL is the final destination)
-                    # If no chain, leave as empty string
-                    url = download.url_chain[-1] if download.url_chain else ""
+            # Extract filename from target_path
+            target_path = download.target_path
+            filename = target_path.split("/")[-1].split("\\")[-1] if target_path else ""
 
-                    insert_browser_download_row(
-                        evidence_conn,
-                        evidence_id,
-                        browser,
-                        url,
-                        profile=profile,
-                        target_path=target_path,
-                        filename=filename,
-                        start_time_utc=download.start_time_iso,
-                        end_time_utc=download.end_time_iso,
-                        received_bytes=download.received_bytes,
-                        total_bytes=download.total_bytes,
-                        state=download.state,
-                        danger_type=download.danger_type,
-                        opened=1 if download.opened else 0,
-                        referrer=download.referrer,
-                        mime_type=download.mime_type,
-                        source_path=source_path,
-                        discovered_by=discovered_by,
-                        run_id=run_id,
-                    )
-                    counts["total"] += 1
-                    if download.state == "complete":
-                        counts["complete"] += 1
-                    if download.danger_type != "not_dangerous":
-                        counts["dangerous"] += 1
+            # Get primary URL from chain (last URL is the final destination)
+            # If no chain, or not all of it could be read, leave as empty string
+            url = download.url_chain[-1] if download.url_chain and download.url_chain_complete else ""
 
-                    # Collect ALL URLs for unified urls table (no deduplication here)
-                    # The urls table/UI handles deduplication - we want forensic completeness
-                    for chain_url in (download.url_chain or []):
-                        if chain_url and not chain_url.startswith(("javascript:", "data:")):
-                            parsed = urlparse(chain_url)
-                            url_records.append({
-                                "url": chain_url,
-                                "domain": parsed.netloc or None,
-                                "scheme": parsed.scheme or None,
-                                "discovered_by": discovered_by,
-                                "run_id": run_id,
-                                "source_path": source_path,
-                                "context": f"download:{browser}:{profile}",
-                                "first_seen_utc": download.start_time_iso,
-                            })
+            insert_browser_download_row(
+                evidence_conn,
+                evidence_id,
+                browser,
+                url,
+                profile=profile,
+                target_path=target_path,
+                filename=filename,
+                start_time_utc=download.start_time_iso,
+                end_time_utc=download.end_time_iso,
+                received_bytes=download.received_bytes,
+                total_bytes=download.total_bytes,
+                state=download.state,
+                danger_type=download.danger_type,
+                opened=1 if download.opened else 0,
+                referrer=download.referrer,
+                mime_type=download.mime_type,
+                source_path=source_path,
+                discovered_by=discovered_by,
+                run_id=run_id,
+                notes=None if download.url_chain_complete else "URL chain not read in full",
+            )
+            counts["total"] += 1
+            if download.state == "complete":
+                counts["complete"] += 1
+            if download.danger_type != "not_dangerous":
+                counts["dangerous"] += 1
 
-                    # Also backfill referrer URL if present
-                    if download.referrer and not download.referrer.startswith(("javascript:", "data:")):
-                        ref_parsed = urlparse(download.referrer)
-                        url_records.append({
-                            "url": download.referrer,
-                            "domain": ref_parsed.netloc or None,
-                            "scheme": ref_parsed.scheme or None,
-                            "discovered_by": discovered_by,
-                            "run_id": run_id,
-                            "source_path": source_path,
-                            "context": f"download_referrer:{browser}:{profile}",
-                            "first_seen_utc": download.start_time_iso,
-                        })
-                except sqlite3.Error:
-                    # A write error fails the whole file (the caller takes it back)
-                    raise
-                except Exception as e:
-                    LOGGER.debug("Failed to insert download: %s", e)
+            # Collect ALL URLs for unified urls table (no deduplication here)
+            # The urls table/UI handles deduplication - we want forensic completeness
+            contexts = [(chain_url, "download") for chain_url in download.url_chain]
+            # Also backfill referrer URL if present
+            contexts.append((download.referrer, "download_referrer"))
+            for found_url, context in contexts:
+                if not found_url or found_url.startswith(("javascript:", "data:")):
+                    continue
+                domain, scheme = self._domain_and_scheme(found_url)
+                url_records.append({
+                    "url": found_url,
+                    "domain": domain,
+                    "scheme": scheme,
+                    "discovered_by": discovered_by,
+                    "run_id": run_id,
+                    "source_path": source_path,
+                    "context": f"{context}:{browser}:{profile}",
+                    "first_seen_utc": download.start_time_iso,
+                })
 
         # Report unknown state/danger_type values (those with "unknown_" prefix)
         if warning_collector:

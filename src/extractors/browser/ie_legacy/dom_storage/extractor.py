@@ -33,6 +33,7 @@ from PySide6.QtWidgets import QWidget
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_unit import file_unit
+from ...._shared.unread_parts import UnreadParts
 from ...._shared.transaction_state import ESE_DATABASE, report_read_state
 from ...._shared.extracted_paths import (
     inventory_path,
@@ -471,7 +472,7 @@ class IEDOMStorageExtractor(BaseExtractor):
             return {"local_storage": total_entries}
 
         # Also try to parse WebCache DOMStore containers
-        webcache_entries = self._parse_webcache_domstore(
+        webcache_entries, webcache_failed = self._parse_webcache_domstore(
             output_dir.parent / "ie_webcache",
             run_id,
             evidence_id,
@@ -479,6 +480,7 @@ class IEDOMStorageExtractor(BaseExtractor):
             callbacks,
         )
         total_entries += webcache_entries
+        failed_files += webcache_failed
 
         evidence_conn.commit()
 
@@ -652,28 +654,32 @@ class IEDOMStorageExtractor(BaseExtractor):
         evidence_id: int,
         evidence_conn,
         callbacks: ExtractorCallbacks,
-    ) -> int:
+    ) -> tuple[int, int]:
         """
         Parse DOMStore containers from WebCache database.
 
         Looks for manifest.json in webcache_dir and parses WebCache files
         for DOMStore containers.
+
+        Returns:
+            Number of entries, and of databases that could not be read in
+            full (#233)
         """
         ese_ok, _ = check_ese_available()
         if not ese_ok:
             callbacks.on_log("ESE library not available - skipping WebCache DOMStore", "info")
-            return 0
+            return 0, 0
 
         manifest_path = webcache_dir / "manifest.json"
         if not manifest_path.exists():
             callbacks.on_log("No WebCache manifest - skipping WebCache DOMStore", "info")
-            return 0
+            return 0, 0
 
         try:
             manifest_data = json.loads(manifest_path.read_text())
         except Exception as e:
             callbacks.on_error("Failed to read WebCache manifest", f"{manifest_path}: {e}")
-            return 0
+            return 0, 0
 
         webcache_files = [
             f for f in manifest_data.get("files", [])
@@ -681,10 +687,11 @@ class IEDOMStorageExtractor(BaseExtractor):
         ]
 
         if not webcache_files:
-            return 0
+            return 0, 0
 
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
         total_entries = 0
+        failed_files = 0
 
         for file_entry in webcache_files:
             if callbacks.is_cancelled():
@@ -710,11 +717,13 @@ class IEDOMStorageExtractor(BaseExtractor):
             )
 
             file_entries = 0
+            failed = False
+            unread = UnreadParts("IE DOM Storage", file_entry.get("logical_path", ""), db_path)
             try:
                 # A file that fails leaves no row
                 with file_unit(evidence_conn) as conn:
                     with WebCacheReader(db_path) as reader:
-                        containers = reader.get_containers()
+                        containers = reader.get_containers(unread=unread)
 
                         # Find DOMStore containers
                         domstore_containers = [
@@ -736,7 +745,11 @@ class IEDOMStorageExtractor(BaseExtractor):
                             if table_name not in reader.tables():
                                 continue
 
+                            unread_values = unread.rows(
+                                f"{table_name} ({container.get('name')})", "value(s)"
+                            )
                             for record in reader.read_table(table_name):
+                                record.count_unread(("Url", "Key", "Data"), unread_values)
                                 url = record.get("Url") or record.get("Key", "")
                                 if not url:
                                     continue
@@ -753,8 +766,8 @@ class IEDOMStorageExtractor(BaseExtractor):
                                 value = ""
 
                                 # Value might be in ResponseHeaders or Data
-                                if "Data" in record:
-                                    data = record.get("Data")
+                                data = record.get("Data")
+                                if data is not None:
                                     if isinstance(data, bytes):
                                         try:
                                             value = data.decode("utf-8", errors="replace")
@@ -783,8 +796,16 @@ class IEDOMStorageExtractor(BaseExtractor):
             except Exception as e:
                 LOGGER.error("Failed to parse WebCache DOMStore %s: %s", db_path, e)
                 callbacks.on_error("Failed to parse WebCache DOMStore", f"{db_path}: {e}")
+                failed = True
+
+            finally:
+                # What of the file was not read (#233); the rest is stored
+                if unread:
+                    unread.report(callbacks, LOGGER)
+                if unread or failed:
+                    failed_files += 1
 
         if total_entries > 0:
             callbacks.on_log(f"Parsed {total_entries} entries from WebCache DOMStore", "info")
 
-        return total_entries
+        return total_entries, failed_files

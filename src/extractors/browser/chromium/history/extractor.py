@@ -68,6 +68,7 @@ from .._embedded_discovery import (
     EmbeddedRootPathIndex,
 )
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_parts import PartNotRead, UnreadParts
 from .._parsers import (
     parse_history_visits,
     parse_keyword_search_terms,
@@ -75,7 +76,6 @@ from .._parsers import (
     detect_browser_from_path,
     get_history_stats,
 )
-from ._parser import HistoryTableNotRead
 from ._schemas import (
     KNOWN_HISTORY_TABLES,
     HISTORY_TABLE_PATTERNS,
@@ -476,7 +476,9 @@ class ChromiumHistoryExtractor(BaseExtractor):
                 )
 
                 # Parse and insert records; a file that fails leaves no row
-                not_read: List[str] = []
+                unread = UnreadParts(
+                    "Chromium History", file_entry.get("logical_path", ""), db_path
+                )
                 with file_unit(evidence_conn) as conn:
                     records, search_count = self._parse_and_insert(
                         db_path,
@@ -486,22 +488,22 @@ class ChromiumHistoryExtractor(BaseExtractor):
                         conn,
                         callbacks,
                         warning_collector=warning_collector,
-                        not_read=not_read,
+                        unread=unread,
                     )
 
                     # Update inventory; a file read in part is not "ok" (#208)
                     update_inventory_ingestion_status(
                         conn,
                         inventory_id=inventory_id,
-                        status="partial" if not_read else "ok",
+                        status=unread.status,
                         urls_parsed=records,
                         records_parsed=records,
-                        notes="; ".join(not_read) or None,
+                        notes=unread.note,
                     )
 
                 total_records += records
                 total_search_terms += search_count
-                if not_read:
+                if unread:
                     # Counted once as failed, so that the run is not a plain success
                     failed_files += 1
 
@@ -785,18 +787,18 @@ class ChromiumHistoryExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
-        not_read: Optional[List[str]] = None,
+        unread: UnreadParts,
     ) -> tuple[int, int]:
         """
         Parse history database and insert records.
 
         The visits and the search terms are two parts of the file (#208).
-        A part that cannot be read (``HistoryTableNotRead``) keeps none of
+        A part that cannot be read (``PartNotRead``) keeps none of
         its rows; the other part is stored. When one of the two parts is
         not read, ``processing.log`` and the log of the run get a warning
-        that names the file in the evidence and its copy, and
-        "<part> not read: <reason>" is added to ``not_read``. When neither
-        part could be read, ``SQLiteReadError`` is raised with both reasons
+        that names the file in the evidence and its copy, and ``unread``
+        holds "<part> not read: <reason>". When neither part could be read,
+        ``PartNotRead`` is raised with both reasons
         and nothing is stored.
 
         Returns:
@@ -814,8 +816,6 @@ class ChromiumHistoryExtractor(BaseExtractor):
         records = []
         search_term_records = []
         found_transitions: Set[int] = set()
-        # The parts of the file that could not be read: (part, reason)
-        unread: List[tuple[str, str]] = []
 
         try:
             with safe_sqlite_connect(db_path, callbacks=callbacks) as conn:
@@ -866,11 +866,13 @@ class ChromiumHistoryExtractor(BaseExtractor):
                             "page_end_reason": visit.page_end_reason,
                             "page_end_reason_name": decode_page_end_reason(visit.page_end_reason),
                         })
-                except HistoryTableNotRead as exc:
-                    unread.append(("visits", str(exc)))
+                except PartNotRead as exc:
+                    unread.add("visits", exc)
                     found_transitions.clear()
+                    visits_read = False
                 else:
                     records = visit_records
+                    visits_read = True
 
                 # Parse keyword search terms
                 term_records = []
@@ -890,10 +892,12 @@ class ChromiumHistoryExtractor(BaseExtractor):
                             "chromium_keyword_id": term.keyword_id,
                             "chromium_url_id": term.url_id,
                         })
-                except HistoryTableNotRead as exc:
-                    unread.append(("search terms", str(exc)))
+                except PartNotRead as exc:
+                    unread.add("search terms", exc)
+                    terms_read = False
                 else:
                     search_term_records = term_records
+                    terms_read = True
 
                 # Track unknown transition types
                 if warning_collector and found_transitions:
@@ -913,17 +917,11 @@ class ChromiumHistoryExtractor(BaseExtractor):
             # Reported by the caller as a file that could not be ingested
             raise SQLiteReadError(f"Failed to read history database {db_path.name}: {e}") from e
 
-        reasons = [f"{part} not read: {reason}" for part, reason in unread]
-        if len(unread) == 2:
+        if not visits_read and not terms_read:
             # Neither part could be read: the caller reports the file as one
             # that could not be ingested
-            raise SQLiteReadError("; ".join(reasons))
-        for reason in reasons:
-            message = f"Chromium History {source_path} (copy {db_path}): {reason}"
-            LOGGER.warning("%s", message)
-            callbacks.on_log(message, "warning")
-        if not_read is not None:
-            not_read.extend(reasons)
+            raise PartNotRead(unread.note)
+        unread.report(callbacks, LOGGER)
 
         # Batch insert to browser_history table (per-visit records)
         if records:

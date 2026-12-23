@@ -59,6 +59,7 @@ from .._patterns import (
 )
 from .._profile_search import ProfileSearch, find_profiles
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_parts import PartNotRead, UnreadParts
 from ._parsers import (
     parse_history_visits,
     parse_search_queries,
@@ -457,6 +458,9 @@ class FirefoxHistoryExtractor(BaseExtractor):
                 )
 
                 # Parse and insert records; an error takes back the rows of the file
+                unread = UnreadParts(
+                    "Firefox History", file_entry.get("logical_path", ""), db_path
+                )
                 with file_unit(evidence_conn) as unit_conn:
                     records, urls, search_count = self._parse_and_insert(
                         db_path,
@@ -466,23 +470,30 @@ class FirefoxHistoryExtractor(BaseExtractor):
                         unit_conn,
                         callbacks,
                         warning_collector=warning_collector,
+                        unread=unread,
                     )
 
-                # Update inventory
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    urls_parsed=urls,
-                    records_parsed=records,
-                )
+                    # Update inventory; a file read in part is not "ok" (#233)
+                    update_inventory_ingestion_status(
+                        unit_conn,
+                        inventory_id=inventory_id,
+                        status=unread.status,
+                        urls_parsed=urls,
+                        records_parsed=records,
+                        notes=unread.note,
+                    )
 
                 total_records += records
                 total_urls += urls
                 total_search_terms += search_count
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to ingest {file_entry.get('extracted_path')}: {e}"
+                error_msg = (
+                    f"Failed to ingest {file_entry.get('logical_path', '')} "
+                    f"(copy {file_entry.get('extracted_path')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
@@ -513,7 +524,13 @@ class FirefoxHistoryExtractor(BaseExtractor):
         if total_search_terms > 0:
             callbacks.on_log(f"Total: {total_search_terms} search terms extracted", "info")
 
-        return {"urls": total_urls, "records": total_records, "search_terms": total_search_terms}
+        return {
+            "urls": total_urls,
+            "records": total_records,
+            "search_terms": total_search_terms,
+            # The ingestion frame ends a run with failed files "partial"
+            "failed_files": failed_files,
+        }
 
     # =========================================================================
     # Private Helper Methods
@@ -749,16 +766,22 @@ class FirefoxHistoryExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: UnreadParts,
     ) -> tuple[int, int, int]:
         """
         Parse history database and insert records.
+
+        The visits, the typed input and the search queries are parts of the
+        file that are read independently (#233). What cannot be read is added
+        to ``unread`` and reported; the rest is stored. When neither a visit
+        nor a search query was read, ``PartNotRead`` is raised with all
+        reasons.
 
         Returns:
             Tuple of (records_count, urls_count, search_terms_count)
         """
         if not db_path.exists():
-            LOGGER.warning("History database not found: %s", db_path)
-            return 0, 0, 0
+            raise FileNotFoundError(f"History database not found: {db_path}")
 
         browser = file_entry.get("browser", "firefox")
         profile = file_entry.get("profile", "Unknown")
@@ -768,9 +791,12 @@ class FirefoxHistoryExtractor(BaseExtractor):
 
         records = []
         url_records = []
+        search_term_records = []
 
         try:
-            for visit in parse_history_visits(db_path, warning_collector=warning_collector):
+            for visit in parse_history_visits(
+                db_path, warning_collector=warning_collector, unread=unread
+            ):
                 # Build enhanced notes with all forensic metadata
                 notes_data = {
                     "prtime_raw": visit.visit_date_raw,
@@ -828,24 +854,14 @@ class FirefoxHistoryExtractor(BaseExtractor):
                     }),
                 })
 
-        except Exception as e:
-            # The file is reported by the caller; none of its rows are kept
-            raise RuntimeError(f"Could not read the history database: {e}") from e
+        except PartNotRead as error:
+            unread.add("visits", error)
 
-        # Batch insert to browser_history table (per-visit records)
-        if records:
-            insert_browser_history_rows(evidence_conn, evidence_id, records)
-            callbacks.on_log(f"Inserted {len(records)} history records from {browser}", "info")
-
-        # Insert all URLs to urls table (no deduplication - one per visit)
-        if url_records:
-            insert_urls(evidence_conn, evidence_id, url_records)
-            callbacks.on_log(f"Inserted {len(url_records)} URLs to urls table", "info")
-
-        # Parse and insert search terms (Firefox 75+ metadata tables)
-        search_term_records = []
+        # Parse search terms (Firefox 75+ metadata tables)
         try:
-            for query in parse_search_queries(db_path, warning_collector=warning_collector):
+            for query in parse_search_queries(
+                db_path, warning_collector=warning_collector, unread=unread
+            ):
                 search_term_records.append({
                     "evidence_id": evidence_id,
                     "term": query.term,
@@ -868,9 +884,21 @@ class FirefoxHistoryExtractor(BaseExtractor):
                         "search_query_id": query.search_query_id,
                     }),
                 })
-        except Exception as e:
-            LOGGER.warning("Failed to parse search queries from %s: %s", db_path, e)
-            callbacks.on_error(f"Could not read the search queries of {source_path or db_path.name}", str(e))
+        except PartNotRead as error:
+            unread.add("search queries", error)
+
+        unread.raise_if_nothing(records, search_term_records)
+        unread.report(callbacks, LOGGER)
+
+        # Batch insert to browser_history table (per-visit records)
+        if records:
+            insert_browser_history_rows(evidence_conn, evidence_id, records)
+            callbacks.on_log(f"Inserted {len(records)} history records from {browser}", "info")
+
+        # Insert all URLs to urls table (no deduplication - one per visit)
+        if url_records:
+            insert_urls(evidence_conn, evidence_id, url_records)
+            callbacks.on_log(f"Inserted {len(url_records)} URLs to urls table", "info")
 
         # Batch insert search terms
         if search_term_records:

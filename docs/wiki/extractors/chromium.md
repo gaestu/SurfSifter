@@ -39,7 +39,8 @@ Source: `src/extractors/browser/chromium/`
 - Extraction (source): History SQLite files via chromium/_patterns "downloads" (maps to History); copies WAL/journal/shm.
 - Ingestion (transform + store): parse_downloads maps state/danger_type and URL chains, converts WebKit timestamps, inserts via insert_browser_download_row, cross-posts URL chain entries to urls.
 - Outputs: Copied History DBs, manifest.json, and extracted_files audit records.
-- Special behavior: Uses last URL in chain as primary; deduplicates URL records per file.
+- Special behavior: Uses last URL in chain as primary; every URL of a chain and the referrer give a row in urls (no deduplication). Each History file has a row in the Browser Inventory.
+- Files read in part (see Extraction → What an ingestion does with the earlier rows, "A file that is read in part"): a History file without the table `downloads` is an error. A download whose path, referrer or MIME type cannot be used is kept without the value. One whose URL chain (`downloads_url_chains`) cannot be read in full is stored with an empty URL and the note `URL chain not read in full` in `browser_downloads`; the URLs of the chain that were read go to urls. The columns `last_access_time`, `referrer`, `tab_url`, `tab_referrer_url`, `mime_type` and `original_mime_type` may be missing (older versions).
 - Notes: Downloads are stored in History DB (not a separate file).
 
 ### ChromiumCacheExtractor (CacheSimpleExtractor alias)

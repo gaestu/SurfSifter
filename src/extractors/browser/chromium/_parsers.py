@@ -30,6 +30,13 @@ from typing import Iterable, Iterator, Optional, Dict, Any, List, Union
 
 from ..._shared.sqlite_helpers import safe_execute, table_exists
 from ..._shared.timestamps import webkit_to_datetime, webkit_to_iso
+from ..._shared.unread_parts import (
+    PartNotRead,
+    UnreadParts,
+    read_rows,
+    require_tables,
+    table_columns,
+)
 from ._patterns import EmbeddedRootPaths
 
 
@@ -455,6 +462,9 @@ class ChromiumDownload:
     mime_type: Optional[str]
     original_mime_type: Optional[str]
     url_chain: List[str]
+    # False when a URL of the chain could not be read: the last one in
+    # url_chain is then not known to be the address the file came from
+    url_chain_complete: bool = True
 
 
 # Chromium download state mapping
@@ -481,28 +491,52 @@ DANGER_TYPE_MAP = {
 }
 
 
-def parse_downloads(conn: sqlite3.Connection) -> Iterator[ChromiumDownload]:
+# Columns of ``downloads`` that not every version of Chromium has; one that is
+# not in the file is read as NULL
+_OPTIONAL_DOWNLOAD_COLUMNS = (
+    "last_access_time",
+    "referrer",
+    "tab_url",
+    "tab_referrer_url",
+    "mime_type",
+    "original_mime_type",
+)
+
+
+def parse_downloads(
+    conn: sqlite3.Connection,
+    *,
+    unread: Optional[UnreadParts] = None,
+) -> Iterator[ChromiumDownload]:
     """
     Parse Chromium History database downloads.
 
     Args:
         conn: SQLite connection to History database
+        unread: Takes the rows and the URL chains that could not be read
+            (#233). Without it they raise ``PartNotRead``.
 
     Yields:
-        ChromiumDownload records ordered by start_time DESC
+        ChromiumDownload records ordered by start_time DESC (in the order of
+        the file when a part of the table is damaged)
+
+    Raises:
+        PartNotRead: The file has no table ``downloads``, the check for it
+            or the query on it failed, or reading stopped after some rows.
+            A table with no row yields nothing and raises nothing.
 
     Note:
         Downloads are stored in the History database, not a separate file.
-        URL chain provides redirect history for forensic analysis.
+        URL chain provides redirect history for forensic analysis. A download
+        whose chain cannot be read is yielded with the URLs read before the
+        error and ``url_chain_complete`` False.
     """
-    if not table_exists(conn, "downloads"):
-        return
-
-    # Check if downloads_url_chains exists (modern Chromium)
-    has_url_chains = table_exists(conn, "downloads_url_chains")
-
-    # Query downloads
-    query = """
+    require_tables(conn, "downloads")
+    columns = table_columns(conn, "downloads")
+    optional = ",\n            ".join(
+        name if name in columns else f"NULL AS {name}" for name in _OPTIONAL_DOWNLOAD_COLUMNS
+    )
+    query = f"""
         SELECT
             id,
             target_path,
@@ -512,65 +546,88 @@ def parse_downloads(conn: sqlite3.Connection) -> Iterator[ChromiumDownload]:
             total_bytes,
             state,
             danger_type,
-            COALESCE(opened, 0) as opened,
-            COALESCE(last_access_time, 0) as last_access_time,
-            referrer,
-            tab_url,
-            tab_referrer_url,
-            mime_type,
-            original_mime_type
+            opened,
+            {optional}
         FROM downloads
-        ORDER BY start_time DESC
     """
 
-    try:
-        rows = safe_execute(conn, query)
-    except Exception:
-        return
-
-    for row in rows:
-        # Get URL chain if available
-        url_chain = []
-        if has_url_chains:
-            chain_query = """
-                SELECT url FROM downloads_url_chains
-                WHERE id = ? ORDER BY chain_index
-            """
+    has_url_chains: Optional[bool] = None
+    for download in read_rows(
+        conn, query, "downloads", _download_from_row,
+        order_by="start_time DESC",
+        side_texts=("target_path", "referrer", "tab_url", "tab_referrer_url", "mime_type", "original_mime_type"),
+        unread=unread, part="downloads",
+    ):
+        if has_url_chains is None:
+            # Every file with these columns has the URL chains in a table of
+            # their own
             try:
-                chain_rows = safe_execute(conn, chain_query, (row["id"],))
-                url_chain = [r["url"] for r in chain_rows]
-            except Exception:
-                pass
+                require_tables(conn, "downloads_url_chains")
+                has_url_chains = True
+            except PartNotRead as error:
+                if unread is None:
+                    raise
+                unread.add("URL chains", error)
+                has_url_chains = False
+        download.url_chain_complete = has_url_chains and _read_url_chain(conn, download, unread)
+        yield download
 
-        # Convert timestamps
-        start_dt = webkit_to_datetime(row["start_time"])
-        start_iso = webkit_to_iso(row["start_time"])
-        end_dt = webkit_to_datetime(row["end_time"]) if row["end_time"] else None
-        end_iso = webkit_to_iso(row["end_time"]) if row["end_time"] else None
-        last_access_dt = webkit_to_datetime(row["last_access_time"]) if row["last_access_time"] else None
-        last_access_iso = webkit_to_iso(row["last_access_time"]) if row["last_access_time"] else None
 
-        yield ChromiumDownload(
-            id=row["id"],
-            target_path=row["target_path"] or "",
-            start_time=start_dt,
-            start_time_iso=start_iso,
-            end_time=end_dt,
-            end_time_iso=end_iso,
-            received_bytes=row["received_bytes"] or 0,
-            total_bytes=row["total_bytes"] or 0,
-            state=DOWNLOAD_STATE_MAP.get(row["state"], f"unknown_{row['state']}"),
-            danger_type=DANGER_TYPE_MAP.get(row["danger_type"], f"unknown_{row['danger_type']}"),
-            opened=bool(row["opened"]),
-            last_access_time=last_access_dt,
-            last_access_time_iso=last_access_iso,
-            referrer=row["referrer"],
-            tab_url=row["tab_url"],
-            tab_referrer_url=row["tab_referrer_url"],
-            mime_type=row["mime_type"],
-            original_mime_type=row["original_mime_type"],
-            url_chain=url_chain,
-        )
+def _read_url_chain(
+    conn: sqlite3.Connection, download: ChromiumDownload, unread: Optional[UnreadParts]
+) -> bool:
+    """Put the URLs of the download into its ``url_chain``; False when one
+    of them could not be read (then counted in ``unread``)."""
+    urls = unread.rows("URL chains", "URL(s)") if unread is not None else None
+    not_read_before = urls.count if urls is not None else 0
+    try:
+        download.url_chain.extend(read_rows(
+            conn,
+            "SELECT url FROM downloads_url_chains WHERE id = ? ORDER BY chain_index",
+            "downloads_url_chains",
+            _chain_url,
+            (download.id,),
+            texts=("url",), unread=unread, part="URL chains", unit="URL(s)",
+        ))
+    except PartNotRead as error:
+        if unread is None:
+            raise
+        unread.rows("URL chains", "chain(s)").add(error)
+        return False
+    return urls is None or urls.count == not_read_before
+
+
+def _chain_url(row: Dict[str, Any]) -> str:
+    if row["url"] is None:
+        raise TypeError("url is NULL")
+    return row["url"]
+
+
+def _download_from_row(row: Dict[str, Any]) -> ChromiumDownload:
+    """The download of a row of the downloads query, without its URL chain."""
+    end_time = row["end_time"] or None
+    last_access_time = row["last_access_time"] or None
+    return ChromiumDownload(
+        id=row["id"],
+        target_path=row["target_path"] or "",
+        start_time=webkit_to_datetime(row["start_time"]),
+        start_time_iso=webkit_to_iso(row["start_time"]),
+        end_time=webkit_to_datetime(end_time) if end_time else None,
+        end_time_iso=webkit_to_iso(end_time) if end_time else None,
+        received_bytes=row["received_bytes"] or 0,
+        total_bytes=row["total_bytes"] or 0,
+        state=DOWNLOAD_STATE_MAP.get(row["state"], f"unknown_{row['state']}"),
+        danger_type=DANGER_TYPE_MAP.get(row["danger_type"], f"unknown_{row['danger_type']}"),
+        opened=bool(row["opened"]),
+        last_access_time=webkit_to_datetime(last_access_time) if last_access_time else None,
+        last_access_time_iso=webkit_to_iso(last_access_time) if last_access_time else None,
+        referrer=row["referrer"],
+        tab_url=row["tab_url"],
+        tab_referrer_url=row["tab_referrer_url"],
+        mime_type=row["mime_type"],
+        original_mime_type=row["original_mime_type"],
+        url_chain=[],
+    )
 
 
 def get_download_stats(conn: sqlite3.Connection) -> Dict[str, int]:

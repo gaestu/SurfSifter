@@ -15,6 +15,7 @@ Source: `src/extractors/browser/safari/`
 - Ingestion (transform + store): Parses History.db (SQLite) joining history_items/history_visits and converts Cocoa timestamps to UTC ISO.
 - Ingestion (transform + store): Inserts visit records into the evidence DB and cross-posts URLs to a unified urls table.
 - Outputs: manifest.json plus copied History.db files; the History.db-wal/-journal/-shm of a copied History.db lie beside its copy under its name plus the suffix and are listed under its `companion_files` (see Extraction → SQLite journal files). A -wal/-journal/-shm whose History.db was not copied is copied as a file of its own, as before.
+- Files read in part (see Extraction → What an ingestion does with the earlier rows, "A file that is read in part"): a visit whose URL or time cannot be used is left out and counted; one whose title cannot is kept without it. A History.db without the table `history_items` or `history_visits` is an error. The columns `title`, `redirect_source` and `redirect_destination` may be missing.
 - Notes: History.db is opened read-only, so rows that are only in History.db-wal are read; user/profile inferred from source path or "Default".
 
 ### SafariCookiesExtractor

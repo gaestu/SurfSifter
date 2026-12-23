@@ -24,7 +24,6 @@ Features:
 from __future__ import annotations
 
 import json
-import sqlite3
 import re
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -35,6 +34,7 @@ from PySide6.QtWidgets import QWidget
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_unit import file_unit
+from ...._shared.unread_parts import UnreadParts
 from ...._shared.transaction_state import ESE_DATABASE, report_read_state
 from ...._shared.extracted_paths import (
     inventory_path,
@@ -49,8 +49,10 @@ from .._patterns import (
 )
 from .._ese_reader import (
     ESE_AVAILABLE,
+    ESERecord,
     WebCacheReader,
     check_ese_available,
+    read_containers,
 )
 from .._timestamps import filetime_to_iso, filetime_to_datetime
 from core.logging import get_logger
@@ -291,6 +293,7 @@ class IEDownloadsExtractor(BaseExtractor):
                 )
 
                 # Parse and insert records; a file that fails leaves no row
+                unread = UnreadParts("IE Downloads", file_entry.get("logical_path", ""), db_path)
                 with file_unit(evidence_conn) as conn:
                     downloads = self._parse_and_insert_downloads(
                         db_path,
@@ -299,20 +302,27 @@ class IEDownloadsExtractor(BaseExtractor):
                         evidence_id,
                         conn,
                         callbacks,
+                        unread=unread,
                     )
 
-                    # Update inventory with ingestion status
+                    # A file read in part is not "ok" (#233)
                     update_inventory_ingestion_status(
                         conn,
                         inventory_id=inventory_id,
-                        status="ok",
+                        status=unread.status,
                         records_parsed=downloads,
+                        notes=unread.note,
                     )
 
                 total_downloads += downloads
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to parse {file_entry.get('extracted_path')}: {e}"
+                error_msg = (
+                    f"Failed to parse {file_entry.get('logical_path', '')} "
+                    f"(copy {file_entry.get('extracted_path')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
@@ -366,9 +376,15 @@ class IEDownloadsExtractor(BaseExtractor):
         evidence_id: int,
         evidence_conn,
         callbacks: ExtractorCallbacks,
+        *,
+        unread: UnreadParts,
     ) -> int:
         """
         Parse WebCache downloads and insert into database.
+
+        What cannot be read is added to ``unread`` and reported; the rest is
+        stored (#233). Raises when the database cannot be opened, or something
+        could not be read and no record gave a row.
 
         Returns:
             Number of downloads inserted
@@ -379,124 +395,103 @@ class IEDownloadsExtractor(BaseExtractor):
         partition_index = file_entry.get("partition_index", 0)
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
 
-        total_downloads = 0
+        def download_row(record: ESERecord, container: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            url = record.get("Url")
+            if not url:
+                return None
+
+            # Skip non-http URLs
+            if not url.startswith(("http://", "https://")):
+                return None
+
+            # Convert timestamps
+            accessed_time = record.get("AccessedTime")
+            modified_time = record.get("ModifiedTime")
+
+            start_time_iso = filetime_to_iso(modified_time) if modified_time else None
+            end_time_iso = filetime_to_iso(accessed_time) if accessed_time else None
+
+            # Extract filename from URL or Filename field
+            filename = record.get("Filename") or ""
+            if not filename:
+                try:
+                    parsed = urlparse(url)
+                    filename = unquote(parsed.path.split("/")[-1]) or "unknown"
+                except Exception:
+                    filename = "unknown"
+
+            # Try to extract file size and MIME type from ResponseHeaders
+            response_headers = record.get("ResponseHeaders")
+            file_size = self._extract_content_length(response_headers)
+            mime_type = self._extract_mime_type(response_headers)
+
+            # Determine target path (if available)
+            target_path = record.get("TargetPath") or ""
+
+            # WebCache doesn't track download state well
+            # Assume complete if we have an AccessedTime
+            state = "complete" if accessed_time else "unknown"
+
+            return {
+                "url": url,
+                "filename": filename,
+                "target_path": target_path,
+                "start_time_utc": start_time_iso,
+                "end_time_utc": end_time_iso,
+                "received_bytes": file_size,
+                "total_bytes": file_size,
+                "mime_type": mime_type,
+                "state": state,
+            }
+
+        with WebCacheReader(db_path) as reader:
+            # Get containers to find iedownload
+            containers = reader.get_containers(unread=unread)
+            download_containers = [c for c in containers if c.get("name") == "iedownload"][:1]
+            if not download_containers:
+                callbacks.on_log(f"No iedownload container found in {db_path.name}", "info")
+
+            rows = read_containers(
+                reader, download_containers,
+                ("AccessedTime", "ModifiedTime", "Filename", "ResponseHeaders", "TargetPath"),
+                download_row, unread, callbacks,
+            )
+        unread.report(callbacks, LOGGER)
+
         url_records = []  # Collect URLs for unified urls table
+        for row in rows:
+            insert_browser_download_row(
+                evidence_conn,
+                evidence_id=evidence_id,
+                browser=browser,
+                profile=user,
+                danger_type="not_dangerous",
+                opened=False,
+                source_path=source_path,
+                discovered_by=discovered_by,
+                run_id=run_id,
+                partition_index=partition_index,
+                **row,
+            )
 
-        try:
-            with WebCacheReader(db_path) as reader:
-                # Get containers to find iedownload
-                containers = reader.get_containers()
-                download_container = None
-
-                for container in containers:
-                    if container.get("name") == "iedownload":
-                        download_container = container
-                        break
-
-                if download_container is None:
-                    callbacks.on_log(f"No iedownload container found in {db_path.name}", "info")
-                    return 0
-
-                # Get the download table name
-                container_id = download_container.get("container_id")
-                download_table = f"Container_{container_id}"
-
-                if download_table not in reader.tables():
-                    callbacks.on_log(f"Download table {download_table} not found", "warning")
-                    return 0
-
-                callbacks.on_log(f"Reading downloads from {download_table}", "info")
-
-                # Parse download entries
-                for record in reader.read_table(download_table):
-                    url = record.get("Url")
-                    if not url:
-                        continue
-
-                    # Skip non-http URLs
-                    if not url.startswith(("http://", "https://")):
-                        continue
-
-                    # Convert timestamps
-                    accessed_time = record.get("AccessedTime")
-                    modified_time = record.get("ModifiedTime")
-
-                    start_time_iso = filetime_to_iso(modified_time) if modified_time else None
-                    end_time_iso = filetime_to_iso(accessed_time) if accessed_time else None
-
-                    # Extract filename from URL or Filename field
-                    filename = record.get("Filename") or ""
-                    if not filename:
-                        try:
-                            parsed = urlparse(url)
-                            filename = unquote(parsed.path.split("/")[-1]) or "unknown"
-                        except Exception:
-                            filename = "unknown"
-
-                    # Try to extract file size and MIME type from ResponseHeaders
-                    response_headers = record.get("ResponseHeaders")
-                    file_size = self._extract_content_length(response_headers)
-                    mime_type = self._extract_mime_type(response_headers)
-
-                    # Determine target path (if available)
-                    target_path = record.get("TargetPath") or ""
-
-                    # WebCache doesn't track download state well
-                    # Assume complete if we have an AccessedTime
-                    state = "complete" if accessed_time else "unknown"
-
-                    # Insert download
-                    insert_browser_download_row(
-                        evidence_conn,
-                        evidence_id=evidence_id,
-                        browser=browser,
-                        profile=user,
-                        url=url,
-                        filename=filename,
-                        target_path=target_path,
-                        start_time_utc=start_time_iso,
-                        end_time_utc=end_time_iso,
-                        received_bytes=file_size,
-                        total_bytes=file_size,
-                        mime_type=mime_type,
-                        state=state,
-                        danger_type="not_dangerous",
-                        opened=False,
-                        source_path=source_path,
-                        discovered_by=discovered_by,
-                        run_id=run_id,
-                        partition_index=partition_index,
-                    )
-
-                    total_downloads += 1
-
-                    # Collect URL for unified urls table (dual-write)
-                    try:
-                        parsed = urlparse(url)
-                        url_records.append({
-                            "url": url,
-                            "domain": parsed.netloc or None,
-                            "scheme": parsed.scheme or None,
-                            "discovered_by": discovered_by,
-                            "run_id": run_id,
-                            "source_path": source_path,
-                            "context": f"download:{browser}:{user}",
-                            "first_seen_utc": start_time_iso,
-                        })
-                    except Exception:
-                        pass
-
-        except sqlite3.Error:
-            # A write error fails the file: the caller's unit takes its rows
-            # back and the file is marked as failed
-            raise
-        except Exception as e:
-            # Take back the downloads of this file written before the error
-            # (inside the file's unit: back to its start)
-            evidence_conn.rollback()
-            LOGGER.error("Failed to read WebCache %s: %s", db_path, e, exc_info=True)
-            callbacks.on_error(f"ESE parse error: {e}", str(db_path))
-            return 0
+            # Collect URL for unified urls table (dual-write)
+            try:
+                parsed = urlparse(row["url"])
+                domain, scheme = parsed.netloc or None, parsed.scheme or None
+            except ValueError:
+                # A malformed URL ("http://[x") is stored all the same
+                domain = scheme = None
+            url_records.append({
+                "url": row["url"],
+                "domain": domain,
+                "scheme": scheme,
+                "discovered_by": discovered_by,
+                "run_id": run_id,
+                "source_path": source_path,
+                "context": f"download:{browser}:{user}",
+                "first_seen_utc": row["start_time_utc"],
+            })
+        total_downloads = len(rows)
 
         # Cross-post URLs to unified urls table for analysis; a write error
         # goes to the caller, whose unit takes the rows of this file back
@@ -534,7 +529,8 @@ class IEDownloadsExtractor(BaseExtractor):
 
             # Look for Content-Length header
             match = re.search(r"Content-Length:\s*(\d+)", headers_str, re.IGNORECASE)
-            if match:
+            if match and int(match.group(1)) < 2**63:
+                # A larger one is no size, and SQLite cannot store it
                 return int(match.group(1))
         except Exception:
             pass

@@ -52,6 +52,7 @@ from ...._shared.extracted_paths import (
     resolve_stored_path,
     stored_path,
 )
+from ...._shared.unread_parts import RowsNotRead
 from ...._shared.listed_file_read import listed_row, read_listed_file
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
@@ -881,7 +882,11 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                             continue
 
                         # Read records from table
+                        unread_values = RowsNotRead()
                         for record in reader.read_table(table_name):
+                            record.count_unread(
+                                ("Url", "URL", "url", "AccessedTime", "Title", "AccessCount"), unread_values
+                            )
                             url = record.get("Url") or record.get("URL") or record.get("url")
                             if not url:
                                 continue
@@ -926,6 +931,8 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                                 "first_seen_utc": accessed_iso,
                                 "last_seen_utc": accessed_iso,
                             })
+
+                        self._report_unread_values(unread_values, table_name, db_path, file_entry, callbacks)
 
                     except Exception as e:
                         LOGGER.warning("Error parsing table %s: %s", table_name, e)
@@ -991,7 +998,11 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                         if not has_cookie_data:
                             continue
 
+                        unread_values = RowsNotRead()
                         for record in reader.read_table(table_name):
+                            record.count_unread(
+                                ("Url", "URL", "AccessedTime", "ExpiryTime", "ModifiedTime", "Flags"), unread_values
+                            )
                             url = record.get("Url") or record.get("URL")
                             if not url:
                                 continue
@@ -1044,6 +1055,8 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                             )
                             cookie_count += 1
 
+                        self._report_unread_values(unread_values, table_name, db_path, file_entry, callbacks)
+
                     except sqlite3.Error:
                         raise
                     except Exception as e:
@@ -1058,6 +1071,24 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
             callbacks.on_error(f"Failed to parse {db_path.name}", str(e))
 
         return cookie_count
+
+    @staticmethod
+    def _report_unread_values(
+        unread_values: RowsNotRead,
+        table_name: str,
+        db_path: Path,
+        file_entry: Dict,
+        callbacks: ExtractorCallbacks,
+    ) -> None:
+        """Values of a table that could not be read: their records are left
+        out or stored without them (#233)."""
+        if unread_values.count:
+            text = (
+                f"{table_name} of {file_entry.get('logical_path', '')} (copy {db_path}): "
+                f"{unread_values.count} value(s) not read, the first: {unread_values.first}"
+            )
+            LOGGER.warning("%s", text)
+            callbacks.on_error(text, "")
 
     def _extract_cookie_name_from_url(self, url: str) -> str:
         """
@@ -1135,7 +1166,11 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                         if not has_storage:
                             continue
 
+                        unread_values = RowsNotRead()
                         for record in reader.read_table(table_name):
+                            record.count_unread(
+                                ("Url", "URL", "Key", "ItemName", "Value"), unread_values
+                            )
                             # Extract URL/origin
                             url = record.get("Url") or record.get("URL") or ""
 
@@ -1166,6 +1201,8 @@ class LegacyEdgeContainerExtractor(BaseExtractor):
                                 "discovered_by": f"{self.metadata.name}:{self.metadata.version}:{run_id}",
                                 "run_id": run_id,
                             })
+
+                        self._report_unread_values(unread_values, table_name, db_path, file_entry, callbacks)
 
                     except Exception as e:
                         LOGGER.warning("Error parsing DOM storage table %s: %s", table_name, e)

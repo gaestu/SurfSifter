@@ -143,6 +143,15 @@ An ingestion runs when **Ingest Results** is clicked, and for every extractor of
 - `process_log` records the status of every ingestion in its `status` column, the number of rows written, and in `stderr` the reason of a failed ingestion or what a partial one lacks. Its `exit_code` is 0 for `success` and `partial`, and 1 for `error` and `cancelled`.
 - The card of an extractor shows the last ingestion that was kept; a partial one is marked "partial".
 
+**A file that is read in part.** A database of the evidence can be damaged in one place and readable in the rest. These extractors store what can be read and say what was not (#208, #233): Chromium History, Chromium Downloads, Firefox History, Safari History, IE History, IE Cookies, IE Downloads and IE Cache Metadata. In the other browser extractors, some of these failures still look like an empty table (the lists are in #233).
+- `processing.log` and the run log get one warning per reason, with the path of the file in the evidence and its copy in the case folder, for example `Firefox History <path> (copy <copy>): typed input not read: the query on moz_inputhistory failed: database disk image is malformed`.
+- `… not read: …` is a part of which nothing was read, `… not read in full: … stopped after N row(s)` one that was read up to an error. `… N row(s) not read, the first: …` counts single rows that hold a value that cannot be used, and `… N value(s) of kept row(s) not read …` values that a row can do without (the title of a page, for example): the row is stored without the value. For the four WebCache extractors the words are `record(s)` and `value(s) of kept records`. Only the reason of the first one is given.
+- Chromium History is stricter: one row that cannot be read costs its whole part, the visits or the search terms (see Chromium Family → ChromiumHistoryExtractor).
+- The Browser Inventory row of the file has the ingestion status `partial` and the reasons as its note (at most 50). The file counts as failed, so the ingestion does not end `success`.
+- A file of which something could not be read and that gave no row at all is an error: status `error` in the Browser Inventory. In Chromium History that is a file of which neither part could be read.
+- A file whose tables are there and empty is `ok`. So is one without a table or column that only newer (or only older) versions of the browser have.
+- What the libraries do not report is not seen: a page of a WebCache that is overwritten with zeros reads as one without records.
+
 **Cases from an earlier version.**
 
 - A case can hold the rows of an extractor several times (one set per extraction that was ingested). They are removed the next time the extractor is ingested: one set stays.

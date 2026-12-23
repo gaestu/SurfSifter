@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from extractors.browser.ie_legacy._ese_reader import ESERecord
+
 from ._base import ReingestFixture, extractor_module, write_manifest
 
 FILETIME = 133500000000000000  # a FILETIME in 2024
@@ -83,12 +85,12 @@ class FakeWebCacheReader:
     def tables(self):
         return list(TABLES)
 
-    def get_containers(self):
+    def get_containers(self, *, unread=None):
         return [{"container_id": c["ContainerId"], "name": c["Name"], "directory": c["Directory"],
-                 "secure_directories": "", "partition_id": "x"} for c in CONTAINERS]
+                 "secure_directories": "", "partition_id": "x", "unread": {}} for c in CONTAINERS]
 
-    def read_table(self, name):
-        return iter([dict(row) for row in TABLES[name]])
+    def read_table(self, name, columns=None, *, unread_records=None):
+        return iter([ESERecord(name, dict(row)) for row in TABLES[name]])
 
 
 def patch_webcache_readers(mp) -> None:
@@ -224,7 +226,7 @@ class FakeEdgeESEReader:
             rows.append({"Url": f"https://ec-{self.kind}-{suffix}.example/", "AccessedTime": FILETIME,
                          "ExpiryTime": FILETIME, "ModifiedTime": FILETIME, "Flags": 2, "Title": "T",
                          "Key": key, "Value": value})
-        return iter(rows)
+        return iter([ESERecord(name, row) for row in rows])
 
 
 def edge_container(out: Path, mp):

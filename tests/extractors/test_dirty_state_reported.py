@@ -407,7 +407,7 @@ def test_a_file_that_fails_while_it_is_read_keeps_its_warning(ingest, evidence_c
     run = ingest(read, "dirty")
 
     class FailingReader(FakeWebCacheReader):
-        def read_table(self, name):
+        def read_table(self, name, **kwargs):
             raise RuntimeError("page cannot be read")
 
     monkeypatch.setattr(extractor_module(read.name), "WebCacheReader", FailingReader)

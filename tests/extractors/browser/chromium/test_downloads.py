@@ -266,6 +266,8 @@ class TestParsersWithDatabase:
             )
         """)
 
+        conn.execute("CREATE TABLE downloads_url_chains (id INTEGER, chain_index INTEGER, url TEXT)")
+
         # Insert test data
         conn.execute("""
             INSERT INTO downloads (id, target_path, start_time, end_time, received_bytes,

@@ -25,6 +25,7 @@ from extractors.browser.safari._patterns import (
     extract_user_from_path,
     is_safari_path,
 )
+from extractors._shared.unread_parts import PartNotRead
 from extractors.browser.safari._parsers import (
     COCOA_EPOCH_OFFSET,
     cocoa_to_datetime,
@@ -199,7 +200,7 @@ class TestSafariParsers:
         conn.commit()
         conn.close()
 
-        visits = parse_history_visits(db_path)
+        visits = list(parse_history_visits(db_path))
         assert len(visits) == 1
         assert visits[0].url == "https://example.com/"
         assert visits[0].title == "Example"
@@ -229,11 +230,11 @@ class TestSafariParsers:
         conn.commit()
         conn.close()
 
-        visits = parse_history_visits(db_path)
+        visits = list(parse_history_visits(db_path))
         assert visits == []
 
     def test_parse_history_visits_missing_tables(self, tmp_path):
-        """parse_history_visits handles missing tables."""
+        """A file without its tables is not read, not one without a visit (#233)."""
         db_path = tmp_path / "History.db"
 
         conn = sqlite3.connect(str(db_path))
@@ -241,8 +242,8 @@ class TestSafariParsers:
         conn.commit()
         conn.close()
 
-        visits = parse_history_visits(db_path)
-        assert visits == []
+        with pytest.raises(PartNotRead, match="no table history_items and no table history_visits"):
+            list(parse_history_visits(db_path))
 
     def test_get_history_stats_with_data(self):
         """get_history_stats calculates correct statistics."""

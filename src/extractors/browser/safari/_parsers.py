@@ -16,7 +16,6 @@ Key Differences from Chromium/Firefox:
 
 from __future__ import annotations
 
-import sqlite3
 import plistlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -24,7 +23,13 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any, Iterator, Set
 from urllib.parse import urljoin
 
-from extractors._shared.sqlite_helpers import open_copy_readonly
+from extractors._shared.unread_parts import (
+    UnreadParts,
+    open_copy,
+    read_rows,
+    require_tables,
+    table_columns,
+)
 
 # Cocoa epoch: January 1, 2001 00:00:00 UTC
 # Cocoa timestamps are seconds (float) since this date
@@ -93,7 +98,14 @@ class SafariVisit:
     history_item_id: int
 
 
-def parse_history_visits(db_path: Path) -> List[SafariVisit]:
+# Columns of ``history_visits`` that are read as NULL when the file does not
+# have them (versions of Safari differ; not checked which)
+_OPTIONAL_VISIT_COLUMNS = ("title", "redirect_source", "redirect_destination")
+
+
+def parse_history_visits(
+    db_path: Path, *, unread: Optional[UnreadParts] = None
+) -> Iterator[SafariVisit]:
     """
     Parse Safari History.db for visit records.
 
@@ -103,63 +115,60 @@ def parse_history_visits(db_path: Path) -> List[SafariVisit]:
 
     Args:
         db_path: Path to History.db
+        unread: Takes the rows that could not be read (#233). Without it
+            such a row raises ``PartNotRead``.
 
-    Returns:
-        List of SafariVisit objects sorted by visit time (newest first)
+    Yields:
+        SafariVisit objects sorted by visit time (newest first; in the order
+        of the file when a part of a table is damaged)
+
+    Raises:
+        PartNotRead: The file cannot be opened, has no table
+            ``history_items`` or ``history_visits``, the check for one of
+            them or the query failed, or reading stopped after some rows.
+            Tables with no row yield nothing and raise nothing.
     """
-    visits: List[SafariVisit] = []
-
-    try:
-        # Read-only: an open that may write would move the -wal into the
-        # copy and delete it (#151)
-        conn = open_copy_readonly(db_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-
-        # Check if required tables exist
-        cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('history_items', 'history_visits')"
+    with open_copy(db_path) as conn:
+        require_tables(conn, "history_items", "history_visits")
+        columns = table_columns(conn, "history_visits")
+        optional = ", ".join(
+            f"hv.{name}" if name in columns else f"NULL AS {name}" for name in _OPTIONAL_VISIT_COLUMNS
         )
-        tables = {row[0] for row in cursor.fetchall()}
-
-        if "history_items" not in tables or "history_visits" not in tables:
-            conn.close()
-            return visits
-
         # Safari schema: history_items + history_visits
         # visit_time is Cocoa timestamp (seconds since 2001-01-01)
-        cursor.execute("""
+        yield from read_rows(
+            conn,
+            f"""
             SELECT
                 hi.id,
                 hi.url,
-                hv.title,
                 hv.visit_time,
-                hv.redirect_source,
-                hv.redirect_destination
+                {optional}
             FROM history_items hi
-            LEFT JOIN history_visits hv ON hi.id = hv.history_item
-            WHERE hv.visit_time IS NOT NULL
-            ORDER BY hv.visit_time DESC
-        """)
+            JOIN history_visits hv ON hi.id = hv.history_item
+            """,
+            "history_visits and history_items",
+            _visit_from_row,
+            order_by="hv.visit_time DESC",
+            texts=("url",), side_texts=("title",),
+            unread=unread, part="visits",
+        )
 
-        for row in cursor:
-            visit_time = cocoa_to_datetime(row["visit_time"])
-            visits.append(SafariVisit(
-                url=row["url"] or "",
-                title=row["title"],
-                visit_time=visit_time,
-                visit_time_utc=visit_time.isoformat() if visit_time else None,
-                redirect_source=row["redirect_source"],
-                redirect_destination=row["redirect_destination"],
-                history_item_id=row["id"],
-            ))
 
-        conn.close()
-
-    except sqlite3.Error:
-        pass
-
-    return visits
+def _visit_from_row(row: Dict[str, Any]) -> SafariVisit:
+    """The visit of a row of the history query."""
+    if row["visit_time"] is None:
+        raise TypeError("visit_time is NULL")
+    visit_time = cocoa_to_datetime(row["visit_time"])
+    return SafariVisit(
+        url=row["url"] or "",
+        title=row["title"],
+        visit_time=visit_time,
+        visit_time_utc=visit_time.isoformat() if visit_time else None,
+        redirect_source=row["redirect_source"],
+        redirect_destination=row["redirect_destination"],
+        history_item_id=row["id"],
+    )
 
 
 def get_history_stats(visits: List[SafariVisit]) -> Dict[str, Any]:

@@ -17,8 +17,8 @@ import pytest
 from core.database import get_browser_history_by_id, insert_browser_history_rows
 from core.database.helpers.ingestion_rows import ExtractorRows
 from extractors.browser.chromium.history import ChromiumHistoryExtractor
+from extractors._shared.unread_parts import PartNotRead, UnreadParts
 from extractors.browser.chromium.history._parser import (
-    HistoryTableNotRead,
     _microseconds_to_ms,
     parse_history_visits,
 )
@@ -200,7 +200,7 @@ def test_parser_gives_no_warning_when_the_visits_cannot_be_read(tmp_path: Path, 
     _damage_table(history, "visits")
 
     with caplog.at_level("WARNING", logger="surfsifter.extractors.browser.chromium.history.parser"):
-        with pytest.raises(HistoryTableNotRead, match="also without context_annotations"):
+        with pytest.raises(PartNotRead, match="also without context_annotations"):
             _parse(history)
 
     assert [r for r in caplog.records if "context_annotations" in r.getMessage()] == []
@@ -349,6 +349,7 @@ def _ingest(evidence_db, evidence_id: int, history: Path) -> dict[str, dict]:
         evidence_id,
         evidence_db,
         callbacks,
+        unread=UnreadParts("Chromium History", "History", history),
     )
     assert count == len(VISITS)
     rows = evidence_db.execute(

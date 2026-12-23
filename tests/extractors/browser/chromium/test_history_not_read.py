@@ -23,8 +23,8 @@ from core.database import get_extractor_statistics_by_name
 from core.logging import OneLineFormatter
 from core.statistics_collector import StatisticsCollector
 from extractors.browser.chromium.history import ChromiumHistoryExtractor
+from extractors._shared.unread_parts import PartNotRead
 from extractors.browser.chromium.history._parser import (
-    HistoryTableNotRead,
     parse_history_urls,
     parse_history_visits,
     parse_keyword_search_terms,
@@ -163,7 +163,7 @@ def _read(path: Path, parse):
 # --------------------------------------------------------------- the parser
 #
 # Every way in which the parser ended with "no rows" without having read the
-# table now raises HistoryTableNotRead with what the check found.
+# table now raises PartNotRead with what the check found.
 
 def _visits_missing_column(path: Path) -> None:
     _history(path, visits_sql=VISITS_WITHOUT_DURATION_SQL)
@@ -255,7 +255,7 @@ def test_a_row_with_a_value_that_cannot_be_used_ends_the_visits(tmp_path: Path, 
     history = tmp_path / "History"
     build(history)
 
-    with pytest.raises(HistoryTableNotRead) as raised:
+    with pytest.raises(PartNotRead) as raised:
         _read(history, parse_history_visits)
 
     assert str(raised.value) == f"a row of visits and urls could not be read: TypeError: {reason}"
@@ -291,7 +291,7 @@ def test_visits_that_cannot_be_read_raise_and_do_not_look_empty(tmp_path: Path, 
     history = tmp_path / "History"
     build(history)
 
-    with pytest.raises(HistoryTableNotRead) as raised:
+    with pytest.raises(PartNotRead) as raised:
         _read(history, parse_history_visits)
 
     assert str(raised.value).startswith(reason)
@@ -344,7 +344,7 @@ def test_search_terms_that_cannot_be_read_raise(tmp_path: Path, build, reason: s
     history = tmp_path / "History"
     build(history)
 
-    with pytest.raises(HistoryTableNotRead) as raised:
+    with pytest.raises(PartNotRead) as raised:
         _read(history, parse_keyword_search_terms)
 
     assert str(raised.value).startswith(reason)
@@ -378,7 +378,7 @@ def test_urls_that_cannot_be_read_raise(tmp_path: Path, build, reason: str) -> N
     history = tmp_path / "History"
     build(history)
 
-    with pytest.raises(HistoryTableNotRead) as raised:
+    with pytest.raises(PartNotRead) as raised:
         _read(history, parse_history_urls)
 
     assert str(raised.value).startswith(reason)

@@ -66,6 +66,7 @@ def _file_entry(directory: Path, index: int) -> dict:
     return {
         "extracted_path": path.name,
         "local_path": str(path),
+        "local_filename": path.name,
         "path": str(path),
         "filename": path.name,
         "logical_path": f"C:/Users/A/AppData/file{index}.db",

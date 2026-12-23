@@ -38,7 +38,6 @@ Forensic Value:
 from __future__ import annotations
 
 import json
-import sqlite3
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 from urllib.parse import urlparse
@@ -48,6 +47,7 @@ from PySide6.QtWidgets import QWidget
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.file_unit import file_unit
+from ...._shared.unread_parts import UnreadParts
 from ...._shared.transaction_state import ESE_DATABASE, report_read_state
 from ...._shared.extracted_paths import (
     inventory_path,
@@ -62,8 +62,10 @@ from .._patterns import (
 )
 from .._ese_reader import (
     ESE_AVAILABLE,
+    ESERecord,
     WebCacheReader,
     check_ese_available,
+    read_containers,
 )
 from .._timestamps import filetime_to_iso, filetime_to_datetime
 from core.logging import get_logger
@@ -303,6 +305,7 @@ class IECookiesExtractor(BaseExtractor):
                 )
 
                 # Parse and insert records; a file that fails leaves no row
+                unread = UnreadParts("IE Cookies", file_entry.get("logical_path", ""), db_path)
                 with file_unit(evidence_conn) as conn:
                     cookies = self._parse_and_insert_cookies(
                         db_path,
@@ -311,20 +314,27 @@ class IECookiesExtractor(BaseExtractor):
                         evidence_id,
                         conn,
                         callbacks,
+                        unread=unread,
                     )
 
-                    # Update inventory with ingestion status
+                    # A file read in part is not "ok" (#233)
                     update_inventory_ingestion_status(
                         conn,
                         inventory_id=inventory_id,
-                        status="ok",
+                        status=unread.status,
                         records_parsed=cookies,
+                        notes=unread.note,
                     )
 
                 total_cookies += cookies
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to parse {file_entry.get('extracted_path')}: {e}"
+                error_msg = (
+                    f"Failed to parse {file_entry.get('logical_path', '')} "
+                    f"(copy {file_entry.get('extracted_path')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
@@ -378,9 +388,15 @@ class IECookiesExtractor(BaseExtractor):
         evidence_id: int,
         evidence_conn,
         callbacks: ExtractorCallbacks,
+        *,
+        unread: UnreadParts,
     ) -> int:
         """
         Parse WebCache cookies and insert into database.
+
+        What cannot be read is added to ``unread`` and reported; the rest is
+        stored (#233). Raises when the database cannot be opened, or something
+        could not be read and no record gave a row.
 
         Returns:
             Number of cookies inserted
@@ -391,117 +407,103 @@ class IECookiesExtractor(BaseExtractor):
         partition_index = file_entry.get("partition_index", 0)
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
 
-        total_cookies = 0
+        def cookie_row(record: ESERecord, container: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            url = record.get("Url")
+            if not url:
+                return None
 
-        try:
-            with WebCacheReader(db_path) as reader:
-                # Get all containers
-                containers = reader.get_containers()
+            # Extract domain from URL
+            try:
+                parsed = urlparse(url)
+                domain = parsed.netloc or url
+                path = parsed.path or "/"
+            except Exception:
+                domain = url
+                path = "/"
 
-                # Find all cookie-related containers
-                cookie_containers = [
-                    c for c in containers
-                    if c.get("name") and "cookie" in c.get("name", "").lower()
-                ]
+            # Convert timestamps
+            accessed_time = record.get("AccessedTime")
+            modified_time = record.get("ModifiedTime")
+            expiry_time = record.get("ExpiryTime")
 
-                if not cookie_containers:
-                    callbacks.on_log(f"No cookie containers found in {db_path.name}", "warning")
-                    return 0
+            accessed_iso = filetime_to_iso(accessed_time) if accessed_time else None
+            modified_iso = filetime_to_iso(modified_time) if modified_time else None
+            expiry_iso = filetime_to_iso(expiry_time) if expiry_time else None
 
+            # Parse flags for secure/httponly
+            # IE WebCache flags: 0x01=Secure, 0x02=HttpOnly (unconfirmed)
+            flags = record.get("Flags") or 0
+            is_secure = bool(flags & 0x01) if isinstance(flags, int) else False
+            is_httponly = bool(flags & 0x02) if isinstance(flags, int) else False
+            if "Flags" in record.unread:
+                # Not known, which is not "no"
+                is_secure = is_httponly = None
+
+            # WebCache cookie containers store URL-based metadata,
+            # not individual cookie name/value pairs.
+            # The actual cookie content (name, value) is stored in:
+            # - External .cookie files in INetCookies (use ie_inetcookies extractor)
+            # - CookieEntryEx_XX tables for Edge (binary blobs)
+            #
+            # We store the URL as an identifier and note this is metadata-only.
+            # The cookie "name" is derived from the URL to provide uniqueness.
+            cookie_name = self._extract_cookie_name_from_url(url)
+            cookie_value = ""  # Content in external .cookie files
+
+            # Note: is_persistent not stored - can be inferred from expires_utc presence
+            return {
+                "domain": domain,
+                "name": cookie_name,
+                "path": path,
+                "value": cookie_value,
+                "creation_utc": modified_iso,
+                "last_access_utc": accessed_iso,
+                "expires_utc": expiry_iso,
+                "is_secure": is_secure,
+                "is_httponly": is_httponly,
+            }
+
+        with WebCacheReader(db_path) as reader:
+            # Get all containers
+            containers = reader.get_containers(unread=unread)
+
+            # Find all cookie-related containers
+            cookie_containers = [
+                c for c in containers
+                if c.get("name") and "cookie" in c.get("name", "").lower()
+            ]
+            if cookie_containers:
                 callbacks.on_log(
                     f"Found {len(cookie_containers)} cookie container(s)",
                     "info"
                 )
+            else:
+                callbacks.on_log(f"No cookie containers found in {db_path.name}", "warning")
 
-                # Process each cookie container
-                for container in cookie_containers:
-                    container_id = container.get("container_id")
-                    container_name = container.get("name", "Cookies")
-                    table_name = f"Container_{container_id}"
+            rows = read_containers(
+                reader, cookie_containers,
+                ("AccessedTime", "ModifiedTime", "ExpiryTime", "Flags"),
+                cookie_row, unread, callbacks,
+            )
+        unread.report(callbacks, LOGGER)
 
-                    if table_name not in reader.tables():
-                        continue
-
-                    callbacks.on_log(f"Reading cookies from {container_name}", "info")
-
-                    # Parse cookie entries
-                    for record in reader.read_table(table_name):
-                        url = record.get("Url")
-                        if not url:
-                            continue
-
-                        # Extract domain from URL
-                        try:
-                            parsed = urlparse(url)
-                            domain = parsed.netloc or url
-                            path = parsed.path or "/"
-                        except Exception:
-                            domain = url
-                            path = "/"
-
-                        # Convert timestamps
-                        accessed_time = record.get("AccessedTime")
-                        modified_time = record.get("ModifiedTime")
-                        expiry_time = record.get("ExpiryTime")
-
-                        accessed_iso = filetime_to_iso(accessed_time) if accessed_time else None
-                        modified_iso = filetime_to_iso(modified_time) if modified_time else None
-                        expiry_iso = filetime_to_iso(expiry_time) if expiry_time else None
-
-                        # Parse flags for secure/httponly
-                        # IE WebCache flags: 0x01=Secure, 0x02=HttpOnly (unconfirmed)
-                        flags = record.get("Flags") or 0
-                        is_secure = bool(flags & 0x01) if isinstance(flags, int) else False
-                        is_httponly = bool(flags & 0x02) if isinstance(flags, int) else False
-
-                        # WebCache cookie containers store URL-based metadata,
-                        # not individual cookie name/value pairs.
-                        # The actual cookie content (name, value) is stored in:
-                        # - External .cookie files in INetCookies (use ie_inetcookies extractor)
-                        # - CookieEntryEx_XX tables for Edge (binary blobs)
-                        #
-                        # We store the URL as an identifier and note this is metadata-only.
-                        # The cookie "name" is derived from the URL to provide uniqueness.
-                        cookie_name = self._extract_cookie_name_from_url(url)
-                        cookie_value = ""  # Content in external .cookie files
-
-                        # Insert cookie metadata record
-                        # Note: is_persistent not stored - can be inferred from expires_utc presence
-                        insert_cookie_row(
-                            evidence_conn,
-                            evidence_id=evidence_id,
-                            browser=browser,
-                            profile=user,
-                            domain=domain,
-                            name=cookie_name,
-                            path=path,
-                            value=cookie_value,
-                            creation_utc=modified_iso,
-                            last_access_utc=accessed_iso,
-                            expires_utc=expiry_iso,
-                            is_secure=is_secure,
-                            is_httponly=is_httponly,
-                            samesite="None",
-                            source_path=source_path,
-                            discovered_by=discovered_by,
-                            run_id=run_id,
-                            partition_index=partition_index,
-                            notes="webcache_metadata:url_reference_only",
-                        )
-
-                        total_cookies += 1
-
-        except sqlite3.Error:
-            # A write error fails the file: the caller's unit takes its rows
-            # back and the file is marked as failed
-            raise
-        except Exception as e:
-            # Take back the cookies of this file written before the error
-            # (inside the file's unit: back to its start)
-            evidence_conn.rollback()
-            LOGGER.error("Failed to read WebCache %s: %s", db_path, e, exc_info=True)
-            callbacks.on_error(f"ESE parse error: {e}", str(db_path))
-            return 0
+        # Insert cookie metadata records; a write error goes to the caller,
+        # whose unit takes the rows of this file back
+        for row in rows:
+            insert_cookie_row(
+                evidence_conn,
+                evidence_id=evidence_id,
+                browser=browser,
+                profile=user,
+                samesite="None",
+                source_path=source_path,
+                discovered_by=discovered_by,
+                run_id=run_id,
+                partition_index=partition_index,
+                notes="webcache_metadata:url_reference_only",
+                **row,
+            )
+        total_cookies = len(rows)
 
         if total_cookies > 0:
             callbacks.on_log(

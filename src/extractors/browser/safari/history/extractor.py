@@ -16,6 +16,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from PySide6.QtWidgets import QWidget
 
@@ -41,6 +42,7 @@ from ...._shared.sqlite_companions import (
     copy_sqlite_companions,
 )
 from ...._shared.listed_file_read import read_listed_file
+from ...._shared.unread_parts import PartNotRead, UnreadParts
 from .._discovery import discover_safari_files
 from .._patterns import get_patterns, extract_user_from_path, get_browser_display_name
 from .._parsers import parse_history_visits, get_history_stats, cocoa_to_iso
@@ -394,9 +396,16 @@ class SafariHistoryExtractor(BaseExtractor):
             kept = (len(all_records), len(url_records), total_visits, total_urls)
 
             try:
-                from urllib.parse import urlparse
-
-                visits = parse_history_visits(local_path)
+                unread = UnreadParts("Safari History", source_path, local_path)
+                visits = []
+                try:
+                    for visit in parse_history_visits(local_path, unread=unread):
+                        visits.append(visit)
+                except PartNotRead as error:
+                    # What was read before the error is stored (#233)
+                    unread.add("visits", error)
+                unread.raise_if_nothing(visits)
+                unread.report(callbacks, LOGGER)
 
                 for visit in visits:
                     all_records.append({
@@ -419,11 +428,16 @@ class SafariHistoryExtractor(BaseExtractor):
 
                     # Collect URL for unified urls table
                     if visit.url:
-                        parsed = urlparse(visit.url)
+                        try:
+                            parsed = urlparse(visit.url)
+                            domain, scheme = parsed.netloc or None, parsed.scheme or None
+                        except ValueError:
+                            # A malformed URL ("http://[x") is stored all the same
+                            domain = scheme = None
                         url_records.append({
                             "url": visit.url,
-                            "domain": parsed.netloc or None,
-                            "scheme": parsed.scheme or None,
+                            "domain": domain,
+                            "scheme": scheme,
                             "discovered_by": discovered_by,
                             "run_id": run_id,
                             "source_path": source_path,
@@ -440,23 +454,26 @@ class SafariHistoryExtractor(BaseExtractor):
                     "info"
                 )
 
+                # A file read in part is not "ok" (#233)
                 update_inventory_ingestion_status(
                     evidence_conn,
                     inventory_id=inventory_id,
-                    status="ok",
+                    status=unread.status,
                     urls_parsed=len(visits),
                     records_parsed=len(visits),
+                    notes=unread.note,
                 )
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                LOGGER.error("Failed to parse %s: %s", local_path, e)
-                callbacks.on_error(f"Failed to parse {local_path.name}", str(e))
+                error_msg = f"Failed to parse {source_path} (copy {local_path}): {e}"
+                LOGGER.error(error_msg, exc_info=True)
+                callbacks.on_error(error_msg, "")
                 failed_files += 1
                 del all_records[kept[0]:]
                 del url_records[kept[1]:]
                 total_visits, total_urls = kept[2], kept[3]
-                if collector:
-                    collector.report_failed(evidence_id, self.metadata.name, files=1)
                 if "inventory_id" in locals():
                     update_inventory_ingestion_status(
                         evidence_conn,
@@ -496,7 +513,10 @@ class SafariHistoryExtractor(BaseExtractor):
                 evidence_id, self.metadata.name,
                 records=inserted, visits=total_visits, urls=total_urls
             )
-            status = "success" if total_visits > 0 else "partial"
+            if failed_files:
+                collector.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            # A history with no visit is read in full, not in part
+            status = "success" if failed_files == 0 else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
         return {"visits": total_visits, "urls": total_urls, "failed_files": failed_files}
