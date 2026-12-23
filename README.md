@@ -147,7 +147,7 @@ surfsifter
 **Safari** (experimental):
 
 - History.db parsing
-- Binary cookies (requires `binarycookies`)
+- Binary cookies
 - Bookmarks, downloads
 
 ### Media & Carving
@@ -219,7 +219,6 @@ Without `fls`, SurfSifter cannot generate a file list: adding an E01 image shows
 All artifact-parsing libraries are installed automatically:
 - brotli, zstandard (Chromium cache decompression)
 - olefile, LnkParse3 (Windows Jump Lists)
-- binarycookies (Safari support)
 - ccl-chromium-reader (browser storage databases)
 - libesedb-python (IE/Edge ESE parsing)
 - libfwnt-python (files that Windows stores compressed, WOF)

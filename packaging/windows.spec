@@ -94,7 +94,7 @@ hiddenimports = (
 # These are conditionally imported at runtime (try/except) so PyInstaller
 # cannot trace them automatically.
 for _opt_mod in [
-    "brotli", "zstandard", "olefile", "LnkParse3", "binarycookies",
+    "brotli", "zstandard", "olefile", "LnkParse3",
     "ccl_chromium_reader", "regipy", "tldextract", "pillow_heif", "pyfwnt",
     "pyfwsi", "pyfwps",
 ]:

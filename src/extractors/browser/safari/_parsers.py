@@ -3,7 +3,7 @@ Safari artifact parsers.
 
 Safari uses Apple-specific formats:
 - History.db: SQLite with Cocoa timestamps (seconds since 2001-01-01)
-- Cookies.binarycookies: Binary format (requires binarycookies library)
+- Cookies.binarycookies: Binary format (read by _binarycookies.py)
 - Bookmarks.plist: Binary/XML plist format
 - Downloads.plist: Plist format
 
@@ -24,6 +24,7 @@ from typing import List, Optional, Dict, Any, Iterator, Set
 from urllib.parse import urljoin
 
 from extractors._shared.unread_parts import (
+    PartNotRead,
     UnreadParts,
     column_list,
     open_copy,
@@ -31,6 +32,8 @@ from extractors._shared.unread_parts import (
     require_tables,
     table_columns,
 )
+
+from ._binarycookies import read_binary_cookies
 
 # Cocoa epoch: January 1, 2001 00:00:00 UTC
 # Cocoa timestamps are seconds (float) since this date
@@ -205,11 +208,11 @@ def get_history_stats(visits: List[SafariVisit]) -> Dict[str, Any]:
 
 @dataclass
 class SafariCookie:
-    """Safari cookie record."""
+    """Safari cookie record. A value, path or time that could not be read is None."""
     domain: str
     name: str
-    value: str
-    path: str
+    value: Optional[str]
+    path: Optional[str]
     expires: Optional[datetime]
     expires_utc: Optional[str]
     creation_time: Optional[datetime]
@@ -220,87 +223,41 @@ class SafariCookie:
     is_encrypted: bool = False
 
 
-def parse_cookies(file_path: Path) -> List[SafariCookie]:
+def parse_cookies(file_path: Path, *, unread: Optional[UnreadParts] = None) -> List[SafariCookie]:
     """
     Parse Safari Cookies.binarycookies file.
 
-    Requires the 'binarycookies' library to be installed.
-    Returns empty list if library is not available.
-
     Args:
         file_path: Path to Cookies.binarycookies
+        unread: Takes the pages, cookies and values that could not be read
+            (#258). Without it they raise ``PartNotRead``.
 
     Returns:
-        List of SafariCookie objects
+        List of SafariCookie objects in the order of the file
+
+    Raises:
+        PartNotRead: The file is no cookie file, or its list of pages is not
+            in it
     """
-    cookies: List[SafariCookie] = []
-
-    try:
-        import binarycookies
-    except ImportError:
-        # Library not installed - return empty list
-        return cookies
-
-    try:
-        with open(file_path, 'rb') as f:
-            jar = binarycookies.load(f)
-
-        for cookie in jar:
-            # The binarycookies library Cookie model uses:
-            #   url (domain), name, value, path,
-            #   expiry_datetime (datetime|None), create_datetime (datetime|None),
-            #   flag (Flag enum: SECURE, HTTPONLY, SECURE_HTTPONLY, UNKNOWN)
-
-            # Expiry timestamp
-            expires = None
-            expires_utc = None
-            expiry_dt = getattr(cookie, 'expiry_datetime', None)
-            if expiry_dt is not None:
-                try:
-                    if isinstance(expiry_dt, datetime):
-                        expires = expiry_dt if expiry_dt.tzinfo else expiry_dt.replace(tzinfo=timezone.utc)
-                    else:
-                        expires = datetime.fromtimestamp(float(expiry_dt), tz=timezone.utc)
-                    expires_utc = expires.isoformat()
-                except (ValueError, OSError, OverflowError, TypeError):
-                    pass
-
-            # Creation time
-            creation = None
-            creation_utc = None
-            create_dt = getattr(cookie, 'create_datetime', None)
-            if create_dt is not None:
-                try:
-                    if isinstance(create_dt, datetime):
-                        creation = create_dt if create_dt.tzinfo else create_dt.replace(tzinfo=timezone.utc)
-                    else:
-                        creation = datetime.fromtimestamp(float(create_dt), tz=timezone.utc)
-                    creation_utc = creation.isoformat()
-                except (ValueError, OSError, OverflowError, TypeError):
-                    pass
-
-            # Flag-based secure/httponly detection
-            flag = getattr(cookie, 'flag', None)
-            flag_str = str(flag).upper() if flag is not None else ""
-            is_secure = "SECURE" in flag_str
-            is_httponly = "HTTPONLY" in flag_str
-
-            cookies.append(SafariCookie(
-                domain=getattr(cookie, 'url', '') or '',
-                name=getattr(cookie, 'name', '') or '',
-                value=getattr(cookie, 'value', '') or '',
-                path=getattr(cookie, 'path', '/') or '/',
-                expires=expires,
-                expires_utc=expires_utc,
-                creation_time=creation,
-                creation_time_utc=creation_utc,
-                is_secure=is_secure,
-                is_httponly=is_httponly,
-            ))
-
-    except Exception:
-        pass
-
+    found = UnreadParts("Safari Cookies", file_path, file_path) if unread is None else unread
+    cookies = [
+        SafariCookie(
+            domain=cookie.domain,
+            name=cookie.name,
+            value=cookie.value,
+            # A path that is stored empty is the whole site; None: not read
+            path="/" if cookie.path == "" else cookie.path,
+            expires=cookie.expires,
+            expires_utc=cookie.expires.isoformat() if cookie.expires else None,
+            creation_time=cookie.creation,
+            creation_time_utc=cookie.creation.isoformat() if cookie.creation else None,
+            is_secure=cookie.is_secure,
+            is_httponly=cookie.is_httponly,
+        )
+        for cookie in read_binary_cookies(file_path.read_bytes(), found)
+    ]
+    if unread is None and found:
+        raise PartNotRead(found.note or "", rows_read=len(cookies))
     return cookies
 
 

@@ -44,9 +44,6 @@ lz4 = "^4.4.5"
 olefile = ">=0.47"
 LnkParse3 = ">=1.4.0"
 
-# Safari binary cookies parsing (macOS forensics)
-binarycookies = ">=0.1"
-
 # LevelDB parsing for browser storage (Local Storage, Session Storage, IndexedDB)
 # MIT License - https://github.com/cclgroupltd/ccl_chromium_reader
 ccl-chromium-reader = { git = "https://github.com/cclgroupltd/ccl_chromium_reader.git", rev = "552516720761397c4d482908b6b8b08130b313a1" }
@@ -84,6 +81,8 @@ brotli = "^1.1.0"
 cyclonedx-bom = "^4.1.6"
 pip-audit = "^2.9.0"
 pip-licenses = "^5.0.0"
+# The tests write and compare Safari cookie files with it
+binarycookies = ">=0.1"
 
 [tool.poetry.scripts]
 surfsifter = "app.main:main"

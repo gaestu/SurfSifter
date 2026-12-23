@@ -10,7 +10,7 @@ Tests cover:
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -29,18 +29,6 @@ from tests.fixtures.file_list_discovery import add_to_file_list
 
 class TestSafariCookieParsers:
     """Test Safari cookie parsers."""
-
-    def test_parse_cookies_no_library(self, tmp_path):
-        """parse_cookies returns empty without binarycookies library."""
-        # Create a dummy file
-        cookie_path = tmp_path / "Cookies.binarycookies"
-        cookie_path.write_bytes(b"\x00" * 100)
-
-        # Mock import failure
-        with patch.dict('sys.modules', {'binarycookies': None}):
-            cookies = parse_cookies(cookie_path)
-            # Should return empty list when library unavailable
-            assert cookies == []
 
     def test_get_cookie_stats_with_data(self):
         """get_cookie_stats calculates correct statistics."""

@@ -18,6 +18,20 @@ from core.logging import get_logger
 
 logger = get_logger(__name__)
 
+NO_EXPIRY_TOOLTIPS = {
+    "Session": "Session cookie",
+    "Unknown": "The expiry in the cookie file could not be read",
+}
+
+
+def no_expiry_text(row_data: Dict[str, Any]) -> str:
+    """What stands for the expiry of a cookie that is stored without one.
+
+    A cookie in Safari's file always has an expiry, so there it could not be
+    read (#258). In the other browsers it is a session cookie.
+    """
+    return "Unknown" if row_data.get("browser") == "safari" else "Session"
+
 
 class CookiesTableModel(QAbstractTableModel):
     """
@@ -244,7 +258,7 @@ class CookiesTableModel(QAbstractTableModel):
                 if expires:
                     # Truncate to date only if long
                     return expires[:10] if len(expires) > 10 else expires
-                return "Session"
+                return no_expiry_text(row_data)
             elif col == self.COL_ENCRYPTED:
                 return "Yes" if row_data.get("encrypted") else "No"
             elif col == self.COL_DECRYPT:
@@ -272,7 +286,7 @@ class CookiesTableModel(QAbstractTableModel):
             elif col == self.COL_DECRYPTED:
                 return row_data.get("decrypted_value") or ""
             elif col == self.COL_EXPIRES:
-                return row_data.get("expires_utc") or "Session cookie"
+                return row_data.get("expires_utc") or NO_EXPIRY_TOOLTIPS[no_expiry_text(row_data)]
             elif col == self.COL_DECRYPT:
                 status = row_data.get("decrypt_status") or ""
                 if status == "decrypted":

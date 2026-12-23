@@ -14,6 +14,8 @@ from app.common.gui_text import PlainLabel, shown_text
 from app.common.screen_fit import limit_to_screen
 from app.common.widgets import add_dialog_body
 
+from .model import no_expiry_text
+
 
 class CookieDetailsDialog(QDialog):
     """Dialog showing full details for a cookie."""
@@ -45,7 +47,9 @@ class CookieDetailsDialog(QDialog):
         # Basic info
         form.addRow("Domain:", PlainLabel(self.row_data.get("domain", "N/A")))
         form.addRow("Name:", PlainLabel(self.row_data.get("name", "N/A")))
-        form.addRow("Path:", PlainLabel(self.row_data.get("path") or "/"))
+        # An empty path is the whole site; none at all could not be read (#258)
+        path = self.row_data.get("path")
+        form.addRow("Path:", PlainLabel("Unknown" if path is None else path or "/"))
 
         form.addRow("", PlainLabel(""))  # Spacer
 
@@ -68,7 +72,7 @@ class CookieDetailsDialog(QDialog):
         # Timestamps
         form.addRow("Created:", PlainLabel(self.row_data.get("creation_utc") or "N/A"))
         form.addRow("Last Access:", PlainLabel(self.row_data.get("last_access_utc") or "N/A"))
-        form.addRow("Expires:", PlainLabel(self.row_data.get("expires_utc") or "Session"))
+        form.addRow("Expires:", PlainLabel(self.row_data.get("expires_utc") or no_expiry_text(self.row_data)))
 
         layout.addLayout(form)
 

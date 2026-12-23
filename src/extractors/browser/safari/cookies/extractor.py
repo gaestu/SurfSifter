@@ -5,7 +5,6 @@ Extracts cookies from Safari on macOS.
 Uses binary cookies format (Cookies.binarycookies).
 
 Note: Safari support is EXPERIMENTAL.
-Requires 'binarycookies' library for parsing.
 """
 
 from __future__ import annotations
@@ -35,6 +34,7 @@ from ...._shared.file_list_discovery import (
     record_failed_copy,
 )
 from ...._shared.listed_file_read import read_listed_file
+from ...._shared.unread_parts import UnreadParts
 from .._discovery import discover_safari_files
 from .._patterns import get_patterns, extract_user_from_path
 from .._parsers import parse_cookies, get_cookie_stats
@@ -56,13 +56,15 @@ class SafariCookiesExtractor(BaseExtractor):
     Extract Safari cookies from macOS evidence.
 
     Parses Cookies.binarycookies binary format file.
-    Requires the 'binarycookies' library.
 
     Note: Safari cookies are NOT encrypted locally (unlike Chromium).
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
     ingestion_tables = ("cookies", "urls", "browser_cache_inventory")
+    # Earlier versions stored the expiry of a cookie here (#258); a tag on
+    # such a URL finds the new row
+    ingestion_not_compared = {"urls": ("last_seen_utc",)}
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -353,15 +355,10 @@ class SafariCookiesExtractor(BaseExtractor):
             kept = (len(all_records), len(url_records), total_cookies, total_domains)
 
             try:
-                cookies = parse_cookies(local_path)
-
-                if not cookies:
-                    # Library might not be installed
-                    callbacks.on_log(
-                        "binarycookies library may not be installed",
-                        "warning"
-                    )
-                    continue
+                unread = UnreadParts("Safari Cookies", source_path, local_path)
+                cookies = parse_cookies(local_path, unread=unread)
+                unread.raise_if_nothing(cookies)
+                unread.report(callbacks, LOGGER)
 
                 for cookie in cookies:
                     all_records.append({
@@ -387,7 +384,9 @@ class SafariCookiesExtractor(BaseExtractor):
 
                 # Collect unique cookie domains as URLs for cross-posting
                 seen_domains = set()
-                for cookie in cookies:
+                # A cookie whose creation time could not be read does not
+                # stand for its domain when another one has a time
+                for cookie in sorted(cookies, key=lambda cookie: cookie.creation_time_utc is None):
                     domain = cookie.domain
                     if domain and domain not in seen_domains:
                         seen_domains.add(domain)
@@ -402,8 +401,9 @@ class SafariCookiesExtractor(BaseExtractor):
                                 "run_id": run_id,
                                 "source_path": source_path,
                                 "context": f"cookie:safari:{profile}",
+                                # No last_seen_utc: the expiry of a cookie
+                                # is not when its site was seen (#258)
                                 "first_seen_utc": cookie.creation_time_utc,
-                                "last_seen_utc": cookie.expires_utc,
                             })
 
                 stats = get_cookie_stats(cookies)
@@ -412,22 +412,25 @@ class SafariCookiesExtractor(BaseExtractor):
 
                 callbacks.on_log(f"Parsed {len(cookies)} cookies from {profile}", "info")
 
+                # A file read in part is not "ok" (#258)
                 update_inventory_ingestion_status(
                     evidence_conn,
                     inventory_id=inventory_id,
-                    status="ok",
+                    status=unread.status,
                     records_parsed=len(cookies),
+                    notes=unread.note,
                 )
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                LOGGER.error("Failed to parse %s: %s", local_path, e)
-                callbacks.on_error(f"Failed to parse {local_path.name}", str(e))
+                error_msg = f"Failed to parse {source_path} (copy {local_path}): {e}"
+                LOGGER.error(error_msg, exc_info=True)
+                callbacks.on_error(error_msg, "")
                 failed_files += 1
                 del all_records[kept[0]:]
                 del url_records[kept[1]:]
                 total_cookies, total_domains = kept[2], kept[3]
-                if collector:
-                    collector.report_failed(evidence_id, self.metadata.name, files=1)
                 if "inventory_id" in locals():
                     update_inventory_ingestion_status(
                         evidence_conn,
@@ -467,7 +470,10 @@ class SafariCookiesExtractor(BaseExtractor):
                 records=inserted,
                 cookies=inserted,
             )
-            status = "success" if inserted > 0 else "partial"
+            if failed_files:
+                collector.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            # A file with no cookie is read in full, not in part
+            status = "success" if failed_files == 0 else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
         return {"cookies": total_cookies, "domains": total_domains, "failed_files": failed_files}

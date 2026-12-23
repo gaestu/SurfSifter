@@ -22,10 +22,11 @@ Source: `src/extractors/browser/safari/`
 - Purpose: Extract Safari cookies from Cookies.binarycookies on macOS (EXPERIMENTAL).
 - Extraction (source): Cookies.binarycookies under Safari cookies roots.
 - Extraction (behavior): Copies matched files into a per-run output directory and writes manifest.json with hashes/metadata.
-- Ingestion (transform + store): Parses binary cookies via the binarycookies library; converts expiry/creation timestamps to UTC ISO.
-- Ingestion (transform + store): Inserts cookie records into the evidence DB and marks cookies as not encrypted.
+- Ingestion (transform + store): Reads the file cookie by cookie with a reader of its own; converts expiry/creation timestamps to UTC ISO. The texts of a cookie are read as UTF-8.
+- Ingestion (transform + store): Inserts cookie records into the evidence DB and marks cookies as not encrypted. The address of each cookie domain goes to the urls table, with the creation time of the cookie as First Seen and without a Last Seen.
 - Outputs: manifest.json plus copied Cookies.binarycookies.
-- Notes: If binarycookies is missing, parsing yields no cookies; user/profile inferred from source path or "Default".
+- Files read in part (see Extraction → What an ingestion does with the earlier rows, "A file that is read in part"): a cookie whose domain or name cannot be read is left out and counted. One whose value, path or a time cannot be read is kept without it and counted. A page that cannot be read, or that lies behind the end of a file that was cut off, costs only its own cookies. A cookie whose size is too large is read up to the next one. A file that is no cookie file, or of which nothing could be read, is an error.
+- Notes: user/profile inferred from source path or "Default". Versions up to v0.5.1-beta lost the whole file when one cookie held a character that is not ASCII, and stored the expiry of the cookie as the Last Seen of its domain: run **Ingest Results** again (#258).
 
 ### SafariBookmarksExtractor
 - Purpose: Extract Safari bookmarks from Bookmarks.plist on macOS (EXPERIMENTAL).

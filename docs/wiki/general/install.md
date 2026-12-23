@@ -94,7 +94,6 @@ sudo apt-get install libewf-dev libtsk-dev build-essential python3-dev \
 All artifact-parsing libraries are installed automatically with `poetry install`:
 - brotli, zstandard (Chromium cache decompression)
 - olefile, LnkParse3 (Windows Jump Lists)
-- binarycookies (Safari support)
 - ccl-chromium-reader (browser storage databases)
 - libesedb-python (IE/Edge ESE parsing)
 - libfwnt-python (files that Windows stores compressed, WOF)
