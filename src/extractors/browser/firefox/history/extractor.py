@@ -822,6 +822,7 @@ class FirefoxHistoryExtractor(BaseExtractor):
                     "evidence_id": evidence_id,
                     "source_path": source_path,
                     "discovered_by": discovered_by,
+                    "partition_index": partition_index,
                     "notes": json.dumps(notes_data),
                 })
 

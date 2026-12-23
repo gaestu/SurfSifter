@@ -929,6 +929,7 @@ class ChromiumDownloadsExtractor(BaseExtractor):
                 source_path=source_path,
                 discovered_by=discovered_by,
                 run_id=run_id,
+                partition_index=file_info.get("partition_index"),
                 notes=None if download.url_chain_complete else "URL chain not read in full",
             )
             counts["total"] += 1

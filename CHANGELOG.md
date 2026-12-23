@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- **Chromium Downloads and Firefox History store the partition of a download and of a visit** (#259). When the same path exists on two partitions, for example two Windows installations with the same user name, the stored rows did not say which one they come from. No view shows the partition of these rows today, so nothing wrong was displayed. The other extractors with downloads or visits stored it already.
+  - Existing cases need a new ingestion: run **Ingest Results** of the two extractors. A new extraction is not needed. The tags of the downloads and visits stay.
+
 - **A browser history or download database that cannot be read in full is reported, and what can be read is stored** (#233, first step). When a query failed, a table was missing or one row held an unusable value, these extractors gave fewer rows or none, mostly without a message and with a run that ended `success`: **Chromium Downloads, Firefox History, Safari History, IE History, IE Cookies, IE Downloads, IE Cache Metadata and IE Classic History**. Chromium History does it since #208, with its stricter rule (one bad row costs the visits or the search terms).
   - `processing.log` and the run log get a warning that names the file, its copy and what was not read. The Browser Inventory row of the file has the status `partial` with the same text as its note, and the ingestion ends `partial`. A file of which something could not be read and that gave no row at all is an error.
   - A single row that cannot be used no longer costs the rest of the file: it is left out and counted. A row whose URL is readable is kept when only a minor value is not (a page title, for example). When a page of the file is damaged, the downloads and visits before it are kept; before, sorting them lost all. A damaged index that only serves the sorting costs nothing.

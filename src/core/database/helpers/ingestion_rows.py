@@ -188,8 +188,11 @@ _NOT_COMPARED_BY_TABLE: Dict[str, frozenset] = {
 # Columns added later, by table: a row ingested before has them empty, and its
 # tag must reach the new row, which has a value. Two rows that both have a
 # value are compared by it. Here the Firefox container (#4): the same page can
-# be open in two containers.
+# be open in two containers; and the partition, which Chromium Downloads and
+# Firefox History did not store before #259.
 _EMPTY_BEFORE_BY_TABLE: Dict[str, Tuple[str, ...]] = {
+    "browser_downloads": ("partition_index",),
+    "browser_history": ("partition_index",),
     "session_tabs": ("user_context_id",),
     "closed_tabs": ("user_context_id",),
     "local_storage": ("user_context_id",),
