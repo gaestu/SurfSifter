@@ -7,12 +7,15 @@ from pathlib import Path
 
 import pytest
 
+from extractors._shared import unread_parts
 from extractors._shared.log_text import EVIDENCE_TEXT_LIMIT
 from extractors._shared.unread_parts import (
     MAX_REASONS,
     PartNotRead,
+    TextLimit,
     UnreadParts,
     column_list,
+    open_copy,
     read_all,
     read_rows,
     require_tables,
@@ -383,3 +386,67 @@ def test_a_reader_that_ends_early_raises_nothing(database: Path, connect) -> Non
     rows = read_rows(connect(database), QUERY, "items", _id)
     assert next(rows) == 1
     rows.close()
+
+
+# ------------------------------------------------------------ files made to be large
+
+def test_the_limit_counts_long_texts_and_blobs_only() -> None:
+    limit = TextLimit()
+    assert limit.limit == 64 * 1024 * 1024
+    for _ in range(100_000):
+        limit.take("x" * 2_000)
+    limit.take(None)
+    limit.take(10**18)
+    half = "x" * (limit.limit // 2)
+    limit.take(half)
+    limit.take(half.encode())
+    with pytest.raises(ValueError, match="together more than 67108864 characters"):
+        limit.take("x" * 2_001)
+    limit.take("short")
+
+
+def test_the_limit_of_a_large_file_is_a_multiple_of_its_size(database: Path, connect) -> None:
+    assert TextLimit(100_000_000).limit == 800_000_000
+    conn = connect(database)
+    assert TextLimit.of(conn).limit == TextLimit().limit
+    conn.close()
+
+
+def test_a_row_beyond_the_limit_is_left_out(database: Path, connect, unread) -> None:
+    """Many rows that share one long text; the short ones stay."""
+    execute(database, "INSERT INTO other VALUES (1); UPDATE items SET Name = printf('%.*c', 1000000, 'x') WHERE id = 1")
+    conn = connect(database)
+    query = "SELECT i.id AS id, CASE WHEN i.id % 2 THEN n.Name ELSE 'short' END AS name FROM items i, items n WHERE n.id = 1"
+    read = read_all(
+        read_rows(conn, query, "items", _id, limit=TextLimit.of(conn), unread=unread, part="items"), "items", unread
+    )
+    assert len(read) == 150 + 67
+    assert unread.reasons == [
+        "items: 83 row(s) not read, the first: ValueError: the long texts of the file are together more than "
+        "67108864 characters"
+    ]
+
+
+def test_reading_stops_when_far_too_much_was_refused(tmp_path: Path, unread, monkeypatch) -> None:
+    """A computed column gives a long text for every row of a small file."""
+    monkeypatch.setattr(unread_parts, "_MIN_TEXT_LIMIT", 1_000_000)
+    path = tmp_path / "computed.db"
+    execute(path, """
+        CREATE TABLE items (id INTEGER PRIMARY KEY, name GENERATED ALWAYS AS (zeroblob(2000000)));
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) INSERT INTO items SELECT i FROM n;
+    """)
+    with open_copy(path) as conn:
+        read = read_all(
+            read_rows(conn, QUERY, "items", _id, limit=TextLimit.of(conn), unread=unread, part="items"), "items", unread
+        )
+    assert read == []
+    assert unread.reasons[0].startswith("items not read: reading items stopped after 33 row(s): the long texts of")
+
+
+@pytest.mark.skipif(not hasattr(sqlite3.Connection, "setconfig"), reason="Python before 3.12 cannot switch views off")
+def test_a_view_is_not_read_as_a_table(tmp_path: Path) -> None:
+    """A view can give rows without end."""
+    path = tmp_path / "view.db"
+    execute(path, "CREATE VIEW items AS WITH RECURSIVE c(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM c) SELECT id FROM c")
+    with open_copy(path) as conn, pytest.raises(PartNotRead, match="the query on items failed: "):
+        next(read_rows(conn, "SELECT id FROM items", "items", _id))

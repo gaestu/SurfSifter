@@ -131,7 +131,7 @@ def record_browser_files(
                 "md5": file_info.get("md5"),
                 "sha256": file_info.get("sha256"),
                 "status": file_info.get("copy_status", "ok"),
-                "error_message": file_info.get("error"),
+                "error_message": file_info.get("error") or file_info.get("error_message"),
                 "metadata_json": _build_browser_metadata_json(file_info),
             }
             extracted_records.append(record)

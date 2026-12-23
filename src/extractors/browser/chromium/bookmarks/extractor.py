@@ -64,7 +64,6 @@ from extractors._shared.file_unit import file_unit
 from extractors._shared.unread_json import load_json_object
 from extractors._shared.unread_parts import UnreadParts
 from .._parsers import (
-    domain_and_scheme,
     extract_profile_from_path,
     detect_browser_from_path,
 )
@@ -86,6 +85,7 @@ from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
 from ...._shared.run_id import run_id_for
+from ...._shared.urls import domain_and_scheme
 
 LOGGER = get_logger("extractors.browser.chromium.bookmarks")
 

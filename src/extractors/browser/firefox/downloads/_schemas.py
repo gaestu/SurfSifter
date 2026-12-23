@@ -97,6 +97,7 @@ KNOWN_METADATA_KEYS: Set[str] = {
     "fileSize",
     "deleted",
     "reputationCheckVerdict",
+    "contentAnalysisCancelError",
     # Optional/rare keys that may appear
     "startTime",  # Not commonly used but possible
     "referrer",   # Sometimes duplicated in metadata
@@ -109,7 +110,8 @@ KNOWN_METADATA_KEYS: Set[str] = {
 # Maps Firefox download state codes to human-readable strings.
 # Unknown state codes will be reported as warnings.
 #
-# Source: toolkit/components/downloads/DownloadHistory.sys.mjs
+# Source: toolkit/components/downloads/DownloadHistory.sys.mjs; for the codes
+# only moz_downloads has: nsIDownloadManager.idl (Firefox < v26)
 
 FIREFOX_STATE_MAP: Dict[int, str] = {
     0: "in_progress",
@@ -117,9 +119,9 @@ FIREFOX_STATE_MAP: Dict[int, str] = {
     2: "failed",
     3: "cancelled",
     4: "paused",
-    5: "blocked_parental",         # METADATA_STATE_BLOCKED_PARENTAL
-    6: "dirty",                    # Legacy (see state 8)
-    7: "blocked_policy",           # METADATA_STATE_BLOCKED_POLICY
+    5: "queued",                   # Only in moz_downloads
+    6: "blocked_parental",         # METADATA_STATE_BLOCKED_PARENTAL
+    7: "scanning",                 # Only in moz_downloads
     8: "dirty",                    # METADATA_STATE_DIRTY - blocked by reputation
     9: "blocked_content_analysis", # METADATA_STATE_BLOCKED_CONTENT_ANALYSIS (v115+)
 }

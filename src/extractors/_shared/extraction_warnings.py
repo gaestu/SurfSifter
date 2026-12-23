@@ -38,8 +38,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
 
+from core.logging import get_logger
+
 if TYPE_CHECKING:
     import sqlite3
+
+LOGGER = get_logger("extractors._shared.extraction_warnings")
 
 
 # =============================================================================
@@ -573,6 +577,52 @@ def discover_unknown_columns(
             })
 
     return sorted(results, key=lambda x: x["name"])
+
+
+def warn_unknown_schema(
+    warning_collector: Optional["ExtractionWarningCollector"],
+    conn: "sqlite3.Connection",
+    source_file: str,
+    artifact_type: str,
+    *,
+    known_tables: Optional[Set[str]] = None,
+    patterns: Optional[List[str]] = None,
+    known_columns: Optional[Dict[str, Set[str]]] = None,
+) -> None:
+    """
+    Add a warning for every unknown table and for every unknown column of the
+    tables in ``known_columns``. A check that fails costs only the warnings.
+
+    Args:
+        warning_collector: Takes the warnings; None: nothing is checked
+        conn: SQLite connection
+        source_file: Source file path for warning context
+        artifact_type: Artifact type for warning categorization
+        known_tables: As in ``discover_unknown_tables``; None: only columns
+        patterns: As in ``discover_unknown_tables``
+        known_columns: Table -> its known columns
+    """
+    if warning_collector is None:
+        return
+    try:
+        for table in [] if known_tables is None else discover_unknown_tables(conn, known_tables, patterns):
+            warning_collector.add_unknown_table(
+                table_name=table["name"],
+                columns=table["columns"],
+                source_file=source_file,
+                artifact_type=artifact_type,
+            )
+        for table_name, columns in (known_columns or {}).items():
+            for column in discover_unknown_columns(conn, table_name, columns):
+                warning_collector.add_unknown_column(
+                    table_name=table_name,
+                    column_name=column["name"],
+                    column_type=column["type"],
+                    source_file=source_file,
+                    artifact_type=artifact_type,
+                )
+    except Exception as e:
+        LOGGER.debug("Schema check failed for %s: %s", source_file, e)
 
 
 def track_unknown_values(

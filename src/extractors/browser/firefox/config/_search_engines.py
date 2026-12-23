@@ -14,16 +14,9 @@ import base64
 import hashlib
 import json
 import re
-import struct
 from typing import Any, Dict, List, Optional, Tuple
 
-import lz4.block
-
-from .._parsers import decompress_mozlz4
-
-# The text of a search.json is far below this; the size is written in the file
-# and is not trusted
-MAX_SEARCH_JSON_BYTES = 64 * 1024 * 1024
+from .._parsers import load_mozlz4_json
 
 KEY_DEFAULT = "search_default_engine"
 KEY_PRIVATE_DEFAULT = "search_default_engine_private"
@@ -119,16 +112,7 @@ def parse_search_engines(
 
 
 def _load(content: bytes) -> Dict[str, Any]:
-    if len(content) >= 12:
-        size = struct.unpack_from("<I", content, 8)[0]
-        if size > MAX_SEARCH_JSON_BYTES:
-            raise ValueError(f"the decompressed file would exceed the {MAX_SEARCH_JSON_BYTES} byte safety limit")
-    try:
-        data = json.loads(decompress_mozlz4(content).decode("utf-8-sig", errors="replace"))
-    except RecursionError as exc:
-        raise ValueError("the JSON text is nested too deep") from exc
-    except lz4.block.LZ4BlockError as exc:
-        raise ValueError(f"the file cannot be decompressed: {exc}") from exc
+    data = load_mozlz4_json(content, errors="replace")
     if not isinstance(data, dict) or not isinstance(data.get("engines"), list):
         raise ValueError("the file is no JSON object with a list of search engines (engines)")
     return data

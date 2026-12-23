@@ -33,9 +33,9 @@ from extractors._shared.unread_parts import (
     require_tables,
     table_columns,
 )
+from extractors._shared.urls import domain_and_scheme
 from core.logging import get_logger
 
-from .._parsers import domain_and_scheme
 from ._schemas import (
     ICON_TYPES,
     KNOWN_FAVICONS_DB_TABLES,

@@ -30,14 +30,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
 from PySide6.QtWidgets import QWidget
 
-from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import (
@@ -65,12 +63,12 @@ from .._patterns import (
 )
 from .._profile_search import ProfileSearch, find_profiles
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_parts import PartNotRead, UnreadParts
 from ._schemas import classify_autofill_file
 from ._parsers import (
-    parse_moz_formhistory,
-    parse_moz_deleted_formhistory,
+    parse_formhistory,
     parse_logins_json,
-    parse_moz_logins_signons,
+    parse_signons,
 )
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
 from core.logging import get_logger
@@ -82,6 +80,7 @@ from core.database import (
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
+from core.database.helpers.sql_utils import bindable_record
 from core.database.helpers.deleted_form_history import (
     insert_deleted_form_history_entries,
 )
@@ -117,6 +116,12 @@ class FirefoxAutofillExtractor(BaseExtractor):
         "browser_cache_inventory",
         "extraction_warnings",
     )
+    # Earlier versions stored the times of signons.sqlite in January 1970, and
+    # not that a login was deleted or the name of a source (#233)
+    ingestion_not_compared = {
+        "credentials": ("date_created_utc", "date_last_used_utc", "date_password_modified_utc", "notes"),
+        "deleted_form_history": ("notes",),
+    }
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -303,6 +308,8 @@ class FirefoxAutofillExtractor(BaseExtractor):
                                 LOGGER.error(error_msg, exc_info=True)
                                 manifest_data["notes"].append(error_msg)
                                 manifest_data["status"] = "partial"
+                                if stats:
+                                    stats.report_failed(evidence_id, self.metadata.name, files=1)
                 except PartitionUnavailable as exc:
                     record_skipped_partition(
                         manifest_data, callbacks, partition_index,
@@ -421,6 +428,7 @@ class FirefoxAutofillExtractor(BaseExtractor):
         total_autofill = 0
         total_credentials = 0
         total_deleted = 0
+        failed_files = 0
 
         callbacks.on_progress(0, len(files), "Parsing Firefox autofill databases")
 
@@ -461,34 +469,48 @@ class FirefoxAutofillExtractor(BaseExtractor):
                 )
 
                 # An error takes back the rows of the file
+                unread = UnreadParts("Firefox Autofill", file_entry["logical_path"], file_path)
                 with file_unit(evidence_conn) as unit_conn:
                     counts = self._parse_autofill_file(
                         file_path, file_entry, run_id, evidence_id, unit_conn, callbacks,
                         warning_collector=warning_collector,
+                        unread=unread,
+                    )
+                    # A file read in part is not "ok" (#233)
+                    update_inventory_ingestion_status(
+                        unit_conn, inventory_id=inventory_id, status=unread.status,
+                        records_parsed=sum(counts.values()), notes=unread.note,
                     )
 
                 total_autofill += counts.get("autofill", 0)
                 total_credentials += counts.get("credentials", 0)
                 total_deleted += counts.get("deleted_form_history", 0)
-
-                total_records = sum(counts.values())
-                update_inventory_ingestion_status(
-                    evidence_conn, inventory_id=inventory_id, status="ok", records_parsed=total_records
-                )
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
+                error_msg = (
+                    f"Failed to ingest {file_entry.get('logical_path', '')} "
+                    f"(copy {file_entry.get('extracted_path')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
+                failed_files += 1
 
                 if inventory_id is not None:
                     update_inventory_ingestion_status(evidence_conn, inventory_id=inventory_id, status="error", notes=str(e))
 
-        # Flush collected warnings to database before commit
-        warning_count = warning_collector.flush_to_database(evidence_conn)
-        if warning_count > 0:
-            LOGGER.info("Recorded %d extraction warnings for schema discovery", warning_count)
-            callbacks.on_log(f"Recorded {warning_count} schema warnings", "info")
+        # Flush collected warnings to database before commit; warnings that
+        # cannot be written are reported and none of them is kept
+        try:
+            with file_unit(evidence_conn) as unit_conn:
+                warning_count = warning_collector.flush_to_database(unit_conn)
+            if warning_count > 0:
+                LOGGER.info("Recorded %d extraction warnings for schema discovery", warning_count)
+                callbacks.on_log(f"Recorded {warning_count} schema warnings", "info")
+        except Exception as e:
+            LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            callbacks.on_error("Could not write the extraction warnings", str(e))
 
         evidence_conn.commit()
 
@@ -496,9 +518,18 @@ class FirefoxAutofillExtractor(BaseExtractor):
         total_records = total_autofill + total_credentials + total_deleted
         if stats:
             stats.report_ingested(evidence_id, self.metadata.name, records=total_records, entries=total_autofill)
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            status = "success" if failed_files == 0 else "partial"
+            stats.finish_run(evidence_id, self.metadata.name, status=status)
 
-        return {"autofill": total_autofill, "credentials": total_credentials, "deleted_form_history": total_deleted}
+        return {
+            "autofill": total_autofill,
+            "credentials": total_credentials,
+            "deleted_form_history": total_deleted,
+            # The ingestion frame ends a run with failed files "partial"
+            "failed_files": failed_files,
+        }
 
     # -------------------------------------------------------------------------
     # Private Helper Methods
@@ -745,155 +776,61 @@ class FirefoxAutofillExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: UnreadParts,
     ) -> Dict[str, int]:
-        """Parse autofill file and insert records."""
+        """
+        Parse one file and insert its records.
+
+        What cannot be read is added to ``unread`` and reported; the rest is
+        stored. Raises ``PartNotRead`` when no record could be read of a file
+        of which something was not read (#233).
+        """
         if not file_path.exists():
-            LOGGER.warning("Autofill file not found: %s", file_path)
-            return {"autofill": 0, "credentials": 0, "deleted_form_history": 0}
+            raise FileNotFoundError(f"Autofill file not found: {file_path}")
 
         file_type = file_entry["file_type"]
-        browser = file_entry["browser"]
-
-        counts = {"autofill": 0, "credentials": 0, "deleted_form_history": 0}
-        discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
-
-        if file_type == "formhistory":
-            counts.update(self._parse_formhistory_db(
-                file_path, browser, file_entry, run_id, discovered_by,
-                evidence_id, evidence_conn, callbacks,
-                warning_collector=warning_collector,
-            ))
-        elif file_type == "logins_json":
-            counts["credentials"] = self._parse_logins_json_file(
-                file_path, browser, file_entry, run_id, discovered_by,
-                evidence_id, evidence_conn, callbacks,
-                warning_collector=warning_collector,
-            )
-        elif file_type == "signons":
-            counts["credentials"] = self._parse_signons_db(
-                file_path, browser, file_entry, run_id, discovered_by,
-                evidence_id, evidence_conn, callbacks,
-                warning_collector=warning_collector,
-            )
-        # key3.db and key4.db are NSS key stores - copy only, no parsing
-
-        return counts
-
-    def _parse_formhistory_db(
-        self,
-        db_path: Path,
-        browser: str,
-        file_entry: Dict,
-        run_id: str,
-        discovered_by: str,
-        evidence_id: int,
-        evidence_conn,
-        callbacks: ExtractorCallbacks,
-        *,
-        warning_collector: Optional[ExtractionWarningCollector] = None,
-    ) -> Dict[str, int]:
-        """Parse Firefox formhistory.sqlite database."""
-        counts = {"autofill": 0, "deleted_form_history": 0}
-
-        try:
-            conn = open_copy_readonly(db_path, callbacks=callbacks)
-            conn.row_factory = sqlite3.Row
-        except Exception as e:
-            LOGGER.error("Failed to open formhistory.sqlite: %s", e)
-            if warning_collector:
-                warning_collector.add_file_corrupt(
-                    filename=str(db_path),
-                    error=str(e),
-                    artifact_type="autofill",
-                )
-            # The file is reported by the caller
-            raise RuntimeError(f"Could not open formhistory.sqlite: {e}") from e
-
-        try:
-            # Parse main form history
-            autofill_records = parse_moz_formhistory(
-                conn, browser, file_entry, run_id, discovered_by,
-                warning_collector=warning_collector,
-            )
-            if autofill_records:
-                counts["autofill"] = insert_autofill_entries(evidence_conn, evidence_id, autofill_records)
-
-            # Parse deleted form history
-            deleted_records = parse_moz_deleted_formhistory(
-                conn, browser, file_entry, run_id, discovered_by,
-                warning_collector=warning_collector,
-            )
-            if deleted_records:
-                counts["deleted_form_history"] = insert_deleted_form_history_entries(
-                    evidence_conn, evidence_id, deleted_records
-                )
-
-        finally:
-            conn.close()
-
-        return counts
-
-    def _parse_logins_json_file(
-        self,
-        json_path: Path,
-        browser: str,
-        file_entry: Dict,
-        run_id: str,
-        discovered_by: str,
-        evidence_id: int,
-        evidence_conn,
-        callbacks: ExtractorCallbacks,
-        *,
-        warning_collector: Optional[ExtractionWarningCollector] = None,
-    ) -> int:
-        """Parse Firefox logins.json file."""
-        records = parse_logins_json(
-            json_path, browser, file_entry, run_id, discovered_by,
-            warning_collector=warning_collector,
+        arguments = (
+            file_path, file_entry["browser"], file_entry, run_id,
+            f"{self.metadata.name}:{self.metadata.version}:{run_id}",
         )
+        autofill: List[Dict[str, Any]] = []
+        deleted: List[Dict[str, Any]] = []
+        credentials: List[Dict[str, Any]] = []
 
-        if records:
-            return insert_credentials(evidence_conn, evidence_id, records)
-        return 0
-
-    def _parse_signons_db(
-        self,
-        db_path: Path,
-        browser: str,
-        file_entry: Dict,
-        run_id: str,
-        discovered_by: str,
-        evidence_id: int,
-        evidence_conn,
-        callbacks: ExtractorCallbacks,
-        *,
-        warning_collector: Optional[ExtractionWarningCollector] = None,
-    ) -> int:
-        """Parse legacy Firefox signons.sqlite database."""
+        # key3.db and key4.db are NSS key stores - copy only, no parsing
         try:
-            conn = open_copy_readonly(db_path, callbacks=callbacks)
-            conn.row_factory = sqlite3.Row
-        except Exception as e:
-            LOGGER.error("Failed to open signons.sqlite: %s", e)
-            if warning_collector:
-                warning_collector.add_file_corrupt(
-                    filename=str(db_path),
-                    error=str(e),
-                    artifact_type="credentials",
+            if file_type == "formhistory":
+                autofill, deleted = parse_formhistory(
+                    *arguments, warning_collector=warning_collector, unread=unread, callbacks=callbacks
                 )
-            # The file is reported by the caller
-            raise RuntimeError(f"Could not open signons.sqlite: {e}") from e
+            elif file_type == "logins_json":
+                credentials = parse_logins_json(*arguments, warning_collector=warning_collector, unread=unread)
+            elif file_type == "signons":
+                credentials = parse_signons(
+                    *arguments, warning_collector=warning_collector, unread=unread, callbacks=callbacks
+                )
+            unread.raise_if_nothing(autofill, deleted, credentials)
+        except (ValueError, RecursionError, PartNotRead) as e:
+            if warning_collector:
+                add_warning = (
+                    warning_collector.add_json_parse_error if file_type == "logins_json"
+                    else warning_collector.add_file_corrupt
+                )
+                add_warning(
+                    filename=file_entry["logical_path"],
+                    error=str(e),
+                    artifact_type="autofill" if file_type == "formhistory" else "credentials",
+                )
+            raise
+        unread.report(callbacks, LOGGER)
 
-        try:
-            records = parse_moz_logins_signons(
-                conn, browser, file_entry, run_id, discovered_by,
-                warning_collector=warning_collector,
-            )
-
-            if records:
-                callbacks.on_log(f"Parsed {len(records)} legacy credentials from signons.sqlite", "info")
-                return insert_credentials(evidence_conn, evidence_id, records)
-            return 0
-
-        finally:
-            conn.close()
+        return {
+            "autofill": insert_autofill_entries(evidence_conn, evidence_id, autofill) if autofill else 0,
+            # A JSON text can hold characters SQLite cannot store
+            "credentials": insert_credentials(
+                evidence_conn, evidence_id, map(bindable_record, credentials)
+            ) if credentials else 0,
+            "deleted_form_history": insert_deleted_form_history_entries(
+                evidence_conn, evidence_id, deleted
+            ) if deleted else 0,
+        }

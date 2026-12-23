@@ -10,7 +10,8 @@ import pytest
 
 from core.database.helpers.browser_config import get_browser_configs
 from extractors.browser.firefox.config import FirefoxConfigExtractor, parse_firefox_pref_file, parse_search_engines
-from extractors.browser.firefox.config._search_engines import MAX_SEARCH_JSON_BYTES, verification_hash
+from extractors.browser.firefox._parsers import MAX_MOZLZ4_JSON_BYTES
+from extractors.browser.firefox.config._search_engines import verification_hash
 from tests.fixtures.file_list_discovery import mock_callbacks
 from tests.fixtures.firefox_evidence import ROAMING, FirefoxEvidence
 
@@ -250,7 +251,7 @@ def test_text_of_the_file_cannot_pass_for_another_part_of_the_note():
     b"mozLz40\x00",
     b"no lz4 file at all",
     b"mozLz40\x00" + struct.pack("<I", 100) + b"\xff\xff\xff",
-    b"mozLz40\x00" + struct.pack("<I", MAX_SEARCH_JSON_BYTES + 1) + b"\x00",
+    b"mozLz40\x00" + struct.pack("<I", MAX_MOZLZ4_JSON_BYTES + 1) + b"\x00",
     mozlz4(b"{no json"),
     mozlz4(b"[" * 200_000),
     mozlz4([]),

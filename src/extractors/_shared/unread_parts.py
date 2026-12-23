@@ -51,15 +51,18 @@ from .sqlite_helpers import SQLiteReadError, open_copy_readonly, table_exists
 __all__ = [
     "PartNotRead",
     "RowsNotRead",
+    "TextLimit",
     "UnreadParts",
     "column_list",
     "error_text",
     "has_table",
+    "id_key",
     "open_copy",
     "read_all",
     "read_rows",
     "require_tables",
     "table_columns",
+    "value_not_read",
 ]
 
 T = TypeVar("T")
@@ -67,6 +70,14 @@ T = TypeVar("T")
 # Reasons of one file that are written out; the names of the containers of a
 # WebCache are evidence, so there can be any number
 MAX_REASONS = 50
+
+# TextLimit: a text up to this length is not counted; the least a file may
+# give; and how many times its own size
+_LONG_TEXT = 2_000
+_MIN_TEXT_LIMIT = 64 * 1024 * 1024
+_TEXT_LIMIT_OF_SIZE = 8
+# Reading ends when this many times the limit was refused
+_REFUSED_TOO_OFTEN = 64
 
 
 class PartNotRead(Exception):
@@ -116,14 +127,15 @@ class UnreadParts:
         self.what = what
         self.source_path = source_path
         self.copy_path = copy_path
-        self._parts: List[str] = []
+        # (part, what the note says)
+        self._parts: List[Tuple[str, str]] = []
         # (part, unit) -> counter
         self._rows: Dict[Tuple[str, str], RowsNotRead] = {}
 
     def add(self, part: str, error: object) -> None:
         """``part`` was not read, or not to its end (``PartNotRead.rows_read``)."""
         in_full = " in full" if getattr(error, "rows_read", 0) else ""
-        self._parts.append(f"{_cut(part)} not read{in_full}: {_reason(error)}")
+        self._parts.append((part, f"{_cut(part)} not read{in_full}: {_reason(error)}"))
 
     def rows(self, part: str, unit: str = "row(s)") -> RowsNotRead:
         """The counter of the rows of ``part`` that are left out; ``unit``
@@ -135,11 +147,15 @@ class UnreadParts:
         whose row is kept without them."""
         return self.rows(part, f"value(s) of kept {unit}")
 
+    def has(self, part: str) -> bool:
+        """Whether ``part`` was not read, or not to its end."""
+        return any(name == part for name, _ in self._parts)
+
     @property
     def reasons(self) -> List[str]:
         """One text per part and per counter that has a row; after
         ``MAX_REASONS`` only how many more there are."""
-        reasons = self._parts + [
+        reasons = [text for _, text in self._parts] + [
             f"{_cut(part)}: {rows.count} {unit} not read, the first: {rows.first}"
             for (part, unit), rows in self._rows.items()
             if rows.count
@@ -193,6 +209,14 @@ def read_all(records: Iterable[T], part: str, unread: Optional[UnreadParts]) -> 
     return read
 
 
+def value_not_read(error: Exception, part: str, unread: Optional[UnreadParts], unit: str = "row(s)") -> None:
+    """Count a value of ``part`` whose row is kept without it; for one a
+    record finds only while it is made. Without ``unread`` it is raised."""
+    if unread is None:
+        raise error
+    unread.values(part, unit).add(error)
+
+
 def error_text(error: BaseException) -> str:
     """The text of the SQLite error behind ``error`` (``safe_execute`` puts
     "Query execution failed: " before it)."""
@@ -219,18 +243,85 @@ def _cut(text: str) -> str:
 
 
 @contextmanager
-def open_copy(path: Path) -> Iterator[sqlite3.Connection]:
+def open_copy(path: Path, callbacks: Any = None) -> Iterator[sqlite3.Connection]:
     """The copy of a database, opened read-only (an open that may write would
     move the -wal into the copy, #151). Raises ``PartNotRead`` when it cannot
-    be opened."""
+    be opened. With ``callbacks`` the log of the run says when the copy was
+    read with an open transaction rolled back."""
     try:
-        conn = open_copy_readonly(path)
+        conn = open_copy_readonly(path, callbacks=callbacks)
     except sqlite3.Error as error:
         raise PartNotRead(f"the database could not be opened: {error}") from error
     try:
+        # The parsers read tables. A view made to look like one can give rows
+        # without end. (Python 3.12 and later)
+        if hasattr(conn, "setconfig"):
+            conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_VIEW, False)
         yield conn
     finally:
         conn.close()
+
+
+class TextLimit:
+    """
+    How much long text the rows of one file may give together.
+
+    A row can take a text from another table: the URL of its page, the path
+    of its folder. A small file can be made in which many rows share one
+    long text, and the records of it take gigabytes. The limit is far above
+    what a browser writes: eight times the size of the file, and at least
+    64 MB; texts of up to 2,000 characters are not counted.
+
+    A text beyond the limit is refused and the next rows are read. When rows
+    were refused with 64 times the limit, ``read_rows`` stops: reading them
+    takes time too.
+    """
+
+    def __init__(self, file_size: int = 0) -> None:
+        self.limit = max(_MIN_TEXT_LIMIT, _TEXT_LIMIT_OF_SIZE * file_size)
+        self._left = self.limit
+        self._refused = 0
+
+    @property
+    def refused_too_often(self) -> bool:
+        return self._refused > _REFUSED_TOO_OFTEN * self.limit
+
+    @classmethod
+    def of(cls, conn: sqlite3.Connection) -> "TextLimit":
+        """The limit for a database, with what is in its -wal."""
+        try:
+            [size] = conn.execute(
+                "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size"
+            ).fetchone()
+        except sqlite3.Error:
+            size = 0
+        return cls(size)
+
+    def take(self, value: object) -> None:
+        """Count a text or a blob; ``ValueError`` when it is too much."""
+        if isinstance(value, (str, bytes)):
+            self._take(len(value))
+
+    def join(self, separator: str, texts: Sequence[str]) -> str:
+        """The joined texts, counted as one text; it is not made when it is
+        too much."""
+        self._take(sum(map(len, texts)) + len(separator) * max(len(texts) - 1, 0))
+        return separator.join(texts)
+
+    def _take(self, length: int) -> None:
+        if length <= _LONG_TEXT:
+            return
+        if length > self._left:
+            self._refused += length
+            raise ValueError(f"the long texts of the file are together more than {self.limit} characters")
+        self._left -= length
+
+
+def id_key(row_id: object) -> str:
+    """A dictionary key for an id of the file. Not the number itself: a file
+    can be made so that the hashes of its ids collide, and a dictionary is
+    very slow then."""
+    return str(row_id)
 
 
 def has_table(conn: sqlite3.Connection, name: str) -> bool:
@@ -297,7 +388,7 @@ def read_rows(
     query: str,
     queried: str,
     convert: Callable[[Dict[str, Any]], T],
-    params: Tuple[Any, ...] = (),
+    params: Union[Tuple[Any, ...], Dict[str, Any]] = (),
     *,
     order_by: str = "",
     texts: Sequence[str] = (),
@@ -305,6 +396,7 @@ def read_rows(
     side_numbers: Sequence[str] = (),
     side_values: Sequence[str] = (),
     side_blobs: Sequence[str] = (),
+    limit: Optional[TextLimit] = None,
     unread: Optional[UnreadParts] = None,
     part: str = "",
     unit: str = "row(s)",
@@ -333,6 +425,8 @@ def read_rows(
             (times, flags, counts)
         side_values: The same for columns that hold a text or a number
         side_blobs: The same for columns that must hold a blob or NULL
+        limit: Counts the long texts of the rows; a row beyond it is one
+            that cannot be used
         unread: Counts the rows and values that cannot be used, as ``unit``
             of ``part``. Without it one raises ``PartNotRead``.
 
@@ -372,6 +466,9 @@ def read_rows(
                 try:
                     unusable = _drop_side_values(row, side_checks, strict=unread is None)
                     _refuse_values(row, texts)
+                    if limit is not None:
+                        for value in values:
+                            limit.take(value)
                     record = convert(row)
                 except Exception as error:
                     if unread is None:
@@ -380,6 +477,10 @@ def read_rows(
                             rows_read=rows_read,
                         ) from error
                     unread.rows(part, unit).add(error)
+                    if limit is not None and limit.refused_too_often:
+                        raise PartNotRead(
+                            f"reading {queried} stopped after {rows_seen} row(s): {error}", rows_read=rows_read
+                        ) from error
                     continue
                 for error in unusable:
                     unread.values(part, unit).add(error)
@@ -396,7 +497,7 @@ def read_rows(
 
 
 def _fetched(
-    conn: sqlite3.Connection, query: str, params: Tuple[Any, ...]
+    conn: sqlite3.Connection, query: str, params: Union[Tuple[Any, ...], Dict[str, Any]]
 ) -> Iterator[Tuple[List[str], Tuple[Any, ...]]]:
     """The column names, in lower case, and the values of every row."""
     cursor = conn.cursor()

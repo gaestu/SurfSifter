@@ -4,7 +4,6 @@ Firefox database parsing utilities.
 Pure functions for parsing Firefox SQLite databases:
 - places.sqlite: History (moz_historyvisits + moz_places)
 - places.sqlite: Bookmarks (moz_bookmarks + moz_places)
-- places.sqlite: Downloads (moz_annos or legacy moz_downloads)
 - cookies.sqlite: Cookies (moz_cookies)
 
 Firefox uses PRTime timestamps (microseconds since 1970-01-01).
@@ -15,7 +14,6 @@ Usage:
         parse_history_visits,
         parse_cookies,
         parse_bookmarks,
-        parse_downloads,
     )
 """
 
@@ -23,13 +21,30 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass, field
+import struct
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Iterator, Optional, Dict, Any
-from urllib.parse import unquote
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from core.database.helpers.sql_utils import SQLITE_INT_MAX, SQLITE_INT_MIN
 from extractors._shared.sqlite_helpers import open_copy_readonly
-from extractors._shared.timestamps import prtime_to_iso, unix_milliseconds_to_iso
+from extractors._shared.timestamps import prtime_to_iso, unix_milliseconds_to_iso, unix_to_iso
+from extractors._shared.unread_json import JsonEntry, json_object, json_type, read_entries
+from extractors._shared.unread_parts import (
+    PartNotRead,
+    TextLimit,
+    UnreadParts,
+    column_list,
+    has_table,
+    id_key,
+    open_copy,
+    read_all,
+    read_rows,
+    require_tables,
+    table_columns,
+    value_not_read,
+)
 
 
 # =============================================================================
@@ -106,19 +121,19 @@ class FirefoxCookie:
     """Single cookie record from Firefox."""
 
     name: str
-    value: str
+    value: Optional[str]
     domain: str
-    path: str
+    path: Optional[str]
 
     # Timestamps (ISO 8601)
     expires_utc: Optional[str]
     creation_utc: Optional[str]
     last_access_utc: Optional[str]
 
-    # Flags
-    is_secure: bool
-    is_httponly: bool
-    samesite: Optional[str]  # "None", "Lax", "Strict"
+    # Flags; None: not in the file, or the value could not be read
+    is_secure: Optional[bool]
+    is_httponly: Optional[bool]
+    samesite: Optional[str]  # "None", "Lax", "Strict", "unset"
 
     # Firefox cookies are NOT encrypted (unlike Chromium)
     encrypted: bool = False
@@ -174,47 +189,6 @@ class FirefoxBookmarkStats:
 
     bookmark_count: int = 0
     folder_count: int = 0
-
-
-# =============================================================================
-# Download Dataclasses
-# =============================================================================
-
-
-@dataclass
-class FirefoxDownload:
-    """Single download record from Firefox."""
-
-    url: str
-    target_path: str
-    filename: str
-
-    # Timestamps (ISO 8601)
-    start_time_utc: Optional[str]
-    end_time_utc: Optional[str]
-
-    # Size info
-    total_bytes: Optional[int]
-    received_bytes: Optional[int]
-
-    # Status
-    state: str  # complete, in_progress, cancelled, failed, etc.
-    mime_type: Optional[str]
-    referrer: Optional[str]
-
-    # Forensic fields
-    deleted: bool = False  # File was manually removed (from metaData.deleted)
-    danger_type: Optional[str] = None  # reputationCheckVerdict if blocked
-
-
-@dataclass
-class FirefoxDownloadStats:
-    """Statistics from a Firefox downloads extraction."""
-
-    download_count: int = 0
-    complete_count: int = 0
-    failed_count: int = 0
-    total_bytes: int = 0
 
 
 # =============================================================================
@@ -407,7 +381,18 @@ SAMESITE_MAP: Dict[int, str] = {
     0: "None",    # SAMESITE_NONE - Cross-site allowed
     1: "Lax",     # SAMESITE_LAX - Cross-site on navigation
     2: "Strict",  # SAMESITE_STRICT - Same-site only
+    256: "unset",  # SAMESITE_UNSET - The site gave no SameSite attribute
 }
+
+
+def _stored_integer(text: str) -> Optional[int]:
+    """The integer of a text; None for one that is none or that SQLite cannot
+    store (the text itself is stored in full)."""
+    try:
+        number = int(text)
+    except ValueError:
+        return None
+    return number if SQLITE_INT_MIN <= number <= SQLITE_INT_MAX else None
 
 
 def _parse_origin_attributes(origin_attrs: Optional[str]) -> Dict[str, Any]:
@@ -454,15 +439,9 @@ def _parse_origin_attributes(origin_attrs: Optional[str]) -> Dict[str, Any]:
         key, value = pair.split("=", 1)
 
         if key == "userContextId":
-            try:
-                result["user_context_id"] = int(value)
-            except ValueError:
-                pass
+            result["user_context_id"] = _stored_integer(value)
         elif key == "privateBrowsingId":
-            try:
-                result["private_browsing_id"] = int(value)
-            except ValueError:
-                pass
+            result["private_browsing_id"] = _stored_integer(value)
         elif key == "firstPartyDomain":
             result["first_party_domain"] = value if value else None
         elif key == "partitionKey":
@@ -471,7 +450,16 @@ def _parse_origin_attributes(origin_attrs: Optional[str]) -> Dict[str, Any]:
     return result
 
 
-def parse_cookies(db_path: Path) -> Iterator[FirefoxCookie]:
+# lastAccessed came with version 2 of the database, creationTime with 4 and
+# sameSite with 9, originAttributes with 6 (netwerk/cookie/
+# CookiePersistentStorage.cpp). One that is not in the file is read as NULL.
+_COOKIE_NUMBERS = ("expiry", "isSecure", "isHttpOnly", "sameSite", "creationTime", "lastAccessed")
+
+# Since this version of the database expiry is in milliseconds
+_EXPIRY_IN_MILLISECONDS = 16
+
+
+def parse_cookies(db_path: Path, *, unread: Optional[UnreadParts] = None) -> Iterator[FirefoxCookie]:
     """
     Parse Firefox cookies from cookies.sqlite.
 
@@ -481,122 +469,67 @@ def parse_cookies(db_path: Path) -> Iterator[FirefoxCookie]:
 
     Args:
         db_path: Path to cookies.sqlite
+        unread: Takes the rows and values that could not be read (#233).
+            Without it they raise ``PartNotRead``.
 
     Yields:
         FirefoxCookie records with parsed originAttributes
+
+    Raises:
+        PartNotRead: The file could not be opened, has neither table or no
+            column for the host, the query failed, or reading stopped after
+            some rows. An empty table yields nothing and raises nothing.
     """
-    try:
-        conn = open_copy_readonly(db_path)
-        conn.row_factory = sqlite3.Row
-    except sqlite3.Error:
-        return
+    with open_copy(db_path) as conn:
+        table = "moz_cookies" if has_table(conn, "moz_cookies") else "cookies"
+        if table == "cookies" and not has_table(conn, "cookies"):
+            raise PartNotRead("the file has no table moz_cookies and no table cookies")
 
-    try:
-        cursor = conn.cursor()
-
-        # Check which table exists
-        cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' "
-            "AND name IN ('moz_cookies', 'cookies')"
+        columns = table_columns(conn, table)
+        if columns.isdisjoint(("host", "basedomain")):
+            raise PartNotRead(f"the table {table} has no column host")
+        try:
+            [version] = conn.execute("PRAGMA user_version").fetchone()
+        except sqlite3.Error as error:
+            raise PartNotRead(f"the version of the database could not be read: {error}") from error
+        selected = column_list(
+            columns, ("host", "path", "originAttributes", *_COOKIE_NUMBERS), older={"host": ("baseDomain",)}
         )
-        tables = [row[0] for row in cursor.fetchall()]
+        yield from read_rows(
+            conn,
+            f"SELECT name, value, {selected} FROM {table}",
+            table,
+            partial(_cookie_from_row, expiry_to_iso=(
+                unix_milliseconds_to_iso if version >= _EXPIRY_IN_MILLISECONDS else unix_to_iso
+            )),
+            texts=("name", "host"),
+            side_texts=("value", "path", "originattributes"),
+            side_numbers=[name.lower() for name in _COOKIE_NUMBERS],
+            limit=TextLimit.of(conn), unread=unread, part="cookies",
+        )
 
-        if "moz_cookies" in tables:
-            table_name = "moz_cookies"
-        elif "cookies" in tables:
-            table_name = "cookies"
-        else:
-            return
 
-        # Get columns
-        cursor.execute(f"PRAGMA table_info({table_name})")
-        columns = {row[1] for row in cursor.fetchall()}
-
-        # Build query with available columns
-        select_cols = ["name", "value"]
-
-        # Domain column
-        domain_col = "host" if "host" in columns else "baseDomain" if "baseDomain" in columns else None
-        if domain_col:
-            select_cols.append(domain_col)
-
-        # Standard columns
-        for col in ["path", "expiry", "isSecure", "isHttpOnly", "sameSite", "creationTime", "lastAccessed"]:
-            if col in columns:
-                select_cols.append(col)
-
-        # Firefox originAttributes column (containers, private browsing, FPI, state partitioning)
-        has_origin_attributes = "originAttributes" in columns
-        if has_origin_attributes:
-            select_cols.append("originAttributes")
-
-        cursor.execute(f"SELECT {', '.join(select_cols)} FROM {table_name}")
-
-        for row in cursor:
-            # Extract values with fallbacks
-            name = row["name"]
-            value = row["value"]
-            domain = row[domain_col] if domain_col else "unknown"
-            path = row["path"] if "path" in columns else "/"
-
-            # Timestamps
-            expires_utc = None
-            if "expiry" in columns and row["expiry"]:
-                # expiry is Unix timestamp (seconds)
-                from extractors._shared.timestamps import unix_to_iso
-                expires_utc = unix_to_iso(row["expiry"])
-
-            creation_utc = None
-            if "creationTime" in columns and row["creationTime"]:
-                creation_utc = prtime_to_iso(row["creationTime"])
-
-            last_access_utc = None
-            if "lastAccessed" in columns and row["lastAccessed"]:
-                last_access_utc = prtime_to_iso(row["lastAccessed"])
-
-            # SameSite - preserve raw value and map to string
-            samesite_raw = None
-            samesite = None
-            if "sameSite" in columns and row["sameSite"] is not None:
-                samesite_raw = row["sameSite"]
-                samesite = SAMESITE_MAP.get(samesite_raw)
-                # If unknown value, create descriptive string
-                if samesite is None:
-                    samesite = f"unknown_{samesite_raw}"
-
-            # Parse originAttributes for container/privacy context
-            origin_attrs_raw = None
-            origin_attrs_parsed: Dict[str, Any] = {
-                "user_context_id": None,
-                "private_browsing_id": None,
-                "first_party_domain": None,
-                "partition_key": None,
-            }
-            if has_origin_attributes:
-                origin_attrs_raw = row["originAttributes"]
-                origin_attrs_parsed = _parse_origin_attributes(origin_attrs_raw)
-
-            yield FirefoxCookie(
-                name=name,
-                value=value,
-                domain=domain,
-                path=path,
-                expires_utc=expires_utc,
-                creation_utc=creation_utc,
-                last_access_utc=last_access_utc,
-                is_secure=bool(row["isSecure"]) if "isSecure" in columns else False,
-                is_httponly=bool(row["isHttpOnly"]) if "isHttpOnly" in columns else False,
-                samesite=samesite,
-                samesite_raw=samesite_raw,
-                encrypted=False,  # Firefox never encrypts cookies
-                origin_attributes=origin_attrs_raw,
-                user_context_id=origin_attrs_parsed["user_context_id"],
-                private_browsing_id=origin_attrs_parsed["private_browsing_id"],
-                first_party_domain=origin_attrs_parsed["first_party_domain"],
-                partition_key=origin_attrs_parsed["partition_key"],
-            )
-    finally:
-        conn.close()
+def _cookie_from_row(row: Dict[str, Any], *, expiry_to_iso: Callable[[Any], Optional[str]]) -> FirefoxCookie:
+    for name in ("name", "host"):
+        if row[name] is None:
+            raise TypeError(f"{name} is NULL")
+    samesite = row["samesite"]
+    return FirefoxCookie(
+        name=row["name"],
+        value=row["value"],
+        domain=row["host"],
+        path=row["path"],
+        expires_utc=expiry_to_iso(row["expiry"]),
+        creation_utc=prtime_to_iso(row["creationtime"]),
+        last_access_utc=prtime_to_iso(row["lastaccessed"]),
+        is_secure=None if row["issecure"] is None else bool(row["issecure"]),
+        is_httponly=None if row["ishttponly"] is None else bool(row["ishttponly"]),
+        samesite=None if samesite is None else SAMESITE_MAP.get(samesite, f"unknown_{samesite}"),
+        samesite_raw=samesite,
+        encrypted=False,  # Firefox never encrypts cookies
+        origin_attributes=row["originattributes"],
+        **_parse_origin_attributes(row["originattributes"]),
+    )
 
 
 def get_cookie_stats(db_path: Path) -> FirefoxCookieStats:
@@ -665,131 +598,154 @@ def get_cookie_stats(db_path: Path) -> FirefoxCookieStats:
 # =============================================================================
 
 
-def parse_bookmarks(db_path: Path) -> Iterator[FirefoxBookmark]:
+# Names of the folders every profile has; the root of the tree has none
+_FOLDER_NAMES = {
+    "menu": "Bookmarks Menu",
+    "toolbar": "Bookmarks Toolbar",
+    "unfiled": "Other Bookmarks",
+    "mobile": "Mobile Bookmarks",
+}
+
+
+# Levels of folders in a folder path. No profile has as many; the paths of a
+# file made for it would take hours and gigabytes
+MAX_FOLDER_LEVELS = 100
+
+
+def _folder_name(title: Optional[str]) -> str:
+    return _FOLDER_NAMES.get(title.lower(), title) if title else ""
+
+
+# moz_bookmarks.type
+_TYPE_BOOKMARK = 1
+_TYPE_FOLDER = 2
+# Folder, separator, and the folder of an add-on (Firefox < 4)
+_OTHER_TYPES = (_TYPE_FOLDER, 3, 4)
+
+# The columns moz_bookmarks has since Firefox 3; guid came with Firefox 4
+_BOOKMARK_COLUMNS = ("type", "title", "parent", "dateAdded", "lastModified")
+
+
+def parse_bookmarks(db_path: Path, *, unread: Optional[UnreadParts] = None) -> Iterator[FirefoxBookmark]:
     """
     Parse Firefox bookmarks from places.sqlite.
 
     Joins moz_bookmarks with moz_places to get URLs.
-    Builds folder hierarchy for human-readable paths.
+    Builds folder hierarchy for human-readable paths. The folders and the
+    bookmarks are read independently (#233): bookmarks whose folders cannot
+    be read are given without a folder path.
 
     Args:
         db_path: Path to places.sqlite
+        unread: Takes the rows, values and folders that could not be read.
+            Without it they raise ``PartNotRead``.
 
     Yields:
         FirefoxBookmark records
+
+    Raises:
+        PartNotRead: The file could not be opened, has not both tables, the
+            query failed, or reading stopped after some rows. A file without
+            a bookmark yields nothing and raises nothing.
     """
-    try:
-        conn = open_copy_readonly(db_path)
-        conn.row_factory = sqlite3.Row
-    except sqlite3.Error:
-        return
+    with open_copy(db_path) as conn:
+        require_tables(conn, "moz_bookmarks", "moz_places")
+        part = "folders of the bookmarks"
+        limit = TextLimit.of(conn)
+        folders = dict(read_all(_folder_rows(conn, limit, unread, part), part, unread))
+        all_folders = unread is None or not unread.has(part)
 
-    try:
-        cursor = conn.cursor()
-
-        # Check if tables exist
-        cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' "
-            "AND name IN ('moz_bookmarks', 'moz_places')"
-        )
-        tables = {row[0] for row in cursor.fetchall()}
-
-        if not tables.issuperset({'moz_bookmarks', 'moz_places'}):
-            return
-
-        # Build folder paths first
-        folder_paths = _build_folder_paths(conn)
-
-        # Query bookmarks (type=1 is bookmark, type=2 is folder)
-        cursor.execute("""
-            SELECT
-                b.id,
-                b.type,
-                b.title,
-                b.parent,
-                b.dateAdded,
-                b.lastModified,
-                b.guid,
-                p.url
-            FROM moz_bookmarks b
-            LEFT JOIN moz_places p ON b.fk = p.id
-            WHERE b.type = 1
-            ORDER BY b.parent, b.position
-        """)
-
-        for row in cursor:
-            url = row["url"]
-            if not url:
-                continue
-
-            title = row["title"] or ""
-            parent_id = row["parent"]
-            folder_path = folder_paths.get(parent_id, "")
-
-            # Convert PRTime timestamps
-            date_added = prtime_to_iso(row["dateAdded"]) if row["dateAdded"] else None
-            date_modified = prtime_to_iso(row["lastModified"]) if row["lastModified"] else None
-
-            yield FirefoxBookmark(
-                url=url,
-                title=title,
-                folder_path=folder_path,
+        def bookmark(row: Dict[str, Any]) -> FirefoxBookmark:
+            if row["type"] != _TYPE_BOOKMARK:
+                raise ValueError(
+                    f"type {row['type']} is not known" if isinstance(row["type"], int)
+                    else f"type is {type(row['type']).__name__}, not a number"
+                )
+            if row["has_long_url"]:
+                [row["url"]] = read_rows(
+                    conn, "SELECT url FROM moz_places WHERE id = :page AND rowid = :page", "moz_places",
+                    lambda page: page["url"], {"page": row["fk"]}, texts=("url",), limit=limit,
+                )
+            if not row["url"]:
+                raise ValueError("the bookmark has no URL in moz_places")
+            names, error = _folder_names(folders, row["parent"])
+            if row["no_parent"]:
+                error = ValueError("the bookmark has no folder")
+            if all_folders and error is not None:
+                value_not_read(error, "bookmarks", unread)
+            try:
+                path = limit.join("/", names)
+            except ValueError as too_much:
+                value_not_read(too_much, "bookmarks", unread)
+                path = ""
+            return FirefoxBookmark(
+                url=row["url"],
+                title=row["title"] or "",
+                folder_path=path,
                 guid=row["guid"],
-                date_added_utc=date_added,
-                date_modified_utc=date_modified,
+                date_added_utc=prtime_to_iso(row["dateadded"]),
+                date_modified_utc=prtime_to_iso(row["lastmodified"]),
                 bookmark_type="url",
             )
-    finally:
-        conn.close()
+
+        guid = column_list(table_columns(conn, "moz_bookmarks"), ("guid",), of="b")
+        # SQLite sorts the rows with all their values in a temporary file. A
+        # long URL is read afterwards: many bookmarks can have the same. The
+        # length is that of the bytes, a text's ends at its first NUL
+        long_url = "length(CAST(p.url AS BLOB)) > 2000"
+        yield from read_rows(
+            conn,
+            f"""
+            SELECT {", ".join(f"b.{name} AS {name}" for name in _BOOKMARK_COLUMNS)}, {guid}, b.fk AS fk,
+                CASE WHEN NOT {long_url} THEN p.url END AS url, {long_url} AS has_long_url,
+                b.parent IS NULL AS no_parent
+            FROM moz_bookmarks b
+            LEFT JOIN moz_places p ON p.id = b.fk AND p.rowid = b.fk
+            WHERE b.type IS NULL OR b.type NOT IN ({', '.join(map(str, _OTHER_TYPES))})
+            """,
+            "moz_bookmarks and moz_places",
+            bookmark,
+            order_by="b.parent, b.position",
+            texts=("url",), side_texts=("title", "guid"),
+            side_numbers=("parent", "dateadded", "lastmodified"),
+            limit=limit, unread=unread, part="bookmarks",
+        )
 
 
-def _build_folder_paths(conn: sqlite3.Connection) -> Dict[int, str]:
-    """
-    Build mapping of folder IDs to human-readable paths.
+# Id of a folder -> (its name, id of the folder above)
+_Folders = Dict[str, Tuple[str, Optional[int]]]
 
-    Firefox uses parent IDs to create folder hierarchy.
-    """
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT id, title, parent
-        FROM moz_bookmarks
-        WHERE type = 2
-    """)
 
-    folders = {}
-    for row in cursor:
-        folders[row["id"]] = {
-            "title": row["title"] or "",
-            "parent": row["parent"],
-        }
+def _folder_rows(
+    conn: sqlite3.Connection, limit: TextLimit, unread: Optional[UnreadParts], part: str
+) -> Iterator[Tuple[str, Tuple[str, Optional[int]]]]:
+    return read_rows(
+        conn,
+        f"SELECT id, title, parent FROM moz_bookmarks WHERE type = {_TYPE_FOLDER}",
+        "moz_bookmarks",
+        lambda row: (id_key(row["id"]), (_folder_name(row["title"]), row["parent"])),
+        side_texts=("title",), side_numbers=("parent",),
+        limit=limit, unread=unread, part=part,
+    )
 
-    # Map internal folder names to display names
-    title_map = {
-        "": "",
-        "menu": "Bookmarks Menu",
-        "toolbar": "Bookmarks Toolbar",
-        "unfiled": "Other Bookmarks",
-        "mobile": "Mobile Bookmarks",
-    }
 
-    def get_path(folder_id: int) -> str:
-        if folder_id not in folders:
-            return ""
-
-        folder = folders[folder_id]
-        parent_path = get_path(folder["parent"]) if folder["parent"] else ""
-        title = folder["title"]
-        display_title = title_map.get(title.lower(), title) if title else ""
-
-        if parent_path and display_title:
-            return f"{parent_path}/{display_title}"
-        return display_title or parent_path
-
-    folder_paths = {}
-    for folder_id in folders:
-        folder_paths[folder_id] = get_path(folder_id)
-
-    return folder_paths
+def _folder_names(folders: _Folders, folder_id: Optional[int]) -> Tuple[List[str], Optional[Exception]]:
+    """The names in the path of a folder, and what is wrong with it when it
+    does not begin at the root (the folder above it is 0)."""
+    names: List[str] = []
+    for _ in range(MAX_FOLDER_LEVELS):
+        if not folder_id or id_key(folder_id) not in folders:
+            break
+        name, folder_id = folders[id_key(folder_id)]
+        if name:
+            names.append(name)
+    error = None
+    if folder_id:
+        error = ValueError(
+            f"the bookmark is below more than {MAX_FOLDER_LEVELS} folders" if id_key(folder_id) in folders
+            else "a folder above the bookmark is not in moz_bookmarks"
+        )
+    return names[::-1], error
 
 
 def get_bookmark_stats(db_path: Path) -> FirefoxBookmarkStats:
@@ -832,6 +788,31 @@ def get_bookmark_stats(db_path: Path) -> FirefoxBookmarkStats:
 # =============================================================================
 
 
+# The text of a bookmark backup or of a search.json is far below this; the
+# size is written in the file and is not trusted
+MAX_MOZLZ4_JSON_BYTES = 64 * 1024 * 1024
+
+_MOZLZ4_MAGIC = b"mozLz40\x00"
+
+
+def load_mozlz4_json(content: bytes, *, errors: str = "strict") -> Any:
+    """
+    What a JSON file in Mozilla LZ4 format holds.
+
+    ``errors`` says what becomes of bytes that are not UTF-8, as in
+    ``bytes.decode``. Raises ``ValueError`` for everything that is wrong with
+    the file.
+    """
+    if content.startswith(_MOZLZ4_MAGIC) and len(content) >= 12:
+        size = struct.unpack_from("<I", content, 8)[0]
+        if size > MAX_MOZLZ4_JSON_BYTES:
+            raise ValueError(f"the decompressed file would exceed the {MAX_MOZLZ4_JSON_BYTES} byte safety limit")
+    try:
+        return json.loads(decompress_mozlz4(content).decode("utf-8-sig", errors=errors))
+    except RecursionError as exc:
+        raise ValueError("the JSON text is nested too deep") from exc
+
+
 def decompress_mozlz4(data: bytes) -> bytes:
     """
     Decompress Mozilla LZ4 format data.
@@ -846,121 +827,153 @@ def decompress_mozlz4(data: bytes) -> bytes:
         Decompressed bytes
 
     Raises:
-        ValueError: If magic header is invalid
+        ValueError: If magic header is invalid or the data is damaged
         ImportError: If lz4 module not available
     """
     if len(data) < 8:
         raise ValueError("Data too short for mozLz4 format")
 
-    if data[:8] != b"mozLz40\x00":
+    if not data.startswith(_MOZLZ4_MAGIC):
         raise ValueError(f"Invalid mozLz4 magic: {data[:8]!r}")
 
     try:
         import lz4.block
-        return lz4.block.decompress(data[8:])
     except ImportError:
         raise ImportError("lz4 module required for jsonlz4 parsing. Install with: pip install lz4")
+    try:
+        return lz4.block.decompress(data[8:])
+    except lz4.block.LZ4BlockError as exc:
+        raise ValueError(f"the file cannot be decompressed: {exc}") from exc
 
 
-def parse_bookmark_backup(file_path: Path) -> Iterator[FirefoxBookmark]:
+# Types of the nodes in a bookmark backup
+_NODE_BOOKMARK = "text/x-moz-place"
+_NODE_FOLDER = "text/x-moz-place-container"
+_NODE_SEPARATOR = "text/x-moz-place-separator"
+
+
+def load_bookmark_backup(file_path: Path) -> Dict[str, Any]:
+    """
+    The root folder of a Firefox bookmark backup file (jsonlz4 format).
+
+    Raises:
+        ValueError: The file cannot be read, decompressed or parsed
+        PartNotRead: What it holds is no bookmark tree
+    """
+    try:
+        content = file_path.read_bytes()
+    except OSError as e:
+        raise ValueError(f"Failed to read bookmark backup: {e}") from e
+    try:
+        backup = load_mozlz4_json(content)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Failed to parse bookmark backup JSON: {e}") from e
+    except (ImportError, ValueError) as e:
+        raise ValueError(f"Failed to decompress bookmark backup: {e}") from e
+    root = json_object(backup, "the content of the file")
+    if root.get("type") != _NODE_FOLDER and "children" not in root:
+        raise PartNotRead("the file holds no bookmark folder")
+    return root
+
+
+def parse_bookmark_backup(
+    file_path: Path, *, unread: Optional[UnreadParts] = None
+) -> Iterator[FirefoxBookmark]:
     """
     Parse Firefox bookmark backup file (jsonlz4 format).
 
     Firefox automatically creates bookmark backups in bookmarkbackups/ folder.
     Filename format: bookmarks-YYYY-MM-DD_####_<hash>.jsonlz4
 
-    The JSON structure contains:
-    - root: Object with "children" array containing bookmark tree
-    - Each bookmark has: type, uri, title, dateAdded, lastModified, guid
-    - type: "text/x-moz-place" (bookmark), "text/x-moz-place-container" (folder),
-            "text/x-moz-place-separator" (separator)
+    Raises what ``load_bookmark_backup`` raises; the rest as
+    ``bookmarks_of_backup``.
+    """
+    yield from bookmarks_of_backup(load_bookmark_backup(file_path), unread=unread)
+
+
+# A folder path as (path of the folder above, name). The texts of many paths
+# together can be a thousand times the size of the file, so one is made only
+# for the bookmark that is being read.
+_Path = Optional[Tuple[Any, str]]
+
+
+def bookmarks_of_backup(
+    root: Dict[str, Any], *, unread: Optional[UnreadParts] = None
+) -> Iterator[FirefoxBookmark]:
+    """
+    The bookmarks of a bookmark backup, in the order of the file.
+
+    Every node has type, title, guid, dateAdded and lastModified; a bookmark
+    ("text/x-moz-place") has a uri, a folder ("text/x-moz-place-container")
+    children when it is not empty.
 
     Args:
-        file_path: Path to .jsonlz4 bookmark backup file
+        root: The root folder (``load_bookmark_backup``)
+        unread: Counts what cannot be used; without it that raises
+            ``PartNotRead``
 
     Yields:
         FirefoxBookmark records (only URL bookmarks, not folders/separators)
     """
+    record = partial(_backup_bookmark, TextLimit())
+    # The folders being read, the innermost last, with their path and what is
+    # still to read of them
+    open_folders: List[Tuple[_Path, Iterator[Any]]] = [(None, iter([root]))]
+    while open_folders:
+        path, nodes = open_folders[-1]
+        try:
+            node = next(nodes)
+        except StopIteration:
+            open_folders.pop()
+            continue
+        yield from read_entries([(path, node)], record, part="bookmarks", unread=unread)
+        if not isinstance(node, dict):
+            continue
+        children = node.get("children")
+        if isinstance(children, list):
+            title = node.get("title")
+            name = _folder_name(title) if isinstance(title, str) else ""
+            inner_path = (path, name) if name else path
+            open_folders.append((inner_path, iter(children)))
+        elif children is not None:
+            error = TypeError(f"children is {json_type(children)}, not a list")
+            if unread is None:
+                raise PartNotRead(f"the content of a folder could not be read: {error}")
+            unread.rows("bookmarks", "content(s) of a folder").add(error)
+
+
+def _backup_bookmark(limit: TextLimit, path: _Path, entry: JsonEntry) -> Optional[FirefoxBookmark]:
+    """The record of one node; None for a folder and a separator."""
+    title = entry.text("title")
+    node_type = entry.text("type")
+    if node_type in (_NODE_FOLDER, _NODE_SEPARATOR):
+        return None
+    uri = entry.text("uri")
+    if not uri:
+        raise ValueError("the bookmark has no uri")
+    if node_type != _NODE_BOOKMARK and "type" not in entry:
+        entry.errors.append(ValueError("the bookmark has no type"))
+    names: List[str] = []
+    while path is not None and len(names) < MAX_FOLDER_LEVELS:
+        path, name = path
+        names.append(name)
+    if path is not None:
+        entry.errors.append(ValueError(f"the bookmark is below more than {MAX_FOLDER_LEVELS} folders"))
     try:
-        data = file_path.read_bytes()
-    except Exception as e:
-        raise ValueError(f"Failed to read bookmark backup: {e}")
-
-    # Decompress
-    try:
-        json_data = decompress_mozlz4(data)
-    except (ImportError, ValueError) as e:
-        raise ValueError(f"Failed to decompress bookmark backup: {e}")
-
-    # Parse JSON
-    try:
-        backup = json.loads(json_data)
-    except json.JSONDecodeError as e:
-        raise ValueError(f"Failed to parse bookmark backup JSON: {e}")
-
-    # Traverse bookmark tree
-    yield from _traverse_bookmark_tree(backup, "")
-
-
-def _traverse_bookmark_tree(
-    node: Dict[str, Any],
-    parent_path: str
-) -> Iterator[FirefoxBookmark]:
-    """
-    Recursively traverse Firefox bookmark JSON tree.
-
-    Args:
-        node: Current node in bookmark tree
-        parent_path: Human-readable folder path to this node
-
-    Yields:
-        FirefoxBookmark records
-    """
-    node_type = node.get("type", "")
-    title = node.get("title", "")
-
-    # Map internal folder names to display names
-    title_map = {
-        "": "",
-        "menu": "Bookmarks Menu",
-        "toolbar": "Bookmarks Toolbar",
-        "unfiled": "Other Bookmarks",
-        "mobile": "Mobile Bookmarks",
-    }
-
-    # Build current path
-    if node_type == "text/x-moz-place-container":
-        # It's a folder
-        display_title = title_map.get(title.lower(), title) if title else ""
-        if parent_path and display_title:
-            current_path = f"{parent_path}/{display_title}"
-        else:
-            current_path = display_title or parent_path
-    else:
-        current_path = parent_path
-
-    # Process URL bookmarks
-    if node_type == "text/x-moz-place":
-        uri = node.get("uri", "")
-        if uri:
-            # Convert timestamps (PRTime in JSON = microseconds since epoch)
-            date_added = prtime_to_iso(node.get("dateAdded")) if node.get("dateAdded") else None
-            date_modified = prtime_to_iso(node.get("lastModified")) if node.get("lastModified") else None
-
-            yield FirefoxBookmark(
-                url=uri,
-                title=title,
-                folder_path=parent_path,
-                guid=node.get("guid"),
-                date_added_utc=date_added,
-                date_modified_utc=date_modified,
-                bookmark_type="url",
-            )
-
-    # Recurse into children
-    children = node.get("children", [])
-    for child in children:
-        yield from _traverse_bookmark_tree(child, current_path)
+        folder_path = limit.join("/", names[::-1])
+    except ValueError as error:
+        entry.errors.append(error)
+        folder_path = ""
+    return FirefoxBookmark(
+        url=uri,
+        title=title or "",
+        folder_path=folder_path,
+        guid=entry.text("guid"),
+        # PRTime, as in the database
+        date_added_utc=prtime_to_iso(entry.number("dateAdded")),
+        date_modified_utc=prtime_to_iso(entry.number("lastModified")),
+        bookmark_type="url",
+    )
 
 
 def get_bookmark_backup_stats(file_path: Path) -> FirefoxBookmarkStats:
@@ -1015,337 +1028,3 @@ def extract_backup_timestamp(filename: str) -> Optional[str]:
     if match:
         return match.group(1)
     return None
-
-
-# =============================================================================
-# Download Parsing
-# =============================================================================
-
-
-# Firefox download state codes
-# From: https://searchfox.org/mozilla-central/source/toolkit/components/downloads/DownloadHistory.sys.mjs
-FIREFOX_STATE_MAP = {
-    0: "in_progress",
-    1: "complete",
-    2: "failed",
-    3: "cancelled",
-    4: "paused",
-    5: "blocked_parental",      # METADATA_STATE_BLOCKED_PARENTAL
-    6: "dirty",                 # Legacy (see state 8)
-    7: "blocked_policy",        # METADATA_STATE_BLOCKED_POLICY (never seen in history)
-    8: "dirty",                 # METADATA_STATE_DIRTY - blocked by reputation check
-    9: "blocked_content_analysis",  # METADATA_STATE_BLOCKED_CONTENT_ANALYSIS (v115+)
-}
-
-
-def parse_downloads(db_path: Path) -> Iterator[FirefoxDownload]:
-    """
-    Parse Firefox downloads from places.sqlite.
-
-    Modern Firefox (v26+) uses moz_annos annotations.
-    Legacy Firefox (< v26) uses moz_downloads table.
-
-    Args:
-        db_path: Path to places.sqlite
-
-    Yields:
-        FirefoxDownload records
-    """
-    try:
-        conn = open_copy_readonly(db_path)
-        conn.row_factory = sqlite3.Row
-    except sqlite3.Error:
-        return
-
-    try:
-        cursor = conn.cursor()
-
-        # Check which download storage is used
-        cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' "
-            "AND name IN ('moz_downloads', 'moz_annos', 'moz_places')"
-        )
-        tables = {row[0] for row in cursor.fetchall()}
-
-        if "moz_downloads" in tables:
-            # Legacy Firefox
-            yield from _parse_legacy_downloads(conn)
-        elif tables.issuperset({'moz_annos', 'moz_places'}):
-            # Modern Firefox with annotations
-            yield from _parse_annotation_downloads(conn)
-    finally:
-        conn.close()
-
-
-def _parse_annotation_downloads(conn: sqlite3.Connection) -> Iterator[FirefoxDownload]:
-    """
-    Parse downloads from modern Firefox moz_annos annotations (v26+).
-
-    Firefox stores download metadata in two annotations:
-    - downloads/destinationFileURI: file:/// path to downloaded file
-    - downloads/metaData: JSON with state, endTime, fileSize, deleted, reputationCheckVerdict
-
-    The startTime in metaData (when available) is more accurate than last_visit_date.
-    Referrer can be extracted from moz_historyvisits via from_visit chain.
-    """
-    cursor = conn.cursor()
-
-    # Check for moz_anno_attributes
-    cursor.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' "
-        "AND name='moz_anno_attributes'"
-    )
-    if not cursor.fetchone():
-        return
-
-    # Get annotation attribute IDs
-    cursor.execute(
-        "SELECT id, name FROM moz_anno_attributes "
-        "WHERE name IN ('downloads/destinationFileURI', 'downloads/metaData')"
-    )
-    attr_map = {row["name"]: row["id"] for row in cursor}
-
-    dest_attr_id = attr_map.get('downloads/destinationFileURI')
-    meta_attr_id = attr_map.get('downloads/metaData')
-
-    if not dest_attr_id:
-        return
-
-    # Build referrer lookup from moz_historyvisits if available
-    # Downloads create a visit with transition=7 (TRANSITION_DOWNLOAD)
-    # The from_visit points to the page that initiated the download
-    referrer_map: Dict[str, str] = {}
-    try:
-        cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' "
-            "AND name='moz_historyvisits'"
-        )
-        if cursor.fetchone():
-            cursor.execute("""
-                SELECT
-                    p.url AS download_url,
-                    p2.url AS referrer_url
-                FROM moz_historyvisits v
-                JOIN moz_places p ON v.place_id = p.id
-                JOIN moz_historyvisits v2 ON v.from_visit = v2.id
-                JOIN moz_places p2 ON v2.place_id = p2.id
-                WHERE v.visit_type = 7
-            """)
-            for row in cursor:
-                referrer_map[row["download_url"]] = row["referrer_url"]
-    except sqlite3.Error:
-        pass  # moz_historyvisits may not exist or have different schema
-
-    # Query downloads
-    cursor.execute("""
-        SELECT
-            p.url,
-            p.last_visit_date,
-            dest.content as dest_uri,
-            meta.content as metadata
-        FROM moz_places p
-        JOIN moz_annos dest ON p.id = dest.place_id AND dest.anno_attribute_id = ?
-        LEFT JOIN moz_annos meta ON p.id = meta.place_id AND meta.anno_attribute_id = ?
-    """, (dest_attr_id, meta_attr_id))
-
-    for row in cursor:
-        url = row["url"]
-        dest_uri = row["dest_uri"]
-
-        # Parse file path from file:/// URI
-        target_path = ""
-        if dest_uri and dest_uri.startswith("file:///"):
-            target_path = unquote(dest_uri[7:])
-
-        filename = _extract_filename(target_path)
-
-        # Parse metadata JSON
-        # See: https://searchfox.org/mozilla-central/source/toolkit/components/downloads/DownloadHistory.sys.mjs
-        state = "unknown"
-        end_time_utc = None
-        start_time_utc = None
-        total_bytes = None
-        deleted = False
-        danger_type = None
-
-        if row["metadata"]:
-            try:
-                meta = json.loads(row["metadata"])
-                state = FIREFOX_STATE_MAP.get(meta.get("state", -1), "unknown")
-
-                # endTime: when download finished/stopped (JavaScript milliseconds, not PRTime microseconds)
-                # See: https://searchfox.org/mozilla-central/source/toolkit/components/downloads/DownloadHistory.sys.mjs#144
-                if "endTime" in meta:
-                    end_time_utc = unix_milliseconds_to_iso(meta["endTime"])
-
-                # fileSize: final size on disk (only for completed downloads)
-                if "fileSize" in meta:
-                    total_bytes = meta["fileSize"]
-
-                # deleted: file was manually removed via browser UI
-                if meta.get("deleted"):
-                    deleted = True
-
-                # reputationCheckVerdict: block reason if download was flagged
-                # Values: MALWARE, POTENTIALLY_UNWANTED, UNCOMMON, INSECURE, DOWNLOAD_SPAM
-                if "reputationCheckVerdict" in meta:
-                    danger_type = meta["reputationCheckVerdict"]
-
-            except json.JSONDecodeError:
-                pass
-
-        # Start time: prefer last_visit_date (when download was initiated)
-        # Note: Firefox doesn't store startTime in metaData annotations,
-        # but Places records the visit time when the download started
-        if row["last_visit_date"]:
-            start_time_utc = prtime_to_iso(row["last_visit_date"])
-
-        # Referrer from moz_historyvisits from_visit chain
-        referrer = referrer_map.get(url)
-
-        yield FirefoxDownload(
-            url=url,
-            target_path=target_path,
-            filename=filename,
-            start_time_utc=start_time_utc,
-            end_time_utc=end_time_utc,
-            total_bytes=total_bytes,
-            received_bytes=total_bytes,  # Annotations don't track partial downloads
-            state=state,
-            mime_type=None,  # Not stored in annotations
-            referrer=referrer,
-            deleted=deleted,
-            danger_type=danger_type,
-        )
-
-
-def _parse_legacy_downloads(conn: sqlite3.Connection) -> Iterator[FirefoxDownload]:
-    """Parse downloads from legacy Firefox moz_downloads table."""
-    cursor = conn.cursor()
-
-    cursor.execute("""
-        SELECT
-            name,
-            source,
-            target,
-            startTime,
-            endTime,
-            state,
-            referrer,
-            currBytes,
-            maxBytes,
-            mimeType
-        FROM moz_downloads
-    """)
-
-    for row in cursor:
-        url = row["source"]
-        target_uri = row["target"] or ""
-
-        # Parse file path from file:/// URI
-        target_path = ""
-        if target_uri.startswith("file:///"):
-            target_path = unquote(target_uri[7:])
-
-        filename = row["name"] or _extract_filename(target_path)
-
-        # Convert timestamps (PRTime)
-        start_time = prtime_to_iso(row["startTime"]) if row["startTime"] else None
-        end_time = prtime_to_iso(row["endTime"]) if row["endTime"] else None
-
-        state = FIREFOX_STATE_MAP.get(row["state"], f"unknown_{row['state']}")
-
-        yield FirefoxDownload(
-            url=url,
-            target_path=target_path,
-            filename=filename,
-            start_time_utc=start_time,
-            end_time_utc=end_time,
-            total_bytes=row["maxBytes"],
-            received_bytes=row["currBytes"],
-            state=state,
-            mime_type=row["mimeType"],
-            referrer=row["referrer"],
-        )
-
-
-def _extract_filename(path: str) -> str:
-    """Extract filename from a path (Windows or Unix)."""
-    if not path:
-        return ""
-
-    # Handle both Windows backslashes and Unix forward slashes
-    if '\\' in path:
-        parts = path.split('\\')
-    else:
-        parts = path.split('/')
-
-    return parts[-1] if parts else ""
-
-
-def get_download_stats(db_path: Path) -> FirefoxDownloadStats:
-    """
-    Get statistics from Firefox places.sqlite downloads without full parsing.
-
-    Args:
-        db_path: Path to places.sqlite
-
-    Returns:
-        FirefoxDownloadStats with counts
-    """
-    stats = FirefoxDownloadStats()
-
-    try:
-        conn = open_copy_readonly(db_path)
-        conn.row_factory = sqlite3.Row
-    except sqlite3.Error:
-        return stats
-
-    try:
-        cursor = conn.cursor()
-
-        # Check for moz_downloads (legacy)
-        cursor.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' "
-            "AND name='moz_downloads'"
-        )
-        if cursor.fetchone():
-            cursor.execute("SELECT COUNT(*) FROM moz_downloads")
-            stats.download_count = cursor.fetchone()[0]
-
-            cursor.execute("SELECT COUNT(*) FROM moz_downloads WHERE state = 1")
-            stats.complete_count = cursor.fetchone()[0]
-
-            cursor.execute("SELECT COUNT(*) FROM moz_downloads WHERE state = 2")
-            stats.failed_count = cursor.fetchone()[0]
-
-            cursor.execute("SELECT SUM(maxBytes) FROM moz_downloads WHERE state = 1")
-            result = cursor.fetchone()[0]
-            stats.total_bytes = result if result else 0
-        else:
-            # Modern annotations
-            cursor.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name='moz_anno_attributes'"
-            )
-            if not cursor.fetchone():
-                return stats
-
-            cursor.execute(
-                "SELECT id FROM moz_anno_attributes "
-                "WHERE name = 'downloads/destinationFileURI'"
-            )
-            row = cursor.fetchone()
-            if row:
-                dest_id = row[0]
-                cursor.execute(
-                    "SELECT COUNT(*) FROM moz_annos WHERE anno_attribute_id = ?",
-                    (dest_id,)
-                )
-                stats.download_count = cursor.fetchone()[0]
-    except sqlite3.Error:
-        pass
-    finally:
-        conn.close()
-
-    return stats

@@ -15,6 +15,7 @@ import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from extractors._shared.unread_parts import UnreadParts
 from extractors.browser.firefox.permissions._parsers import parse_content_prefs_file, parse_permissions_file
 from tests.extractors.reingest_fixtures import FIXTURES
 from tests.extractors.reingest_fixtures._base import registry
@@ -26,8 +27,17 @@ NOON_S = 1_699_963_200
 ODD_TIMES = [2**63 - 1, -(2**63), -1, float("inf"), float("-inf"), 10.0**300, "yesterday", "", b"\xff\x00", None]
 
 
+def _not_read(path: Path) -> UnreadParts:
+    return UnreadParts("Firefox", "x", path)
+
+
+def _values_not_read(part: str, count: int, column: str) -> list:
+    """The texts and the blob of ``ODD_TIMES`` are values not read (#233)."""
+    return [f"{part}: {count} value(s) of kept row(s) not read, the first: TypeError: {column} is str, not a number"]
+
+
 def _permissions(tmp_path: Path, times) -> tuple[list, list]:
-    """The records of one row per (expireTime, modificationTime), and the errors."""
+    """The records of one row per (expireTime, modificationTime), and what was not read."""
     path = tmp_path / "permissions.sqlite"
     conn = sqlite3.connect(path)
     conn.execute(
@@ -41,9 +51,8 @@ def _permissions(tmp_path: Path, times) -> tuple[list, list]:
     )
     conn.commit()
     conn.close()
-    errors: list = []
-    records = parse_permissions_file(path, ENTRY, "run", "test", on_error=lambda *text: errors.append(text))
-    return records, errors
+    unread = _not_read(path)
+    return parse_permissions_file(path, ENTRY, "run", "test", unread=unread), unread.reasons
 
 
 def _content_prefs(tmp_path: Path, timestamps) -> tuple[list, list]:
@@ -63,9 +72,8 @@ def _content_prefs(tmp_path: Path, timestamps) -> tuple[list, list]:
     )
     conn.commit()
     conn.close()
-    errors: list = []
-    records = parse_content_prefs_file(path, ENTRY, "run", "test", on_error=lambda *text: errors.append(text))
-    return records, errors
+    unread = _not_read(path)
+    return parse_content_prefs_file(path, ENTRY, "run", "test", unread=unread), unread.reasons
 
 
 def test_the_times_of_a_permission_are_milliseconds(tmp_path) -> None:
@@ -89,7 +97,7 @@ def test_an_odd_time_costs_no_permission(tmp_path) -> None:
     assert records[-1]["granted_at_utc"] == NOON
     # An end that cannot be used is not the same as none (NULL and 0)
     assert [record["notes"] for record in records] == ["end time not usable"] * 9 + [None, None]
-    assert errors == []
+    assert errors == _values_not_read("permissions", 6, "expiretime")
 
 
 def test_the_time_of_a_site_setting_is_in_seconds_with_a_fraction(tmp_path) -> None:
@@ -103,7 +111,7 @@ def test_an_odd_time_costs_no_site_setting(tmp_path) -> None:
     odd = [value for value in ODD_TIMES if value is not None]
     records, errors = _content_prefs(tmp_path, [*odd, NOON_S])
     assert [record["granted_at_utc"] for record in records] == [None] * len(odd) + [NOON]
-    assert errors == []
+    assert errors == _values_not_read("site settings", 3, "timestamp")
 
 
 def test_the_times_reach_the_database(tmp_path, evidence_db, monkeypatch) -> None:

@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from extractors._shared.unread_parts import PartNotRead
 from extractors.browser.firefox.bookmarks import FirefoxBookmarksExtractor
 from extractors.browser.firefox._parsers import (
     parse_bookmarks,
@@ -155,14 +156,14 @@ class TestFirefoxBookmarkParsers:
         assert bookmarks == []
 
     def test_parse_bookmarks_missing_tables(self, tmp_path):
-        """Test parse_bookmarks handles missing tables."""
+        """A file without the tables is not one without bookmarks (#233)."""
         db_path = tmp_path / "invalid.sqlite"
         conn = sqlite3.connect(db_path)
         conn.execute("CREATE TABLE other (id INTEGER)")
         conn.close()
 
-        bookmarks = list(parse_bookmarks(db_path))
-        assert bookmarks == []
+        with pytest.raises(PartNotRead, match="no table moz_bookmarks"):
+            list(parse_bookmarks(db_path))
 
     def test_get_bookmark_stats(self, places_db):
         """Test get_bookmark_stats returns correct counts."""

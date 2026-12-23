@@ -18,13 +18,14 @@ from unittest.mock import MagicMock, Mock, patch, PropertyMock
 import pytest
 
 from extractors.browser.firefox.autofill import FirefoxAutofillExtractor
-from extractors.browser.firefox.autofill._parsers import parse_moz_deleted_formhistory
+from extractors.browser.firefox.autofill._parsers import parse_formhistory
 from extractors.browser.firefox.autofill._schemas import classify_autofill_file
 from extractors.browser.firefox._patterns import (
     FIREFOX_BROWSERS,
     FIREFOX_ARTIFACTS,
     get_artifact_patterns,
 )
+from extractors._shared.unread_parts import UnreadParts
 from extractors._shared.timestamps import prtime_to_datetime, unix_milliseconds_to_datetime
 from tests.fixtures.file_list_discovery import add_to_file_list
 
@@ -180,7 +181,7 @@ def temp_signons_sqlite(tmp_path):
         )
     """)
 
-    # Insert test data (PRTime format: microseconds since Unix epoch)
+    # Insert test data (milliseconds since Unix epoch)
     cursor.execute("""
         INSERT INTO moz_logins (
             hostname, httpRealm, formSubmitURL, usernameField, passwordField,
@@ -189,8 +190,8 @@ def temp_signons_sqlite(tmp_path):
         ) VALUES (
             'https://legacy-site.com', NULL, 'https://legacy-site.com/login',
             'user', 'pass', 'ENCRYPTED_USER_BASE64', 'ENCRYPTED_PASS_BASE64',
-            'legacy-guid-1234', 1, 1400000000000000, 1410000000000000,
-            1400000000000000, 10
+            'legacy-guid-1234', 1, 1400000000000, 1410000000000,
+            1400000000000, 10
         )
     """)
 
@@ -198,6 +199,14 @@ def temp_signons_sqlite(tmp_path):
     conn.close()
 
     return db_path
+
+
+def _parse(extractor, path, file_entry, evidence_conn, callbacks) -> dict:
+    """The counts of one file parsed into ``evidence_conn``."""
+    return extractor._parse_autofill_file(
+        path, file_entry, "run_id", 1, evidence_conn, callbacks,
+        unread=UnreadParts("Firefox Autofill", file_entry["logical_path"], path),
+    )
 
 
 # ===========================================================================
@@ -234,8 +243,7 @@ def test_parse_deleted_formhistory_with_source_correlation(tmp_path):
         """
         CREATE TABLE moz_sources (
             id INTEGER PRIMARY KEY,
-            source_name TEXT,
-            source_url TEXT
+            source TEXT NOT NULL
         )
         """
     )
@@ -258,8 +266,8 @@ def test_parse_deleted_formhistory_with_source_correlation(tmp_path):
         (1, deleted_prtime, "deleted-guid-1"),
     )
     cursor.execute(
-        "INSERT INTO moz_sources (id, source_name, source_url) VALUES (?, ?, ?)",
-        (55, "Profile Import", "https://example.test/import"),
+        "INSERT INTO moz_sources (id, source) VALUES (?, ?)",
+        (55, "Example Search"),
     )
     cursor.execute(
         "INSERT INTO moz_history_to_sources (history_id, source_id) VALUES (?, ?)",
@@ -268,15 +276,13 @@ def test_parse_deleted_formhistory_with_source_correlation(tmp_path):
     conn.commit()
     conn.close()
 
-    with sqlite3.connect(str(db_path)) as read_conn:
-        read_conn.row_factory = sqlite3.Row
-        records = parse_moz_deleted_formhistory(
-            read_conn,
-            "firefox",
-            {"profile": "default", "logical_path": "Users/test/formhistory.sqlite"},
-            "run_deleted",
-            "firefox_autofill:2.5.0:run_deleted",
-        )
+    _, records = parse_formhistory(
+        db_path,
+        "firefox",
+        {"profile": "default", "logical_path": "Users/test/formhistory.sqlite"},
+        "run_deleted",
+        "firefox_autofill:2.5.0:run_deleted",
+    )
 
     assert len(records) == 1
     row = records[0]
@@ -284,8 +290,7 @@ def test_parse_deleted_formhistory_with_source_correlation(tmp_path):
     assert row["original_fieldname"] == "email"
     assert row["original_value"] == "person@example.com"
     assert row["time_deleted_utc"] == prtime_to_datetime(deleted_prtime).isoformat()
-    assert "correlated:moz_formhistory" in (row.get("notes") or "")
-    assert "Profile Import" in (row.get("notes") or "")
+    assert row["notes"] == "correlated:moz_formhistory | sources:Example Search"
 
 
 # ===========================================================================
@@ -623,23 +628,21 @@ class TestSignonsSqliteParser:
             def is_cancelled(self): return False
 
         # Parse the signons.sqlite
-        count = extractor._parse_signons_db(
-            temp_signons_sqlite,
-            "firefox",
-            file_entry,
-            "test_run_id",
-            "firefox_autofill:2.5.0:test_run_id",
-            1,
-            evidence_conn,
-            MockCallbacks()
-        )
+        counts = _parse(extractor, temp_signons_sqlite, file_entry, evidence_conn, MockCallbacks())
 
-        assert count == 1, "Should parse 1 credential from signons.sqlite"
+        assert counts["credentials"] == 1, "Should parse 1 credential from signons.sqlite"
 
         # Verify data was inserted
         cursor = evidence_conn.execute("SELECT * FROM credentials")
         row = cursor.fetchone()
         assert row is not None
+        # Firefox wrote milliseconds (nsILoginMetaInfo.idl)
+        [times] = evidence_conn.execute(
+            "SELECT date_created_utc, date_last_used_utc, date_password_modified_utc FROM credentials"
+        ).fetchall()
+        assert tuple(times) == (
+            "2014-05-13T16:53:20+00:00", "2014-09-06T10:40:00+00:00", "2014-05-13T16:53:20+00:00"
+        )
 
         evidence_conn.close()
 
@@ -678,10 +681,7 @@ class TestSignonsSqliteParser:
             def on_log(self, msg, level): pass
             def is_cancelled(self): return False
 
-        extractor._parse_signons_db(
-            temp_signons_sqlite, "firefox", file_entry, "run_id",
-            "firefox_autofill:2.5.0:run_id", 1, evidence_conn, MockCallbacks()
-        )
+        _parse(extractor, temp_signons_sqlite, file_entry, evidence_conn, MockCallbacks())
 
         cursor = evidence_conn.execute("SELECT notes FROM credentials")
         row = cursor.fetchone()
@@ -734,10 +734,7 @@ class TestEnhancedFieldExtraction:
             def on_log(self, msg, level): pass
             def is_cancelled(self): return False
 
-        extractor._parse_logins_json_file(
-            temp_logins_json, "firefox", file_entry, "run_id",
-            "firefox_autofill:2.5.0:run_id", 1, evidence_conn, MockCallbacks()
-        )
+        _parse(extractor, temp_logins_json, file_entry, evidence_conn, MockCallbacks())
 
         cursor = evidence_conn.execute("SELECT username_element, password_element FROM credentials")
         row = cursor.fetchone()
@@ -782,10 +779,7 @@ class TestEnhancedFieldExtraction:
             def on_log(self, msg, level): pass
             def is_cancelled(self): return False
 
-        extractor._parse_logins_json_file(
-            temp_logins_json, "firefox", file_entry, "run_id",
-            "firefox_autofill:2.5.0:run_id", 1, evidence_conn, MockCallbacks()
-        )
+        _parse(extractor, temp_logins_json, file_entry, evidence_conn, MockCallbacks())
 
         cursor = evidence_conn.execute("SELECT notes FROM credentials")
         row = cursor.fetchone()
@@ -829,10 +823,7 @@ class TestEnhancedFieldExtraction:
             def on_log(self, msg, level): pass
             def is_cancelled(self): return False
 
-        extractor._parse_formhistory_db(
-            temp_formhistory_db, "firefox", file_entry, "run_id",
-            "firefox_autofill:2.5.0:run_id", 1, evidence_conn, MockCallbacks()
-        )
+        _parse(extractor, temp_formhistory_db, file_entry, evidence_conn, MockCallbacks())
 
         cursor = evidence_conn.execute("SELECT notes FROM autofill WHERE notes IS NOT NULL")
         rows = cursor.fetchall()

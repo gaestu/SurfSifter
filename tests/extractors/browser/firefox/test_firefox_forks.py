@@ -22,7 +22,7 @@ from extractors.browser.firefox._patterns import (
     fork_profile_from_path,
     root_tail,
 )
-from extractors.browser.firefox.autofill._parsers import parse_moz_formhistory
+from extractors.browser.firefox.autofill._parsers import parse_formhistory
 from extractors.browser.firefox.cache.strategies import extract_profile_from_path as cache_profile
 from extractors.browser.firefox.downloads._parsers import parse_downloads
 from extractors.browser.firefox.permissions._parsers import parse_permissions_file
@@ -338,14 +338,15 @@ def test_downloads_form_history_and_permissions_of_an_old_schema_are_read(tmp_pa
       (1, 1, 'file:///home/a/f.zip'), (1, 2, '{"state":1,"endTime":1700000000000,"fileSize":5}');
     """)
     conn.close()
-    forms = sqlite3.connect(tmp_path / "formhistory.sqlite")
-    forms.row_factory = sqlite3.Row
-    forms.executescript("""
+    forms = tmp_path / "formhistory.sqlite"
+    conn = sqlite3.connect(forms)
+    conn.executescript("""
     CREATE TABLE moz_formhistory (id INTEGER PRIMARY KEY, fieldname TEXT NOT NULL, value TEXT NOT NULL,
       timesUsed INTEGER, firstUsed INTEGER, lastUsed INTEGER, guid TEXT);
     CREATE TABLE moz_deleted_formhistory (id INTEGER PRIMARY KEY, timeDeleted INTEGER, guid TEXT);
     INSERT INTO moz_formhistory VALUES (1, 'q', 'word', 2, 1700000000000000, 1700000000000000, 'g');
     """)
+    conn.close()
     permissions = tmp_path / "permissions.sqlite"
     conn = sqlite3.connect(permissions)
     conn.executescript("""
@@ -357,8 +358,8 @@ def test_downloads_form_history_and_permissions_of_an_old_schema_are_read(tmp_pa
     entry = {"browser": "pale_moon", "profile": "p.default", "logical_path": "x"}
     assert [(d.url, d.target_path, d.total_bytes) for d in parse_downloads(places)] == [
         ("https://a.example/f.zip", "/home/a/f.zip", 5)]
-    assert [(r["name"], r["value"], r["count"]) for r in parse_moz_formhistory(
-        forms, "pale_moon", entry, "r", "t")] == [("q", "word", 2)]
-    forms.close()
+    history, deleted = parse_formhistory(forms, "pale_moon", entry, "r", "t")
+    assert [(r["name"], r["value"], r["count"]) for r in history] == [("q", "word", 2)]
+    assert deleted == []
     assert [(r["origin"], r["raw_type"], r["raw_value"]) for r in parse_permissions_file(
         permissions, entry, "r", "t")] == [("https://a.example", "geo", 1)]

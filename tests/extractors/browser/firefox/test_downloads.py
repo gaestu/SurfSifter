@@ -8,14 +8,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from extractors._shared.unread_parts import PartNotRead, UnreadParts
 from extractors.browser.firefox.downloads import FirefoxDownloadsExtractor
-from extractors.browser.firefox._parsers import (
-    parse_downloads,
-    get_download_stats,
-    FirefoxDownload,
-    FirefoxDownloadStats,
-    FIREFOX_STATE_MAP,
-)
+from extractors.browser.firefox.downloads._parsers import FirefoxDownload, parse_downloads
+from extractors.browser.firefox.downloads._schemas import FIREFOX_STATE_MAP
 from tests.fixtures.file_list_discovery import add_to_file_list
 
 
@@ -99,6 +95,13 @@ class TestFirefoxDownloadParsers:
                 place_id INTEGER NOT NULL,
                 anno_attribute_id INTEGER NOT NULL,
                 content TEXT
+            );
+
+            CREATE TABLE moz_historyvisits (
+                id INTEGER PRIMARY KEY,
+                from_visit INTEGER,
+                place_id INTEGER,
+                visit_type INTEGER
             );
         """)
 
@@ -214,23 +217,14 @@ class TestFirefoxDownloadParsers:
         assert downloads == []
 
     def test_parse_downloads_missing_tables(self, tmp_path):
-        """Test parse_downloads handles missing tables."""
+        """A file without the tables of the downloads is no empty one (#233)."""
         db_path = tmp_path / "invalid.sqlite"
         conn = sqlite3.connect(db_path)
         conn.execute("CREATE TABLE other (id INTEGER)")
         conn.close()
 
-        downloads = list(parse_downloads(db_path))
-        assert downloads == []
-
-    def test_get_download_stats_legacy(self, legacy_downloads_db):
-        """Test get_download_stats with legacy table."""
-        stats = get_download_stats(legacy_downloads_db)
-
-        assert isinstance(stats, FirefoxDownloadStats)
-        assert stats.download_count == 2
-        assert stats.complete_count == 1
-        assert stats.failed_count == 0  # Cancelled is state 3, not 2
+        with pytest.raises(PartNotRead, match="moz_annos"):
+            list(parse_downloads(db_path))
 
     def test_firefox_state_map(self):
         """Test FIREFOX_STATE_MAP has expected mappings."""
@@ -355,7 +349,7 @@ class TestFirefoxDownloadEnhancedMetadata:
         assert blocked.state == "dirty"  # State 8 = blocked_dirty
 
     def test_no_referrer_when_no_historyvisits(self, tmp_path):
-        """Test referrer is None when moz_historyvisits table doesn't exist."""
+        """Without moz_historyvisits the download stays, and its referrer is reported (#233)."""
         db_path = tmp_path / "no_visits.sqlite"
         conn = sqlite3.connect(db_path)
 
@@ -374,9 +368,13 @@ class TestFirefoxDownloadEnhancedMetadata:
         conn.commit()
         conn.close()
 
-        downloads = list(parse_downloads(db_path))
+        unread = UnreadParts("Firefox Downloads", "places.sqlite", db_path)
+        downloads = list(parse_downloads(db_path, unread=unread))
         assert len(downloads) == 1
         assert downloads[0].referrer is None
+        assert unread.reasons == [
+            "referrers of the downloads not read: the file has no table moz_historyvisits"
+        ]
 
     def test_dataclass_has_new_fields(self):
         """Test FirefoxDownload dataclass has deleted and danger_type fields."""
@@ -568,7 +566,8 @@ class TestFirefoxDownloadsExtractor:
                 "run123",
                 1,
                 mock_conn,
-                callbacks
+                callbacks,
+                unread=UnreadParts("Firefox Downloads", "/test/places.sqlite", db_path),
             )
 
         assert result["total"] == 1

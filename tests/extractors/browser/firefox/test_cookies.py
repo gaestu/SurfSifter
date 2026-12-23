@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from extractors._shared.unread_parts import PartNotRead
 from extractors.browser.firefox.cookies import FirefoxCookiesExtractor
 from extractors.browser.firefox._parsers import (
     parse_cookies,
@@ -159,14 +160,14 @@ class TestFirefoxCookieParsers:
         assert cookies == []
 
     def test_parse_cookies_missing_table(self, tmp_path):
-        """Test parse_cookies handles missing table."""
+        """A file without the table is not one without cookies (#233)."""
         db_path = tmp_path / "invalid.sqlite"
         conn = sqlite3.connect(db_path)
         conn.execute("CREATE TABLE other (id INTEGER)")
         conn.close()
 
-        cookies = list(parse_cookies(db_path))
-        assert cookies == []
+        with pytest.raises(PartNotRead, match="no table moz_cookies"):
+            list(parse_cookies(db_path))
 
     def test_get_cookie_stats(self, cookies_db):
         """Test get_cookie_stats returns correct counts."""

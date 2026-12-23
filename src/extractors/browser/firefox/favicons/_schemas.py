@@ -55,7 +55,7 @@ KNOWN_MOZ_ICONS_COLUMNS: Set[str] = {
     "icon_url",
     "fixed_icon_url_hash",  # Numeric hash for deduplication, NOT a URL
     "width",
-    "root",  # 1 = touch icon (apple-touch-icon), 0 = standard favicon
+    "root",  # 1 = /favicon.ico of the site, used for all its pages; 0 = others
     "color",  # Theme color (rarely populated)
     "expire_ms",  # Expiration timestamp in milliseconds
     "data",  # Icon binary data (BLOB)
@@ -96,21 +96,17 @@ KNOWN_MOZ_FAVICONS_COLUMNS: Set[str] = {
 # Icon Type Mappings
 # =============================================================================
 
-# Root flag values in moz_icons
+# Root flag values in moz_icons ("is the icon a root icon, i.e. /favicon.ico",
+# FaviconHelpers.cpp). Firefox does not store whether an icon is a touch icon
 ICON_ROOT_TYPES: Dict[int, str] = {
-    0: "favicon",  # Standard favicon (16x16, 32x32)
-    1: "touch_icon",  # Apple touch icon (larger, typically 180x180)
+    0: "page_icon",  # Named by the pages that use it
+    1: "root_icon",  # /favicon.ico
 }
 
 
 # =============================================================================
 # Utility Functions
 # =============================================================================
-
-def get_icon_type_name(root_value: int) -> str:
-    """Get human-readable icon type name from root flag value."""
-    return ICON_ROOT_TYPES.get(root_value, f"UNKNOWN_{root_value}")
-
 
 def get_known_columns_for_table(table_name: str) -> Set[str]:
     """Get known columns for a specific table."""

@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 import pytest
 
 from core.database import get_extractor_statistics_by_name
+from core.database.helpers.tags import insert_tag, insert_tag_association
 from core.logging import OneLineFormatter
 from core.statistics_collector import StatisticsCollector
 
@@ -202,6 +203,24 @@ class NotReadRun:
         assert self.processing_log == []
         assert self.inventory == {path: ("ok", None) for path in source_paths}
         assert self.statuses == ("success", "success")
+
+
+def assert_tags_stay(run: NotReadRun, kind: str, table: str, earlier: str) -> None:
+    """Tag every row of ``table`` (``kind`` is its name in the tags), give
+    the rows the values an earlier version stored (``earlier``, the SET part
+    of an UPDATE), ingest again: no tag is lost."""
+    tag_id = insert_tag(run.evidence_db, run.case_context.evidence_id, "Relevant")
+    row_ids = [row_id for row_id, in run.rows(f"SELECT rowid FROM {table}")]
+    assert row_ids
+    for row_id in row_ids:
+        insert_tag_association(run.evidence_db, tag_id, run.case_context.evidence_id, kind, row_id)
+    run.evidence_db.execute(f"UPDATE {table} SET {earlier}")
+    run.evidence_db.commit()
+
+    run.ingest()
+
+    assert run.result.tags_lost == []
+    assert run.result.tags_carried == len(row_ids)
 
 
 @pytest.fixture

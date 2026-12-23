@@ -5,7 +5,7 @@ Modular parsers for Firefox permissions.sqlite and content-prefs.sqlite files.
 These parsers are used by the extractor during ingestion phase.
 
 Features:
-- permissions.sqlite moz_perms table parsing
+- permissions.sqlite moz_perms table parsing (moz_hosts before Firefox 42)
 - content-prefs.sqlite parsing (groups/settings/prefs)
 - Schema warning support for unknown tables/columns
 - Unknown permission type tracking
@@ -13,14 +13,28 @@ Features:
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, TYPE_CHECKING
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from extractors._shared.sqlite_helpers import open_copy_readonly
 from core.database import UNUSABLE_END_NOTE
-from core.logging import get_logger
+from extractors._shared.extraction_warnings import warn_unknown_schema
 from extractors._shared.timestamps import unix_milliseconds_to_iso, unix_to_iso
+from extractors._shared.unread_parts import (
+    PartNotRead,
+    TextLimit,
+    UnreadParts,
+    column_list,
+    has_table,
+    id_key,
+    open_copy,
+    read_all,
+    read_rows,
+    require_tables,
+    table_columns,
+    value_not_read,
+)
 
 from ._schemas import (
     KNOWN_PERMISSIONS_TABLES,
@@ -34,7 +48,6 @@ from ._schemas import (
     FIREFOX_PERMISSION_VALUES,
     FIREFOX_PERMISSION_TYPE_MAP,
     CONTENT_PREF_TYPE_MAP,
-    EXPIRE_TYPE_MAP,
     get_permission_value_name,
     normalize_permission_type,
     get_expire_type_name,
@@ -44,26 +57,52 @@ from ._schemas import (
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
-LOGGER = get_logger("extractors.browser.firefox.permissions._parsers")
+
+def _record(file_entry: Dict[str, Any], file_path: Path, run_id: str, discovered_by: str) -> Dict[str, Any]:
+    """The values every record of a file has."""
+    return {
+        "browser": file_entry.get("browser", "firefox"),
+        "profile": file_entry.get("profile", "default"),
+        "run_id": run_id,
+        "source_path": file_entry.get("logical_path", str(file_path)),
+        "discovered_by": discovered_by,
+        "partition_index": file_entry.get("partition_index"),
+        "fs_type": file_entry.get("fs_type"),
+        "logical_path": file_entry.get("logical_path", ""),
+        "forensic_path": file_entry.get("forensic_path"),
+    }
 
 
-def _time_or_none(value: Any, to_iso: Callable[[Any], Optional[str]]) -> Optional[str]:
-    """
-    A stored time as ISO 8601, None where there is none.
+def _track_values(
+    warning_collector: Optional["ExtractionWarningCollector"],
+    source_file: str,
+    artifact_type: str,
+    known: Dict[Any, str],
+    found: Set[Any],
+    value_name: str,
+) -> None:
+    if warning_collector is None:
+        return
+    from extractors._shared.extraction_warnings import track_unknown_values
 
-    0 is Firefox's "no time". A value of a damaged file that is no number,
-    negative or out of range is no time either; its row is kept.
-    """
-    if not isinstance(value, (int, float)):
-        if value is not None:
-            LOGGER.debug("A time is %s, not a number", type(value).__name__)
-        return None
-    return to_iso(value)
+    track_unknown_values(
+        warning_collector=warning_collector,
+        known_mapping=known,
+        found_values=found - {None},
+        value_name=value_name,
+        source_file=source_file,
+        artifact_type=artifact_type,
+    )
 
 
 # =============================================================================
 # permissions.sqlite Parsing
 # =============================================================================
+
+# expireType and expireTime came with version 2 of the database and
+# modificationTime with version 4 (PermissionManager.cpp)
+_PERMISSION_NUMBERS = ("permission", "expireType", "expireTime", "modificationTime")
+
 
 def parse_permissions_file(
     file_path: Path,
@@ -72,7 +111,8 @@ def parse_permissions_file(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
-    on_error: Optional[Callable[[str, str], Any]] = None,
+    unread: Optional[UnreadParts] = None,
+    callbacks: Any = None,
 ) -> List[Dict[str, Any]]:
     """
     Parse Firefox permissions.sqlite and return permission records.
@@ -83,181 +123,90 @@ def parse_permissions_file(
         run_id: Current extraction run ID
         discovered_by: Extractor identification string
         warning_collector: Optional collector for schema warnings
-        on_error: Optional ``callbacks.on_error``; told when the file cannot
-            be opened or read to the end (the records read so far are returned)
+        unread: Takes what of the file could not be read (#233); the records
+            read are returned. Without it that raises ``PartNotRead``.
+        callbacks: Of the run; its log says when the copy was read with an
+            open transaction rolled back
 
     Returns:
         List of permission record dicts ready for database insertion
     """
-    if not file_path.exists():
-        LOGGER.warning("Permissions file not found: %s", file_path)
-        return []
-
-    browser = file_entry.get("browser", "firefox")
-    profile = file_entry.get("profile", "default")
     source_file = file_entry.get("logical_path", str(file_path))
-
-    try:
-        conn = open_copy_readonly(file_path)
-        conn.row_factory = sqlite3.Row
-    except Exception as e:
-        LOGGER.error("Failed to open permissions.sqlite: %s", e)
-        if warning_collector:
-            warning_collector.add_file_corrupt(
-                filename=str(file_path),
-                error=str(e),
-                artifact_type="permissions",
-            )
-        if on_error:
-            on_error(f"Could not open {source_file}", str(e))
-        return []
-
-    records = []
-    found_permission_values: Set[int] = set()
+    common = _record(file_entry, file_path, run_id, discovered_by)
+    found_permission_values: Set[Any] = set()
     found_permission_types: Set[str] = set()
 
-    try:
-        cursor = conn.cursor()
+    def record(row: Dict[str, Any]) -> Dict[str, Any]:
+        for name in ("origin", "type"):
+            if row[name] is None:
+                raise TypeError(f"{name} is NULL")
+        found_permission_types.add(row["type"])
+        found_permission_values.add(row["permission"])
+        # Milliseconds, unlike most times of Firefox (#256)
+        expires_at_utc = unix_milliseconds_to_iso(row["expiretime"])
+        has_end = row["expiretime"] != 0 and row["expiretime_type"] != "null"
+        return {
+            **common,
+            "origin": row["origin"],
+            "permission_type": normalize_permission_type(row["type"]),
+            "permission_value": get_permission_value_name(row["permission"]),
+            "raw_type": row["type"],
+            "raw_value": row["permission"],
+            "granted_at_utc": unix_milliseconds_to_iso(row["modificationtime"]),
+            "expires_at_utc": expires_at_utc,
+            "expires_type": get_expire_type_name(row["expiretype"]),
+            "notes": UNUSABLE_END_NOTE if has_end and not expires_at_utc else None,
+        }
 
-        # Schema discovery: detect unknown tables
-        if warning_collector:
-            from extractors._shared.extraction_warnings import discover_unknown_tables
-            unknown_tables = discover_unknown_tables(
-                conn, KNOWN_PERMISSIONS_TABLES, PERMISSIONS_TABLE_PATTERNS
+    def rows() -> Iterator[Dict[str, Any]]:
+        with open_copy(file_path, callbacks) as conn:
+            # Firefox < 42 has moz_hosts. Later versions keep it beside
+            # moz_perms as a backup from before the change
+            table = "moz_perms" if has_table(conn, "moz_perms") else "moz_hosts"
+            if table == "moz_hosts" and not has_table(conn, "moz_hosts"):
+                raise PartNotRead("the file has no table moz_perms and no table moz_hosts")
+            warn_unknown_schema(
+                warning_collector, conn, source_file, "permissions",
+                known_tables=KNOWN_PERMISSIONS_TABLES, patterns=PERMISSIONS_TABLE_PATTERNS,
+                known_columns={table: KNOWN_MOZ_PERMS_COLUMNS},
             )
-            for table_info in unknown_tables:
-                warning_collector.add_unknown_table(
-                    table_name=table_info["name"],
-                    columns=table_info["columns"],
-                    source_file=source_file,
-                    artifact_type="permissions",
-                )
-
-        # Check if moz_perms table exists
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='moz_perms'")
-        if not cursor.fetchone():
-            LOGGER.info("No moz_perms table found in %s", file_path)
-            return []
-
-        # Detect schema version via column inspection
-        cursor.execute("PRAGMA table_info(moz_perms)")
-        columns = {row[1] for row in cursor.fetchall()}
-
-        has_origin = "origin" in columns
-        has_host = "host" in columns
-        has_modification_time = "modificationTime" in columns
-
-        # Schema discovery: detect unknown columns
-        if warning_collector:
-            unknown_columns = columns - KNOWN_MOZ_PERMS_COLUMNS
-            for col in unknown_columns:
-                warning_collector.add_unknown_column(
-                    table_name="moz_perms",
-                    column_name=col,
-                    column_type="unknown",
-                    source_file=source_file,
-                    artifact_type="permissions",
-                )
-
-        # Query permissions
-        cursor.execute("SELECT * FROM moz_perms")
-
-        for row in cursor:
-            # Handle origin/host (modern vs legacy schema)
-            if has_origin:
-                origin = row["origin"] or ""
-            elif has_host:
-                origin = row["host"] or ""
-            else:
-                origin = ""
-
-            # Permission type
-            perm_type = row["type"] if "type" in columns else "unknown"
-            found_permission_types.add(perm_type)
-
-            # Permission value
-            perm_value = row["permission"] if "permission" in columns else 0
-            found_permission_values.add(perm_value)
-
-            permission_value_str = get_permission_value_name(perm_value)
-            normalized_type = normalize_permission_type(perm_type)
-
-            # Expiration
-            expire_type = row["expireType"] if "expireType" in columns else 0
-            expire_time = row["expireTime"] if "expireTime" in columns else 0
-
-            # Milliseconds, unlike most times of Firefox (#256)
-            expires_at_utc = _time_or_none(expire_time, unix_milliseconds_to_iso)
-
-            # Modification time
-            granted_at_utc = None
-            if has_modification_time:
-                granted_at_utc = _time_or_none(row["modificationTime"], unix_milliseconds_to_iso)
-
-            record = {
-                "browser": browser,
-                "profile": profile,
-                "origin": origin,
-                "permission_type": normalized_type,
-                "permission_value": permission_value_str,
-                "raw_type": perm_type,
-                "raw_value": perm_value,
-                "granted_at_utc": granted_at_utc,
-                "expires_at_utc": expires_at_utc,
-                "expires_type": get_expire_type_name(expire_type),
-                "notes": UNUSABLE_END_NOTE if expire_time not in (None, 0) and not expires_at_utc else None,
-                "run_id": run_id,
-                "source_path": source_file,
-                "discovered_by": discovered_by,
-                "partition_index": file_entry.get("partition_index"),
-                "fs_type": file_entry.get("fs_type"),
-                "logical_path": file_entry.get("logical_path", ""),
-                "forensic_path": file_entry.get("forensic_path"),
-            }
-            records.append(record)
-
-        # Track unknown permission values
-        if warning_collector:
-            from extractors._shared.extraction_warnings import track_unknown_values
-            track_unknown_values(
-                warning_collector=warning_collector,
-                known_mapping=FIREFOX_PERMISSION_VALUES,
-                found_values=found_permission_values,
-                value_name="permission_value",
-                source_file=source_file,
-                artifact_type="permissions",
+            columns = table_columns(conn, table)
+            if columns.isdisjoint(("origin", "host")):
+                raise PartNotRead(f"the table {table} has no column origin")
+            # A permission from before the column has no end
+            expire_type = "expireType" if "expiretype" in columns else "0 AS expireType"
+            others = column_list(
+                columns, [name for name in ("origin", *_PERMISSION_NUMBERS) if name != "expireType"],
+                older={"origin": ("host",)},
             )
-            track_unknown_values(
-                warning_collector=warning_collector,
-                known_mapping=FIREFOX_PERMISSION_TYPE_MAP,
-                found_values=found_permission_types,
-                value_name="permission_type",
-                source_file=source_file,
-                artifact_type="permissions",
+            end_type = "typeof(expireTime)" if "expiretime" in columns else "'null'"
+            yield from read_rows(
+                conn,
+                f"SELECT type, {expire_type}, {others}, {end_type} AS expiretime_type FROM {table}",
+                table,
+                record,
+                texts=("origin", "type"),
+                side_numbers=[name.lower() for name in _PERMISSION_NUMBERS],
+                limit=TextLimit.of(conn), unread=unread, part="permissions",
             )
 
-    except Exception as e:
-        LOGGER.error("Error parsing permissions.sqlite: %s", e, exc_info=True)
-        if warning_collector:
-            warning_collector.add_file_corrupt(
-                filename=str(file_path),
-                error=str(e),
-                artifact_type="permissions",
-            )
-        if on_error:
-            on_error(f"Could not read {source_file} to the end", str(e))
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-
+    records = read_all(rows(), "permissions", unread)
+    for known, found, name in (
+        (FIREFOX_PERMISSION_VALUES, found_permission_values, "permission_value"),
+        (FIREFOX_PERMISSION_TYPE_MAP, found_permission_types, "permission_type"),
+    ):
+        _track_values(warning_collector, source_file, "permissions", known, found, name)
     return records
 
 
 # =============================================================================
 # content-prefs.sqlite Parsing
 # =============================================================================
+
+# The parts of the file beside the settings
+_SITES = "sites of the site settings"
+_SETTING_NAMES = "names of the site settings"
+
 
 def parse_content_prefs_file(
     file_path: Path,
@@ -266,7 +215,8 @@ def parse_content_prefs_file(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
-    on_error: Optional[Callable[[str, str], Any]] = None,
+    unread: Optional[UnreadParts] = None,
+    callbacks: Any = None,
 ) -> List[Dict[str, Any]]:
     """
     Parse Firefox content-prefs.sqlite and return preference records.
@@ -277,6 +227,8 @@ def parse_content_prefs_file(
     - permissions.default.* (default permission states)
 
     These are stored as permission records with appropriate type normalization.
+    The names of the sites and of the settings have tables of their own and
+    are read independently of the settings.
 
     Args:
         file_path: Path to extracted content-prefs.sqlite file
@@ -284,140 +236,94 @@ def parse_content_prefs_file(
         run_id: Current extraction run ID
         discovered_by: Extractor identification string
         warning_collector: Optional collector for schema warnings
-        on_error: Optional ``callbacks.on_error``; told when the file cannot
-            be opened or read to the end (the records read so far are returned)
+        unread: Takes what of the file could not be read (#233); the records
+            read are returned. Without it that raises ``PartNotRead``.
+        callbacks: Of the run; its log says when the copy was read with an
+            open transaction rolled back
 
     Returns:
         List of permission record dicts ready for database insertion
     """
-    if not file_path.exists():
-        LOGGER.warning("Content-prefs file not found: %s", file_path)
-        return []
-
-    browser = file_entry.get("browser", "firefox")
-    profile = file_entry.get("profile", "default")
     source_file = file_entry.get("logical_path", str(file_path))
-
-    try:
-        conn = open_copy_readonly(file_path)
-        conn.row_factory = sqlite3.Row
-    except Exception as e:
-        LOGGER.error("Failed to open content-prefs.sqlite: %s", e)
-        if warning_collector:
-            warning_collector.add_file_corrupt(
-                filename=str(file_path),
-                error=str(e),
-                artifact_type="content_prefs",
-            )
-        if on_error:
-            on_error(f"Could not open {source_file}", str(e))
-        return []
-
-    records = []
+    common = _record(file_entry, file_path, run_id, discovered_by)
     found_setting_names: Set[str] = set()
 
-    try:
-        cursor = conn.cursor()
-
-        # Schema discovery: detect unknown tables
-        if warning_collector:
-            from extractors._shared.extraction_warnings import discover_unknown_tables
-            unknown_tables = discover_unknown_tables(
-                conn, KNOWN_CONTENT_PREFS_TABLES, CONTENT_PREFS_TABLE_PATTERNS
+    def rows() -> Iterator[Dict[str, Any]]:
+        with open_copy(file_path, callbacks) as conn:
+            warn_unknown_schema(
+                warning_collector, conn, source_file, "content_prefs",
+                known_tables=KNOWN_CONTENT_PREFS_TABLES, patterns=CONTENT_PREFS_TABLE_PATTERNS,
+                known_columns={"groups": KNOWN_GROUPS_COLUMNS, "settings": KNOWN_SETTINGS_COLUMNS, "prefs": KNOWN_PREFS_COLUMNS},
             )
-            for table_info in unknown_tables:
-                warning_collector.add_unknown_table(
-                    table_name=table_info["name"],
-                    columns=table_info["columns"],
-                    source_file=source_file,
-                    artifact_type="content_prefs",
-                )
+            require_tables(conn, "prefs")
+            sites = _names_by_id(conn, "groups", _SITES, unread)
+            names = _names_by_id(conn, "settings", _SETTING_NAMES, unread)
 
-        # Check if prefs table exists
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='prefs'")
-        if not cursor.fetchone():
-            LOGGER.info("No prefs table found in %s", file_path)
-            return []
+            limit = TextLimit.of(conn)
 
-        # Query with joins to get origin and setting name
-        query = """
-            SELECT
-                g.name AS origin,
-                s.name AS setting_name,
-                p.value AS setting_value,
-                p.timestamp AS timestamp
-            FROM prefs p
-            LEFT JOIN groups g ON p.groupID = g.id
-            LEFT JOIN settings s ON p.settingID = s.id
-        """
+            def name_of(found: Dict[str, str], row_id: Any, table: str, part: str) -> str:
+                """The name of a site or a setting; "" when it is not known. A
+                table that was not read is reported as a part of the file."""
+                key = id_key(row_id)
+                if key not in found and not (unread is not None and unread.has(part)):
+                    value_not_read(ValueError(f"{table} has no row for a site setting"), "site settings", unread)
+                name = found.get(key, "")
+                limit.take(name)
+                return name
 
-        cursor.execute(query)
+            def record(row: Dict[str, Any]) -> Dict[str, Any]:
+                # A setting without a group is one for all sites
+                origin = "" if row["groupid"] is None else name_of(sites, row["groupid"], "groups", _SITES)
+                setting_name = name_of(names, row["settingid"], "settings", _SETTING_NAMES) or "unknown"
+                found_setting_names.add(setting_name)
+                value = row["value"]
+                if isinstance(value, float) and not math.isfinite(value):
+                    value_not_read(ValueError(f"value is {value}, no number"), "site settings", unread)
+                    value = None
+                return {
+                    **common,
+                    "origin": origin,
+                    "permission_type": normalize_content_pref_type(setting_name),
+                    "permission_value": _normalize_content_pref_value(setting_name, value),
+                    "raw_type": setting_name,
+                    "raw_value": value,
+                    # Seconds, with a fraction (#256)
+                    "granted_at_utc": unix_to_iso(row["timestamp"]),
+                    "expires_at_utc": None,  # content-prefs don't expire
+                    "expires_type": "permanent",
+                }
 
-        for row in cursor:
-            origin = row["origin"] or ""
-            setting_name = row["setting_name"] or "unknown"
-            setting_value = row["setting_value"]
-            timestamp = row["timestamp"]
-
-            found_setting_names.add(setting_name)
-
-            # Map content-prefs to permission types
-            permission_type = normalize_content_pref_type(setting_name)
-            permission_value = _normalize_content_pref_value(setting_name, setting_value)
-
-            # Seconds, with a fraction (#256)
-            granted_at_utc = _time_or_none(timestamp, unix_to_iso)
-
-            record = {
-                "browser": browser,
-                "profile": profile,
-                "origin": origin,
-                "permission_type": permission_type,
-                "permission_value": permission_value,
-                "raw_type": setting_name,
-                "raw_value": setting_value,
-                "granted_at_utc": granted_at_utc,
-                "expires_at_utc": None,  # content-prefs don't expire
-                "expires_type": "permanent",
-                "run_id": run_id,
-                "source_path": source_file,
-                "discovered_by": discovered_by,
-                "partition_index": file_entry.get("partition_index"),
-                "fs_type": file_entry.get("fs_type"),
-                "logical_path": file_entry.get("logical_path", ""),
-                "forensic_path": file_entry.get("forensic_path"),
-            }
-            records.append(record)
-
-        # Track unknown setting names
-        if warning_collector:
-            from extractors._shared.extraction_warnings import track_unknown_values
-            track_unknown_values(
-                warning_collector=warning_collector,
-                known_mapping=CONTENT_PREF_TYPE_MAP,
-                found_values=found_setting_names,
-                value_name="content_pref_setting",
-                source_file=source_file,
-                artifact_type="content_prefs",
+            timestamp = column_list(table_columns(conn, "prefs"), ("timestamp",))
+            yield from read_rows(
+                conn,
+                f"SELECT groupID, settingID, value, {timestamp} FROM prefs",
+                "prefs",
+                record,
+                side_values=("value",), side_numbers=("timestamp",),
+                unread=unread, part="site settings",
             )
 
-    except Exception as e:
-        LOGGER.error("Error parsing content-prefs.sqlite: %s", e, exc_info=True)
-        if warning_collector:
-            warning_collector.add_file_corrupt(
-                filename=str(file_path),
-                error=str(e),
-                artifact_type="content_prefs",
-            )
-        if on_error:
-            on_error(f"Could not read {source_file} to the end", str(e))
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-
+    records = read_all(rows(), "site settings", unread)
+    _track_values(
+        warning_collector, source_file, "content_prefs",
+        CONTENT_PREF_TYPE_MAP, found_setting_names, "content_pref_setting",
+    )
     return records
+
+
+def _names_by_id(
+    conn: sqlite3.Connection, table: str, part: str, unread: Optional[UnreadParts]
+) -> Dict[str, str]:
+    """Id -> name of ``groups`` or ``settings``."""
+    def rows() -> Iterator[Tuple[str, str]]:
+        require_tables(conn, table)
+        yield from read_rows(
+            conn, f'SELECT id, name FROM "{table}"', table,
+            lambda row: (id_key(row["id"]), row["name"] or ""),
+            side_texts=("name",), limit=TextLimit.of(conn), unread=unread, part=part,
+        )
+
+    return dict(read_all(rows(), part, unread))
 
 
 def _normalize_content_pref_value(setting_name: str, value: Any) -> str:
@@ -439,7 +345,7 @@ def _normalize_content_pref_value(setting_name: str, value: Any) -> str:
         try:
             zoom_pct = float(value) * 100
             return f"{zoom_pct:.0f}%"
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             return str(value)
 
     # Boolean-like integer values

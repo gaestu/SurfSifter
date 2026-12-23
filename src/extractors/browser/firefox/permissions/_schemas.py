@@ -6,7 +6,7 @@ for Firefox permissions.sqlite and content-prefs.sqlite databases.
 Used by extractors to detect unknown schema elements via extraction warnings.
 
 Schema Sources:
-- permissions.sqlite: moz_perms table (Firefox 11+ uses 'origin', legacy uses 'host')
+- permissions.sqlite: moz_perms table (Firefox 42+, 'origin'), moz_hosts before ('host')
 - content-prefs.sqlite: groups, settings, prefs tables
 
 Times (#256), as the source of Firefox writes them:
@@ -25,7 +25,7 @@ References:
 
 from __future__ import annotations
 
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set
 
 
 # =============================================================================
@@ -35,7 +35,10 @@ from typing import Dict, List, Set
 # Known tables in permissions.sqlite
 KNOWN_PERMISSIONS_TABLES: Set[str] = {
     "moz_perms",           # Main permissions table
-    "moz_hosts",           # Legacy (Firefox < 11)
+    "moz_hosts",           # Firefox < 42; later a backup from before the change
+    "moz_hosts_is_backup",  # Marks moz_hosts as this backup
+    "moz_perms_v6",        # Backup of a moz_perms that was made again
+    "moz_origin_interactions",  # Last interaction with a site, to expire permissions
     "sqlite_sequence",     # SQLite internal
 }
 
@@ -47,16 +50,18 @@ PERMISSIONS_TABLE_PATTERNS: List[str] = [
 ]
 
 # Known columns in moz_perms table
-# Modern schema (Firefox 11+)
+# Modern schema (Firefox 42+)
 KNOWN_MOZ_PERMS_COLUMNS: Set[str] = {
     "id",
     "origin",              # Modern: full origin URL
     "host",                # Legacy: hostname only
     "type",                # Permission type string
     "permission",          # Permission value (1=allow, 2=block, etc.)
-    "expireType",          # 0=permanent, 1=expiring, 2=session
+    "expireType",          # See EXPIRE_TYPE_MAP
     "expireTime",          # Milliseconds since 1970, 0 = none
     "modificationTime",    # Milliseconds since 1970, when the permission was set
+    "appId",               # moz_hosts only
+    "isInBrowserElement",  # moz_hosts only
 }
 
 
@@ -90,14 +95,16 @@ KNOWN_PREFS_COLUMNS: Set[str] = {"id", "groupID", "settingID", "value", "timesta
 # =============================================================================
 
 # Permission values from Firefox source
-# Source: nsIPermissionManager.idl
+# Source: nsIPermissionManager.idl, nsICookiePermission.idl (8) and
+# nsIHttpsOnlyModePermission.idl (9 and 10)
 FIREFOX_PERMISSION_VALUES: Dict[int, str] = {
     0: "unknown",          # UNKNOWN_ACTION
     1: "allow",            # ALLOW_ACTION
     2: "block",            # DENY_ACTION
     3: "prompt",           # PROMPT_ACTION (deprecated in most permission types)
-    8: "prompt",           # Alternative prompt value (some permission types)
-    9: "allow_session",    # SESSION_ALLOW (cookies)
+    8: "allow_session",    # ACCESS_SESSION (cookie)
+    9: "allow_session",    # LOAD_INSECURE_ALLOW_SESSION (https-only-load-insecure)
+    10: "allow",           # LOAD_INSECURE_ALLOW (https-only-load-insecure)
 }
 
 
@@ -211,9 +218,10 @@ CONTENT_PREF_TYPE_MAP: Dict[str, str] = {
 
 EXPIRE_TYPE_MAP: Dict[int, str] = {
     0: "permanent",        # EXPIRE_NEVER
-    1: "expiring",         # EXPIRE_TIME - expires at expireTime
-    2: "session",          # EXPIRE_SESSION - expires when browser closes
+    1: "session",          # EXPIRE_SESSION - expires when browser closes
+    2: "expiring",         # EXPIRE_TIME - expires at expireTime
     3: "policy",           # EXPIRE_POLICY - set by enterprise policy
+    4: "session_tab",      # EXPIRE_SESSION_TAB - expires with the tab
 }
 
 
@@ -221,8 +229,10 @@ EXPIRE_TYPE_MAP: Dict[int, str] = {
 # Helper Functions
 # =============================================================================
 
-def get_permission_value_name(value: int) -> str:
-    """Get human-readable name for permission value."""
+def get_permission_value_name(value: Optional[int]) -> str:
+    """Get human-readable name for permission value (None: not readable)."""
+    if value is None:
+        return "unknown"
     return FIREFOX_PERMISSION_VALUES.get(value, f"unknown_{value}")
 
 
@@ -231,9 +241,11 @@ def normalize_permission_type(raw_type: str) -> str:
     return FIREFOX_PERMISSION_TYPE_MAP.get(raw_type, raw_type)
 
 
-def get_expire_type_name(expire_type: int) -> str:
-    """Get human-readable name for expire type."""
-    return EXPIRE_TYPE_MAP.get(expire_type, "permanent")
+def get_expire_type_name(expire_type: Optional[int]) -> str:
+    """Get human-readable name for expire type (None: not readable)."""
+    if expire_type is None:
+        return "unknown"
+    return EXPIRE_TYPE_MAP.get(expire_type, f"unknown_{expire_type}")
 
 
 def normalize_content_pref_type(setting_name: str) -> str:

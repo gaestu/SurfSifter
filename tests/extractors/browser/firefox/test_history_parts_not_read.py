@@ -316,7 +316,7 @@ def test_one_file_of_which_nothing_can_be_read_among_two(run, damage, note: str)
 def test_a_file_that_cannot_be_opened(run, monkeypatch) -> None:
     from extractors._shared import unread_parts
 
-    def refuse(path):
+    def refuse(path, **_options):
         raise sqlite3.OperationalError("unable to open database file")
 
     _places(run.copy)

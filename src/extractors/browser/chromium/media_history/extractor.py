@@ -47,7 +47,6 @@ from .._patterns import (
 from extractors._shared.file_unit import file_unit
 from extractors._shared.unread_parts import UnreadParts
 from .._parsers import (
-    domain_and_scheme,
     extract_profile_from_path,
     detect_browser_from_path,
 )
@@ -99,6 +98,7 @@ from core.database import (
 )
 from core.statistics_collector import StatisticsCollector
 from ...._shared.run_id import run_id_for
+from ...._shared.urls import domain_and_scheme
 
 LOGGER = get_logger("extractors.media_history")
 

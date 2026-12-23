@@ -13,11 +13,14 @@ Column Evolution:
 - Firefox 3+: host, name, value, path, expiry, isSecure, isHttpOnly, sameSite
 - Firefox 60+: originAttributes (container tabs, private browsing, FPI)
 - Firefox 86+: schemeMap (for SameSite cookie fixes)
+- Later: isPartitionedAttributeSet (CHIPS), updateTime
+- Version 16 of the database: expiry in milliseconds, seconds before
 
 SameSite Values:
 - 0 = None (cross-site allowed)
 - 1 = Lax (cross-site on navigation)
 - 2 = Strict (same-site only)
+- 256 = unset (the site gave no SameSite attribute)
 
 originAttributes Format:
 - Caret-prefixed query string: ^userContextId=1&privateBrowsingId=0
@@ -71,9 +74,10 @@ KNOWN_MOZ_COOKIES_COLUMNS: Set[str] = {
     "path",
 
     # Timestamps
-    "expiry",           # Unix timestamp (seconds)
+    "expiry",           # Unix timestamp (seconds; milliseconds since version 16)
     "creationTime",     # PRTime (microseconds since 1970)
     "lastAccessed",     # PRTime (microseconds since 1970)
+    "updateTime",       # PRTime (microseconds since 1970)
 
     # Security flags
     "isSecure",
@@ -89,6 +93,9 @@ KNOWN_MOZ_COOKIES_COLUMNS: Set[str] = {
     # Firefox 86+ (SameSite scheme handling)
     "schemeMap",
 
+    # Partitioned attribute (CHIPS)
+    "isPartitionedAttributeSet",
+
     # Firefox 91+ raw SameSite value (for forensic preservation)
     "rawSameSite",
 
@@ -96,32 +103,6 @@ KNOWN_MOZ_COOKIES_COLUMNS: Set[str] = {
     "baseDomain",       # Alternative to host in older versions
     "appId",            # App ID for Firefox OS (deprecated)
 }
-
-
-# =============================================================================
-# SameSite Value Mapping
-# =============================================================================
-
-# Maps Firefox sameSite integer to human-readable value
-# Source: https://searchfox.org/mozilla-central/source/netwerk/cookie/nsICookie.idl
-SAMESITE_VALUES: Dict[int, str] = {
-    0: "None",      # SAMESITE_NONE - Cross-site allowed
-    1: "Lax",       # SAMESITE_LAX - Cross-site on navigation
-    2: "Strict",    # SAMESITE_STRICT - Same-site only
-}
-
-
-def get_samesite_label(value: int) -> str:
-    """
-    Convert sameSite integer to human-readable label.
-
-    Args:
-        value: Integer sameSite value from moz_cookies
-
-    Returns:
-        Label string, or "unknown_{value}" for unknown values
-    """
-    return SAMESITE_VALUES.get(value, f"unknown_{value}")
 
 
 # =============================================================================

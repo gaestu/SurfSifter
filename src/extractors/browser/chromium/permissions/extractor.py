@@ -54,7 +54,7 @@ from extractors._shared.log_text import EVIDENCE_TEXT_LIMIT
 from extractors._shared.timestamps import webkit_to_iso
 from extractors._shared.unread_json import JsonEntry, json_type, load_json_object, object_at, part_at, read_entries
 from extractors._shared.unread_parts import UnreadParts
-from .._parsers import detect_browser_from_path, domain_and_scheme, extract_profile_from_path
+from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     EmbeddedRootPathIndex,
@@ -77,6 +77,7 @@ from core.database import (
 )
 from core.database.helpers.sql_utils import bindable_record
 from ...._shared.run_id import run_id_for
+from ...._shared.urls import domain_and_scheme
 
 LOGGER = get_logger("extractors.browser.chromium.permissions")
 

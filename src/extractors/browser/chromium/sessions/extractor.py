@@ -87,7 +87,7 @@ from ...._shared.listed_file_read import listed_row, read_listed_file
 from .._patterns import CHROMIUM_BROWSERS, get_artifact_patterns, get_browser_display_name
 from extractors._shared.file_unit import file_unit
 from extractors._shared.unread_parts import PartNotRead, UnreadParts
-from .._parsers import detect_browser_from_path, domain_and_scheme, extract_profile_from_path
+from .._parsers import detect_browser_from_path, extract_profile_from_path
 from .._embedded_discovery import (
     discover_artifacts_with_embedded_roots,
     EmbeddedRootPathIndex,
@@ -105,6 +105,7 @@ from core.database import (
 )
 from ...._shared.path_utils import normalize_evidence_path
 from ...._shared.run_id import run_id_for
+from ...._shared.urls import domain_and_scheme
 
 LOGGER = get_logger("extractors.browser.chromium.sessions")
 

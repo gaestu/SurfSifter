@@ -20,17 +20,21 @@ Source: `src/extractors/browser/firefox/`
 ### FirefoxCookiesExtractor
 - Purpose: Extract cookie records from Firefox-based profiles.
 - Extraction (source): cookies.sqlite via firefox/_patterns ("cookies") with WAL/journal/shm companions; supports file_list discovery and multi-partition.
-- Ingestion (transform + store): parse_cookies handles moz_cookies or legacy cookies table, maps SameSite values, parses originAttributes (container/private/FPI), converts PRTime/Unix times, inserts via insert_cookie_row and insert_browser_inventory.
+- Ingestion (transform + store): parse_cookies handles moz_cookies or legacy cookies table, maps SameSite values, parses originAttributes (container/private/FPI), converts the times, inserts via insert_cookie_row and insert_browser_inventory.
 - Outputs: Copied DBs + manifest.json + extracted_files audit records; browser_inventory entries.
 - Special behavior: Marks cookies as unencrypted (Firefox cookies are plaintext); captures originAttributes fields (user_context_id, private_browsing_id, first_party_domain, partition_key).
+- Times: creation and last access are PRTime (microseconds). The expiry is in seconds, and in milliseconds since version 16 of the database (`user_version`). Up to v0.5.1-beta it was always read as seconds, so the expiry of these cookies is empty; **Ingest Results** corrects it. A time after the year 3000 (some sites use one for "never") is stored empty.
+- SameSite: 0 `None`, 1 `Lax`, 2 `Strict`, 256 `unset` (the site gave no attribute; up to v0.5.1-beta `unknown_256`). Another number is stored as `unknown_N`.
+- Files read in part (see Extraction → What an ingestion does with the earlier rows, "A file that is read in part"): a cookie without a readable name or host is left out and counted. Another value that cannot be read (value, path, attributes, a time, a flag) is stored empty and counted. A file with neither `moz_cookies` nor `cookies` is an error.
 - Notes: No settings; searches all browsers of the family.
 
 ### FirefoxBookmarksExtractor
 - Purpose: Extract bookmarks and bookmark backups.
 - Extraction (source): places.sqlite and bookmarkbackups/*.jsonlz4 via firefox/_patterns; copies WAL/journal/shm for SQLite files and records backup metadata.
-- Ingestion (transform + store): parse_bookmarks builds folder paths from moz_bookmarks/moz_places; parse_bookmark_backup decompresses mozLz4 JSON backups; inserts via insert_bookmark_row and cross-posts URLs to urls.
+- Ingestion (transform + store): parse_bookmarks builds folder paths from moz_bookmarks/moz_places; load_bookmark_backup and bookmarks_of_backup read the mozLz4 JSON backups; inserts via insert_bookmark_row and cross-posts URLs to urls.
 - Outputs: Copied DBs/backup files + manifest.json + extracted_files audit records; urls table entries.
-- Special behavior: Tracks source_type (live vs backup) and backup_date in provenance; skips javascript/data URLs for urls table.
+- Special behavior: Tracks source_type (live vs backup) and backup_date in provenance; skips javascript/data URLs for urls table. A folder path has at most 100 folders; folders that contain each other end there. A backup is read up to 64 MB of decompressed size.
+- Files read in part (see Extraction → What an ingestion does with the earlier rows, "A file that is read in part"): the folders and the bookmarks of `places.sqlite` are read independently; when the folders cannot be read, the bookmarks are stored without a folder path. A bookmark without a readable URL or of an unknown type is left out and counted. A bookmark without a folder is stored without a path and counted; one below a folder that is not in the file keeps the part of the path that is known, and is counted. In a backup, an entry without a URL is left out and counted; a value that cannot be read is stored empty and counted. A backup that cannot be decompressed, is no JSON or holds no bookmark folder is an error.
 - Notes: Requires lz4 module to parse jsonlz4 backups; supports all browsers of the family.
 
 ### FirefoxDownloadsExtractor
@@ -39,6 +43,10 @@ Source: `src/extractors/browser/firefox/`
 - Ingestion (transform + store): parse_downloads reads moz_annos (modern) or moz_downloads (legacy), maps state/danger_type and timestamps, inserts via insert_browser_download_row and insert_browser_inventory, and cross-posts download URLs to urls.
 - Outputs: Copied DBs + manifest.json + extracted_files audit records; browser_inventory entries; urls table entries.
 - Special behavior: Adds notes for deleted downloads and includes referrer/mime_type when available.
+- Annotations: Firefox writes the path (`downloads/destinationFileURI`) and the details (`downloads/metaData`: state, end, size) of a download separately. A download with only one of them is stored: without the path the path is empty, without the details the state is `unknown`.
+- States: 0 `in_progress`, 1 `complete`, 2 `failed`, 3 `cancelled`, 4 `paused`, 5 `queued`, 6 `blocked_parental`, 7 `scanning`, 8 `dirty`; 9 is `blocked_policy` in `moz_downloads` and `blocked_content_analysis` in the annotations. Up to v0.5.1-beta, 5 was shown as `blocked_parental`, 6 as `dirty`, 7 as `blocked_policy` and 9 always as `blocked_content_analysis`; **Ingest Results** corrects them.
+- Not extracted: `downloads.sqlite`, in which Firefox before version 26 kept its downloads. The table `moz_downloads` is read only when it is in `places.sqlite`.
+- Files read in part (see Extraction → What an ingestion does with the earlier rows, "A file that is read in part"): the downloads, their details and their referrers are read independently. A download without a readable URL is left out and counted. When the details of a download cannot be read, it is stored without them and counted. When the name of the path or of the details is missing in `moz_anno_attributes`, the number of annotations without a name is reported, because they may be downloads. A file with neither `moz_downloads` nor the annotation tables is an error.
 - Notes: Downloads are stored in places.sqlite (same file as history).
 
 ### FirefoxCacheExtractor (CacheFirefoxExtractor alias)
@@ -71,26 +79,34 @@ Source: `src/extractors/browser/firefox/`
 - Purpose: Extract form history and saved credentials from Firefox-based profiles.
 - Extraction (source): formhistory.sqlite, logins.json, key4.db/key3.db, and signons.sqlite via firefox/_patterns ("autofill"); files copied to output_dir.
 - Ingestion (transform + store): Parses moz_formhistory and moz_deleted_formhistory, logins.json, and legacy moz_logins in signons.sqlite; converts PRTime/epoch timestamps; inserts via insert_autofill_entries, insert_credentials, and insert_deleted_form_history_entries (the ingestion replaces the extractor's earlier rows).
-- Outputs: Copied files + manifest.json + extracted_files audit records; autofill/credentials/deleted_form_history rows.
+- Outputs: Copied files + manifest.json + extracted_files audit records; autofill/credentials/deleted_form_history rows; browser_inventory entries.
 - Special behavior: Stores encrypted credentials as-is (no decryption); includes NSS key DBs for optional offline decryption.
+- Times: those of `formhistory.sqlite` are PRTime (microseconds), those of `logins.json` and `signons.sqlite` milliseconds. Up to v0.5.1-beta the times of `signons.sqlite` were read as microseconds: they are in January 1970. **Ingest Results** corrects them.
+- Deleted logins: a login that was deleted and may still be on the server of Firefox Sync stays in `logins.json` with its GUID and the time of its last password. It has a row without a site, with `deleted:true` in the notes.
+- Files read in part (see Extraction → What an ingestion does with the earlier rows, "A file that is read in part"): the form history, the deleted form history and the sources of the deleted entries are read independently. An entry without a readable field name is left out and counted; so is an entry of `logins.json` that is no object. Another value that cannot be read is stored empty and counted. A `logins.json` that is no JSON or has no list `logins`, and a `signons.sqlite` without `moz_logins`, are errors. The key files are copied and not read.
 - Notes: Firefox has no autofill profiles/credit cards; supports all browsers of the family.
 
 ### FirefoxPermissionsExtractor
 - Purpose: Extract site permissions and site-specific preferences.
 - Extraction (source): permissions.sqlite and content-prefs.sqlite via firefox/_patterns ("permissions"); files copied to output_dir.
-- Ingestion (transform + store): Parses moz_perms with schema detection (origin vs host), normalizes permission types/values, converts the times; parses content-prefs groups/settings/prefs; inserts via insert_permissions and insert_browser_inventory (the ingestion replaces the extractor's earlier rows).
+- Ingestion (transform + store): Parses moz_perms, or moz_hosts in a file of Firefox before version 42 (beside moz_perms, moz_hosts is a backup and is not read), normalizes permission types/values, converts the times; parses content-prefs groups/settings/prefs; inserts via insert_permissions and insert_browser_inventory (the ingestion replaces the extractor's earlier rows).
 - Outputs: Copied DBs + manifest.json + extracted_files audit records; site_permissions rows.
 - Special behavior: Maps permission types via FIREFOX_PERMISSION_TYPE_MAP and supports legacy permission schema.
 - Times (#256): `expireTime` and `modificationTime` of `moz_perms` are milliseconds since 1970, `timestamp` of content-prefs.sqlite is in seconds. Up to v0.5.1-beta both were read as microseconds: the stored times are in January 1970. **Ingest Results** corrects them. A time of 0 is stored empty (no end; a setting from before Firefox kept the time), and so is one that is no number, negative or after the year 3000; the permission is kept.
+- Names: the end types are 0 `permanent`, 1 `session`, 2 `expiring`, 3 `policy`, 4 `session_tab`; up to v0.5.1-beta 1 and 2 had each other's name, and 4 and unknown numbers were shown as `permanent`. Value 8 is `allow_session` (a cookie permission for the session; was `prompt`), 10 `allow` (an exception to HTTPS-Only Mode; was `unknown_10`). **Ingest Results** corrects them. A number that is not known is stored as `unknown_N`.
+- Files read in part (see Extraction → What an ingestion does with the earlier rows, "A file that is read in part"): a permission without a readable site or type is left out and counted. A time of another type is stored empty and counted; a value or end type of another type is stored as `unknown` and counted. In `content-prefs.sqlite`, the settings, the names of the sites (`groups`) and the names of the settings (`settings`) are read independently; a setting whose site or name is not known is stored without it and counted, and so is one with an infinite value.
 - Notes: No settings; searches all browsers of the family.
 
 ### FirefoxFaviconsExtractor
 - Purpose: Extract favicon icons and page-to-icon mappings.
 - Extraction (source): favicons.sqlite via firefox/_patterns ("favicons") with journal/WAL/SHM companions; copied to output_dir.
 - Ingestion (transform + store): Parses moz_icons/moz_pages_w_icons/moz_icons_to_pages and legacy moz_favicons; hashes and deduplicates icons within one source database and run (browser, path, partition and run, #131); inserts via insert_favicon_with_status and insert_favicon_mappings (a deduplicated icon is counted once, #116); an ingestion replaces the favicons and mappings this extractor wrote before, of every run; cross-posts icon/page URLs to urls; inserts large icons (>=64px) to images with pHash.
-- Outputs: Copied DBs + manifest.json + extracted_files audit records; favicon image files under output_dir/favicons/; urls/images entries.
-- Special behavior: Skips icons >1MB; ignores fixed_icon_url_hash; legacy schema support for Firefox <55.
+- Outputs: Copied DBs + manifest.json + extracted_files audit records; favicon image files under output_dir/favicons/; urls/images entries; browser_inventory entries.
+- Special behavior: Does not store icons >1MB, but counts them; ignores fixed_icon_url_hash; legacy schema support for Firefox <55.
 - Not read (#3): Firefox before version 55 and, as far as known, Pale Moon keep the favicons in `places.sqlite` (table `moz_favicons`). This extractor copies `favicons.sqlite` only, so it finds no favicons for them; that is no sign that there are none. The table can be read by hand from the copy of `places.sqlite` that Firefox History makes.
+- Icon type: always 1 (favicon). Firefox does not say which icon is a touch icon. Its column `root` marks the `/favicon.ico` of a site, which up to v0.5.1-beta was stored as a touch icon (2).
+- Icons without a picture: Firefox can know the address of an icon without its picture. The address and the pages of the icon are in the URL list; there is no icon row.
+- Files read in part (see Extraction → What an ingestion does with the earlier rows, "A file that is read in part"): the icons and the pages are read independently. An icon whose picture is too large or no picture data is counted; its addresses are kept as above. A page without a readable address is left out and counted. A page whose icon is not in the file is counted; its address is in the URL list. A picture that cannot be written to the disk is counted; its icon is stored.
 - Notes: Image insertion uses compute_phash; favicon files saved by SHA256-based pathing.
 
 ### FirefoxExtensionsExtractor

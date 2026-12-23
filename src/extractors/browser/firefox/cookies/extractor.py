@@ -25,14 +25,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
 from PySide6.QtWidgets import QWidget
 
-from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import (
@@ -48,6 +46,7 @@ from ...._shared.file_list_discovery import (
     require_file_list,
     open_listed_partition,
     PartitionUnavailable,
+    record_failed_copy,
     record_skipped_partition,
     abort_on_discovery_error,
 )
@@ -58,7 +57,9 @@ from .._patterns import (
 )
 from .._profile_search import ProfileSearch, find_profiles
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_parts import PartNotRead, UnreadParts, open_copy, read_all
 from .._parsers import (
+    SAMESITE_MAP,
     parse_cookies,
     get_cookie_stats,
 )
@@ -67,13 +68,11 @@ from ._schemas import (
     COOKIES_TABLE_PATTERNS,
     KNOWN_MOZ_COOKIES_COLUMNS,
     KNOWN_ORIGIN_ATTRIBUTES_KEYS,
-    SAMESITE_VALUES,
 )
 from extractors._shared.extraction_warnings import (
     ExtractionWarningCollector,
-    discover_unknown_tables,
-    discover_unknown_columns,
     track_unknown_values,
+    warn_unknown_schema,
 )
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
@@ -109,6 +108,9 @@ class FirefoxCookiesExtractor(BaseExtractor):
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
     ingestion_tables = ("cookies", "browser_cache_inventory", "extraction_warnings")
+    # Earlier versions read the milliseconds of expiry as seconds and gave the
+    # SameSite value 256 the name unknown_256 (#233)
+    ingestion_not_compared = {"cookies": ("expires_utc", "samesite")}
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -290,10 +292,23 @@ class FirefoxCookiesExtractor(BaseExtractor):
                                 manifest_data["files"].append(extracted)
 
                             except Exception as e:
-                                error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
-                                LOGGER.error(error_msg, exc_info=True)
-                                manifest_data["notes"].append(error_msg)
-                                manifest_data["status"] = "partial"
+                                LOGGER.error("Failed to copy %s", file_info["logical_path"], exc_info=True)
+                                record_failed_copy(
+                                    manifest_data, callbacks, file_info["logical_path"], partition_index, e
+                                )
+                                manifest_data["files"].append({
+                                    "copy_status": "error",
+                                    "file_size_bytes": 0,
+                                    "md5": None,
+                                    "sha256": None,
+                                    "extracted_path": None,
+                                    "browser": file_info["browser"],
+                                    "profile": file_info["profile"],
+                                    "logical_path": file_info["logical_path"],
+                                    "artifact_type": "cookies",
+                                    "partition_index": partition_index,
+                                    "error_message": str(e),
+                                })
                                 if collector:
                                     collector.report_failed(evidence_id, self.metadata.name, files=1)
                 except PartitionUnavailable as exc:
@@ -373,7 +388,11 @@ class FirefoxCookiesExtractor(BaseExtractor):
         # A file the manifest names and that is not there stops the run
         # before anything is deleted (#174)
         missing = missing_files(
-            [*(f.get("extracted_path") for f in files), *companion_stored_paths(files)], output_dir
+            [
+                *(f.get("extracted_path") for f in files if f.get("copy_status") != "error"),
+                *companion_stored_paths(files),
+            ],
+            output_dir,
         )
         if missing:
             report_missing_files(
@@ -411,6 +430,10 @@ class FirefoxCookiesExtractor(BaseExtractor):
             if callbacks.is_cancelled():
                 break
 
+            if file_entry.get("copy_status") == "error":
+                callbacks.on_log(f"Skipping failed extraction: {file_entry.get('error_message', 'unknown')}", "warning")
+                continue
+
             callbacks.on_progress(
                 i + 1, len(files),
                 f"Parsing {file_entry.get('browser', 'unknown')} cookies"
@@ -445,6 +468,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
 
                 # Parse and insert records with schema warnings; an error
                 # takes back the rows of the file
+                unread = UnreadParts("Firefox Cookies", file_entry.get("logical_path", ""), db_path)
                 with file_unit(evidence_conn) as unit_conn:
                     records = self._parse_and_insert(
                         db_path,
@@ -454,21 +478,28 @@ class FirefoxCookiesExtractor(BaseExtractor):
                         unit_conn,
                         callbacks,
                         warning_collector=warning_collector,
+                        unread=unread,
                     )
 
-                # Update inventory
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    urls_parsed=records,
-                    records_parsed=records,
-                )
+                    # A file read in part is not "ok" (#233)
+                    update_inventory_ingestion_status(
+                        unit_conn,
+                        inventory_id=inventory_id,
+                        status=unread.status,
+                        urls_parsed=records,
+                        records_parsed=records,
+                        notes=unread.note,
+                    )
 
                 total_records += records
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to ingest {file_entry.get('extracted_path')}: {e}"
+                error_msg = (
+                    f"Failed to ingest {file_entry.get('logical_path', '')} "
+                    f"(copy {file_entry.get('extracted_path')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
@@ -483,7 +514,8 @@ class FirefoxCookiesExtractor(BaseExtractor):
 
         # Flush collected warnings to database
         try:
-            warning_count = warning_collector.flush_to_database(evidence_conn)
+            with file_unit(evidence_conn) as unit_conn:
+                warning_count = warning_collector.flush_to_database(unit_conn)
             if warning_count > 0:
                 LOGGER.info("Recorded %d extraction warnings for schema discovery", warning_count)
                 callbacks.on_log(f"Schema warnings: {warning_count} items detected")
@@ -501,7 +533,12 @@ class FirefoxCookiesExtractor(BaseExtractor):
             status = "success" if failed_files == 0 else "partial"
             collector.finish_run(evidence_id, self.metadata.name, status=status)
 
-        return {"cookies": total_records, "records": total_records}
+        return {
+            "cookies": total_records,
+            "records": total_records,
+            # The ingestion frame ends a run with failed files "partial"
+            "failed_files": failed_files,
+        }
 
     # =========================================================================
     # Private Helper Methods
@@ -714,9 +751,14 @@ class FirefoxCookiesExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: UnreadParts,
     ) -> int:
         """
         Parse cookies database and insert records with schema warning support.
+
+        What cannot be read is added to ``unread`` and reported; the rest is
+        stored. Raises ``PartNotRead`` when no cookie could be read of a file
+        of which something was not read (#233).
 
         Args:
             db_path: Path to extracted cookies.sqlite
@@ -726,13 +768,13 @@ class FirefoxCookiesExtractor(BaseExtractor):
             evidence_conn: SQLite connection to evidence database
             callbacks: Progress/log callbacks
             warning_collector: Optional collector for schema warnings
+            unread: Takes what of the file could not be read
 
         Returns:
             Number of cookies inserted
         """
         if not db_path.exists():
-            LOGGER.warning("Cookies database not found: %s", db_path)
-            return 0
+            raise FileNotFoundError(f"Cookies database not found: {db_path}")
 
         browser = file_entry.get("browser", "firefox")
         profile = file_entry.get("profile", "Default")
@@ -740,27 +782,36 @@ class FirefoxCookiesExtractor(BaseExtractor):
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
 
         # Check for unknown tables and columns
-        if warning_collector:
-            self._check_schema_warnings(
-                db_path, source_path, warning_collector
-            )
+        try:
+            with open_copy(db_path, callbacks) as conn:
+                warn_unknown_schema(
+                    warning_collector, conn, source_path, "cookies",
+                    known_tables=KNOWN_COOKIES_TABLES, patterns=COOKIES_TABLE_PATTERNS,
+                    known_columns={
+                        "moz_cookies": KNOWN_MOZ_COOKIES_COLUMNS, "cookies": KNOWN_MOZ_COOKIES_COLUMNS,
+                    },
+                )
+        except PartNotRead as e:
+            # parse_cookies gives the same error
+            LOGGER.debug("Schema check failed for %s: %s", source_path, e)
 
         count = 0
         found_samesite_values = set()
         found_origin_attr_keys = set()
 
+        cookies = read_all(parse_cookies(db_path, unread=unread), "cookies", unread)
         try:
-            cookies = list(parse_cookies(db_path))
-        except Exception as e:
-            LOGGER.error("Failed to read cookies database %s: %s", db_path, e)
+            unread.raise_if_nothing(cookies)
+        except PartNotRead as e:
             if warning_collector:
                 warning_collector.add_file_corrupt(
-                    filename=str(file_entry.get('extracted_path', 'unknown')),
+                    filename=source_path,
                     error=str(e),
                     artifact_type="cookies",
                 )
             # The file is reported by the caller
-            raise RuntimeError(f"Could not read the cookies database: {e}") from e
+            raise
+        unread.report(callbacks, LOGGER)
 
         for cookie in cookies:
             # Track sameSite values for warning detection
@@ -810,7 +861,7 @@ class FirefoxCookiesExtractor(BaseExtractor):
         if warning_collector and found_samesite_values:
             track_unknown_values(
                 warning_collector=warning_collector,
-                known_mapping=SAMESITE_VALUES,
+                known_mapping=SAMESITE_MAP,
                 found_values=found_samesite_values,
                 value_name="sameSite",
                 source_file=source_path,
@@ -835,66 +886,6 @@ class FirefoxCookiesExtractor(BaseExtractor):
             callbacks.on_log(f"Inserted {count} cookies from {browser}", "info")
 
         return count
-
-    def _check_schema_warnings(
-        self,
-        db_path: Path,
-        source_file: str,
-        warning_collector: ExtractionWarningCollector,
-    ) -> None:
-        """
-        Check database for unknown tables and columns.
-
-        Args:
-            db_path: Path to cookies.sqlite
-            source_file: Original path in evidence for warnings
-            warning_collector: Collector for schema warnings
-        """
-        try:
-            conn = open_copy_readonly(db_path)
-            conn.row_factory = sqlite3.Row
-        except sqlite3.Error as e:
-            LOGGER.debug("Cannot open %s for schema check: %s", db_path, e)
-            return
-
-        try:
-            # Check for unknown tables
-            unknown_tables = discover_unknown_tables(
-                conn, KNOWN_COOKIES_TABLES, COOKIES_TABLE_PATTERNS
-            )
-            for table_info in unknown_tables:
-                warning_collector.add_unknown_table(
-                    table_name=table_info["name"],
-                    columns=table_info["columns"],
-                    source_file=source_file,
-                    artifact_type="cookies",
-                )
-
-            # Check for unknown columns in moz_cookies
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name IN ('moz_cookies', 'cookies')"
-            )
-            tables = [row[0] for row in cursor.fetchall()]
-
-            for table_name in tables:
-                unknown_columns = discover_unknown_columns(
-                    conn, table_name, KNOWN_MOZ_COOKIES_COLUMNS
-                )
-                for col_info in unknown_columns:
-                    warning_collector.add_unknown_column(
-                        table_name=table_name,
-                        column_name=col_info["name"],
-                        column_type=col_info.get("type", "unknown"),
-                        source_file=source_file,
-                        artifact_type="cookies",
-                    )
-
-        except Exception as e:
-            LOGGER.debug("Schema check failed for %s: %s", db_path, e)
-        finally:
-            conn.close()
 
     def _extract_origin_attr_keys(self, origin_attrs: str) -> set:
         """

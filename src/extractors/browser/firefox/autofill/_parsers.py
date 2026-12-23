@@ -1,30 +1,42 @@
 """
 Firefox Autofill Parser Modules.
 
-This module contains parser functions for each artifact type extracted from
-Firefox autofill databases and JSON files. Each parser:
+One parser per file:
 
-1. Checks if the target table/structure exists
-2. Discovers unknown columns/keys for schema warnings
-3. Parses records with proper timestamp conversion
-4. Returns parsed records ready for database insertion
+- ``parse_formhistory``: formhistory.sqlite, the form history and the deleted
+  form history
+- ``parse_logins_json``: logins.json (Firefox 32+)
+- ``parse_signons``: signons.sqlite (Firefox < 32)
 
-All parsers accept an optional ExtractionWarningCollector to report:
-- Unknown columns in known tables
-- Unknown JSON keys in logins.json
-- Parse errors
-
-Initial implementation with schema warning support
+What cannot be read is added to an optional ``UnreadParts`` (#233); without
+one a parser raises ``PartNotRead``. An optional ExtractionWarningCollector
+gets the unknown tables, columns and JSON keys.
 """
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from ...._shared.timestamps import prtime_to_datetime, unix_milliseconds_to_datetime
+from extractors._shared.extraction_warnings import warn_unknown_schema
+from extractors._shared.timestamps import prtime_to_datetime, unix_milliseconds_to_iso
+from extractors._shared.unread_json import JsonEntry, list_at, load_json_object, read_entries
+from extractors._shared.unread_parts import (
+    PartNotRead,
+    TextLimit,
+    UnreadParts,
+    column_list,
+    has_table,
+    id_key,
+    open_copy,
+    read_all,
+    read_rows,
+    require_tables,
+    table_columns,
+    value_not_read,
+)
+
 from ._schemas import (
     KNOWN_MOZ_FORMHISTORY_COLUMNS,
     KNOWN_MOZ_DELETED_FORMHISTORY_COLUMNS,
@@ -36,455 +48,267 @@ from ._schemas import (
     KNOWN_FORMHISTORY_TABLES,
     KNOWN_SIGNONS_TABLES,
     FORMHISTORY_TABLE_PATTERNS,
-    get_fieldname_column,
 )
 
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
-from core.logging import get_logger
 
-LOGGER = get_logger("extractors.browser.firefox.autofill._parsers")
+def _record(
+    browser: str, file_entry: Dict[str, Any], file_path: Path, run_id: str, discovered_by: str
+) -> Dict[str, Any]:
+    """The values every record of a file has."""
+    source_file = file_entry.get("logical_path", str(file_path))
+    return {
+        "browser": browser,
+        "profile": file_entry.get("profile"),
+        "run_id": run_id,
+        "source_path": source_file,
+        "discovered_by": discovered_by,
+        "partition_index": file_entry.get("partition_index"),
+        "fs_type": file_entry.get("fs_type"),
+        "logical_path": source_file,
+        "forensic_path": file_entry.get("forensic_path"),
+    }
+
+
+def _prtime_iso(value: Any) -> Optional[str]:
+    time = prtime_to_datetime(value)
+    return time.isoformat() if time else None
 
 
 # =============================================================================
-# Helper Functions
+# formhistory.sqlite
 # =============================================================================
 
-def table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
-    """Check if a table exists in the database."""
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-        (table_name,)
-    )
-    return cursor.fetchone() is not None
+# The parts of the file
+_HISTORY = "form history"
+_DELETED = "deleted form history"
+_SOURCES = "sources of the deleted form history"
 
 
-def get_table_columns(conn: sqlite3.Connection, table_name: str) -> Set[str]:
-    """Get column names for a table."""
-    cursor = conn.cursor()
-    cursor.execute(f"PRAGMA table_info('{table_name}')")
-    return {row[1] for row in cursor.fetchall()}
-
-
-def get_column_info(conn: sqlite3.Connection, table_name: str) -> Dict[str, str]:
-    """Get column names and types for a table."""
-    cursor = conn.cursor()
-    cursor.execute(f"PRAGMA table_info('{table_name}')")
-    return {row[1]: row[2] for row in cursor.fetchall()}
-
-
-def discover_and_warn_unknown_columns(
-    conn: sqlite3.Connection,
-    table_name: str,
-    known_columns: Set[str],
-    source_file: str,
-    artifact_type: str,
-    warning_collector: Optional["ExtractionWarningCollector"],
-) -> Set[str]:
+def parse_formhistory(
+    db_path: Path,
+    browser: str,
+    file_entry: Dict[str, Any],
+    run_id: str,
+    discovered_by: str,
+    *,
+    warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
+    callbacks: Any = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
-    Get table columns and warn about any unknown ones.
+    Parse formhistory.sqlite.
 
-    Returns the set of actual columns in the table.
-    """
-    column_info = get_column_info(conn, table_name)
-    columns = set(column_info.keys())
-
-    if warning_collector:
-        unknown_columns = columns - known_columns
-        for col_name in unknown_columns:
-            warning_collector.add_unknown_column(
-                table_name=table_name,
-                column_name=col_name,
-                column_type=column_info.get(col_name, "unknown"),
-                source_file=source_file,
-                artifact_type=artifact_type,
-            )
-
-    return columns
-
-
-def discover_unknown_tables(
-    conn: sqlite3.Connection,
-    known_tables: Set[str],
-    patterns: List[str],
-    source_file: str,
-    artifact_type: str,
-    warning_collector: Optional["ExtractionWarningCollector"],
-) -> None:
-    """
-    Discover and warn about unknown tables.
+    The form history and the deleted form history are read independently of
+    each other. A deleted entry holds a GUID and a time only; its field and
+    value are added when the form history still has the GUID.
 
     Args:
-        conn: SQLite connection
-        known_tables: Set of known table names
-        patterns: List of patterns that suggest relevant tables
-        source_file: Source file path for warning context
-        artifact_type: Artifact type for warning context
-        warning_collector: Optional warning collector
+        db_path: The copy of the database
+        browser: Browser key of ``FIREFOX_BROWSERS``
+        file_entry: Manifest entry with profile, logical_path, etc.
+        run_id: Current run ID
+        discovered_by: Discovery attribution string
+        warning_collector: Optional collector for schema warnings
+        unread: Takes what of the file could not be read
+        callbacks: Of the run; its log says when the copy was read with an
+            open transaction rolled back
+
+    Returns:
+        The records for ``autofill`` and those for ``deleted_form_history``
+
+    Raises:
+        PartNotRead: The database could not be opened; without ``unread``
+            also when anything else could not be read
     """
-    if not warning_collector:
-        return
+    common = _record(browser, file_entry, db_path, run_id, discovered_by)
+    source_file = common["source_path"]
+    with open_copy(db_path, callbacks) as conn:
+        warn_unknown_schema(
+            warning_collector, conn, source_file, "autofill",
+            known_tables=KNOWN_FORMHISTORY_TABLES, patterns=FORMHISTORY_TABLE_PATTERNS,
+            known_columns={"moz_formhistory": KNOWN_MOZ_FORMHISTORY_COLUMNS},
+        )
+        warn_unknown_schema(
+            warning_collector, conn, source_file, "deleted_form_history",
+            known_columns={
+                "moz_deleted_formhistory": KNOWN_MOZ_DELETED_FORMHISTORY_COLUMNS,
+                "moz_sources": KNOWN_MOZ_SOURCES_COLUMNS,
+                "moz_history_to_sources": KNOWN_MOZ_HISTORY_TO_SOURCES_COLUMNS,
+            },
+        )
+        entries = read_all(_history_rows(conn, common, unread), _HISTORY, unread)
+        deleted = read_all(_deleted_rows(conn, common, unread), _DELETED, unread)
+        if deleted:
+            _add_origin_of_deleted(conn, deleted, entries, unread)
+    return [record for _, _, record in entries], deleted
 
-    cursor = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+
+def _history_rows(
+    conn: sqlite3.Connection, common: Dict[str, Any], unread: Optional[UnreadParts]
+) -> Iterator[Tuple[Any, Optional[str], Dict[str, Any]]]:
+    """Id, GUID and record of every entry of the form history."""
+    def entry(row: Dict[str, Any]) -> Tuple[Any, Optional[str], Dict[str, Any]]:
+        if row["fieldname"] is None:
+            raise TypeError("fieldname is NULL")
+        return row["id"], row["guid"], {
+            **common,
+            "name": row["fieldname"],
+            "value": row["value"],
+            "date_created_utc": _prtime_iso(row["firstused"]),
+            "date_last_used_utc": _prtime_iso(row["lastused"]),
+            "count": row["timesused"],
+            "notes": f"guid:{row['guid']}" if row["guid"] else None,
+        }
+
+    require_tables(conn, "moz_formhistory")
+    columns = table_columns(conn, "moz_formhistory")
+    if columns.isdisjoint(("fieldname", "name")):
+        raise PartNotRead("the table moz_formhistory has no column fieldname and no column name")
+    # The times, the count and the GUID came with later versions
+    others = column_list(
+        columns, ("fieldname", "timesUsed", "firstUsed", "lastUsed", "guid"), older={"fieldname": ("name",)}
     )
-    all_tables = {row[0] for row in cursor.fetchall()}
+    yield from read_rows(
+        conn, f"SELECT id, value, {others} FROM moz_formhistory", "moz_formhistory", entry,
+        texts=("fieldname",), side_texts=("value", "guid"),
+        side_numbers=("timesused", "firstused", "lastused"),
+        limit=TextLimit.of(conn), unread=unread, part=_HISTORY,
+    )
 
-    # Filter to unknown tables
-    unknown_tables = all_tables - known_tables
 
-    # Filter to relevant tables (matching patterns)
-    relevant_unknowns = set()
-    for table in unknown_tables:
-        table_lower = table.lower()
-        # Skip SQLite system tables
-        if table_lower.startswith("sqlite_"):
+def _deleted_rows(
+    conn: sqlite3.Connection, common: Dict[str, Any], unread: Optional[UnreadParts]
+) -> Iterator[Dict[str, Any]]:
+    """The records of the deleted entries. The table came with version 4 of
+    the database."""
+    if not has_table(conn, "moz_deleted_formhistory"):
+        return
+    yield from read_rows(
+        conn, "SELECT guid, timeDeleted FROM moz_deleted_formhistory", "moz_deleted_formhistory",
+        lambda row: {
+            **common,
+            "guid": row["guid"],
+            "time_deleted_utc": _prtime_iso(row["timedeleted"]),
+        },
+        side_texts=("guid",), side_numbers=("timedeleted",), unread=unread, part=_DELETED,
+    )
+
+
+def _add_origin_of_deleted(
+    conn: sqlite3.Connection,
+    deleted: List[Dict[str, Any]],
+    entries: List[Tuple[Any, Optional[str], Dict[str, Any]]],
+    unread: Optional[UnreadParts],
+) -> None:
+    """Add field, value and sources to the deleted entries whose GUID the
+    form history still has."""
+    history = {guid: (row_id, record) for row_id, guid, record in entries if guid}
+    found = [(record, *history[record["guid"]]) for record in deleted if record["guid"] in history]
+    sources = _sources_by_entry(conn, unread) if found else {}
+    limit = TextLimit.of(conn)
+    for record, row_id, original in found:
+        # Many deleted entries can have the GUID of one entry
+        try:
+            limit.take(original["name"])
+            limit.take(original["value"])
+        except ValueError as error:
+            value_not_read(error, _DELETED, unread)
             continue
-        # Check if table matches any pattern
-        for pattern in patterns:
-            if pattern.lower() in table_lower:
-                relevant_unknowns.add(table)
-                break
+        record["original_fieldname"] = original["name"]
+        record["original_value"] = original["value"]
+        record["notes"] = "correlated:moz_formhistory"
+        if id_key(row_id) in sources:
+            try:
+                record["notes"] += f" | sources:{limit.join('; ', sources[id_key(row_id)])}"
+            except ValueError as error:
+                value_not_read(error, _DELETED, unread)
 
-    # Add warnings for relevant unknown tables
-    for table_name in relevant_unknowns:
-        columns = list(get_table_columns(conn, table_name))
-        warning_collector.add_unknown_table(
-            table_name=table_name,
-            columns=columns,
-            source_file=source_file,
-            artifact_type=artifact_type,
+
+# Sources of an entry that its notes name
+_MAX_SOURCES = 5
+
+
+def _sources_by_entry(conn: sqlite3.Connection, unread: Optional[UnreadParts]) -> Dict[str, List[str]]:
+    """Id of an entry -> its sources, for example the name of a search
+    engine. The tables came with version 5 of the database. They are read one
+    after the other: joined, a small file can be made to give any number of
+    rows."""
+    def rows(query: str, table: str, **columns: Any) -> Iterator[Dict[str, Any]]:
+        if not has_table(conn, "moz_sources") and not has_table(conn, "moz_history_to_sources"):
+            return
+        yield from read_rows(
+            conn, query, table, lambda row: row,
+            limit=TextLimit.of(conn), unread=unread, part=_SOURCES, **columns,
         )
 
+    names = {
+        id_key(row["id"]): row["source"]
+        for row in read_all(
+            rows("SELECT id, source FROM moz_sources", "moz_sources", side_texts=("source",)), _SOURCES, unread
+        )
+    }
+    sources: Dict[str, List[str]] = {}
+    links = rows("SELECT history_id, source_id FROM moz_history_to_sources", "moz_history_to_sources")
+    for row in read_all(links, _SOURCES, unread):
+        found = sources.setdefault(id_key(row["history_id"]), [])
+        if len(found) < _MAX_SOURCES:
+            found.append(names.get(id_key(row["source_id"])) or f"source_id={row['source_id']}")
+    return sources
+
 
 # =============================================================================
-# formhistory.sqlite Parsers
+# Saved logins
 # =============================================================================
 
-def _first_existing_column(columns: Set[str], candidates: List[str]) -> Optional[str]:
-    """Return the first matching column name from candidates."""
-    for candidate in candidates:
-        if candidate in columns:
-            return candidate
-    return None
+_LOGINS = "logins"
 
 
-def _load_formhistory_guid_lookup(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
-    """Build guid -> {formhistory_id, original_fieldname, original_value} map."""
-    if not table_exists(conn, "moz_formhistory"):
-        return {}
-
-    columns = get_table_columns(conn, "moz_formhistory")
-    fieldname_col = get_fieldname_column(columns)
-    if not fieldname_col or "guid" not in columns:
-        return {}
-
-    select_cols = ["id", "guid", fieldname_col]
-    if "value" in columns:
-        select_cols.append("value")
-
-    cursor = conn.cursor()
-    cursor.execute(f"SELECT {', '.join(select_cols)} FROM moz_formhistory WHERE guid IS NOT NULL")
-
-    guid_map: Dict[str, Dict[str, Any]] = {}
-    for row in cursor:
-        guid = row["guid"] if "guid" in row.keys() else None
-        if not guid:
-            continue
-        guid_map[guid] = {
-            "formhistory_id": row["id"] if "id" in row.keys() else None,
-            "original_fieldname": row[fieldname_col] if fieldname_col in row.keys() else None,
-            "original_value": row["value"] if "value" in row.keys() else None,
-        }
-
-    return guid_map
-
-
-def _load_deleted_source_correlations(
-    conn: sqlite3.Connection,
-    source_file: str,
-    warning_collector: Optional["ExtractionWarningCollector"],
-) -> tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+def _login_record(common: Dict[str, Any], login: Dict[str, Any], notes: List[str]) -> Dict[str, Any]:
     """
-    Build source correlation maps for deleted form history.
-
-    Returns:
-        (sources_by_history_id, sources_by_guid)
-    """
-    if not table_exists(conn, "moz_sources") or not table_exists(conn, "moz_history_to_sources"):
-        return {}, {}
-
-    source_columns = discover_and_warn_unknown_columns(
-        conn, "moz_sources", KNOWN_MOZ_SOURCES_COLUMNS,
-        source_file, "deleted_form_history", warning_collector,
-    )
-    rel_columns = discover_and_warn_unknown_columns(
-        conn, "moz_history_to_sources", KNOWN_MOZ_HISTORY_TO_SOURCES_COLUMNS,
-        source_file, "deleted_form_history", warning_collector,
-    )
-
-    source_id_col = _first_existing_column(source_columns, ["id", "source_id"])
-    rel_source_col = _first_existing_column(rel_columns, ["source_id", "source", "sourceId"])
-    history_col = _first_existing_column(rel_columns, ["history_id", "formhistory_id", "form_history_id", "entry_id"])
-    guid_col = _first_existing_column(rel_columns, ["guid", "form_guid"])
-    if not source_id_col or not rel_source_col:
-        return {}, {}
-
-    source_name_col = _first_existing_column(source_columns, ["source_name", "name"])
-    source_url_col = _first_existing_column(source_columns, ["source_url", "url", "origin"])
-    source_field_col = _first_existing_column(source_columns, ["fieldname", "field_name"])
-    source_value_col = _first_existing_column(source_columns, ["value", "source_value"])
-
-    select_source_cols = [source_id_col]
-    for col in [source_name_col, source_url_col, source_field_col, source_value_col, "guid"]:
-        if col and col in source_columns and col not in select_source_cols:
-            select_source_cols.append(col)
-
-    source_cursor = conn.cursor()
-    source_cursor.execute(f"SELECT {', '.join(select_source_cols)} FROM moz_sources")
-
-    source_descriptions: Dict[str, str] = {}
-    for row in source_cursor:
-        source_id = row[source_id_col]
-        if source_id is None:
-            continue
-
-        parts: List[str] = []
-        if source_name_col and row[source_name_col]:
-            parts.append(str(row[source_name_col]))
-        if source_url_col and row[source_url_col]:
-            parts.append(str(row[source_url_col]))
-        if source_field_col and row[source_field_col]:
-            parts.append(f"field={row[source_field_col]}")
-        if source_value_col and row[source_value_col]:
-            parts.append(f"value={row[source_value_col]}")
-        if not parts and "guid" in row.keys() and row["guid"]:
-            parts.append(f"guid={row['guid']}")
-
-        source_descriptions[str(source_id)] = " | ".join(parts) if parts else f"source_id={source_id}"
-
-    rel_select_cols = [rel_source_col]
-    if history_col:
-        rel_select_cols.append(history_col)
-    if guid_col:
-        rel_select_cols.append(guid_col)
-
-    rel_cursor = conn.cursor()
-    rel_cursor.execute(f"SELECT {', '.join(rel_select_cols)} FROM moz_history_to_sources")
-
-    sources_by_history_id: Dict[str, List[str]] = {}
-    sources_by_guid: Dict[str, List[str]] = {}
-    for row in rel_cursor:
-        source_id = row[rel_source_col]
-        if source_id is None:
-            continue
-
-        source_desc = source_descriptions.get(str(source_id), f"source_id={source_id}")
-        if history_col and row[history_col] is not None:
-            history_key = str(row[history_col])
-            sources_by_history_id.setdefault(history_key, []).append(source_desc)
-        if guid_col and row[guid_col]:
-            guid_key = str(row[guid_col])
-            sources_by_guid.setdefault(guid_key, []).append(source_desc)
-
-    for mapping in (sources_by_history_id, sources_by_guid):
-        for key, values in list(mapping.items()):
-            mapping[key] = list(dict.fromkeys(values))
-
-    return sources_by_history_id, sources_by_guid
-
-
-def parse_moz_formhistory(
-    conn: sqlite3.Connection,
-    browser: str,
-    file_entry: Dict[str, Any],
-    run_id: str,
-    discovered_by: str,
-    *,
-    warning_collector: Optional["ExtractionWarningCollector"] = None,
-) -> List[Dict[str, Any]]:
-    """
-    Parse Firefox moz_formhistory table.
+    The record of a saved login.
 
     Args:
-        conn: SQLite connection to formhistory.sqlite
-        browser: Browser key of ``FIREFOX_BROWSERS``
-        file_entry: File entry dict with metadata
-        run_id: Current run ID
-        discovered_by: Discovery attribution string
-        warning_collector: Optional warning collector for schema discovery
+        common: ``_record``
+        login: Name of Firefox -> value; the names are the same in
+            logins.json and in signons.sqlite
+        notes: What the notes begin with
 
-    Returns:
-        List of autofill record dicts ready for database insertion
+    User name and password are encrypted; they are kept as they are.
     """
-    source_file = file_entry.get("logical_path", "formhistory.sqlite")
-
-    if not table_exists(conn, "moz_formhistory"):
-        return []
-
-    # Discover unknown tables in this database
-    discover_unknown_tables(
-        conn, KNOWN_FORMHISTORY_TABLES, FORMHISTORY_TABLE_PATTERNS,
-        source_file, "autofill", warning_collector,
-    )
-
-    # Get columns and warn about unknown ones
-    columns = discover_and_warn_unknown_columns(
-        conn, "moz_formhistory", KNOWN_MOZ_FORMHISTORY_COLUMNS,
-        source_file, "autofill", warning_collector,
-    )
-
-    # Determine which fieldname column to use
-    fieldname_col = get_fieldname_column(columns)
-    if not fieldname_col:
-        LOGGER.warning("moz_formhistory has neither 'fieldname' nor 'name' column")
-        return []
-
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM moz_formhistory")
-
-    records = []
-    for row in cursor:
-        record = {
-            "browser": browser,
-            "profile": file_entry.get("profile"),
-            "name": row[fieldname_col] if fieldname_col in row.keys() else "",
-            "value": row["value"] if "value" in row.keys() else None,
-            "run_id": run_id,
-            "source_path": source_file,
-            "discovered_by": discovered_by,
-            "partition_index": file_entry.get("partition_index"),
-            "fs_type": file_entry.get("fs_type"),
-            "logical_path": source_file,
-            "forensic_path": file_entry.get("forensic_path"),
-        }
-
-        # Firefox uses PRTime (microseconds since 1970)
-        if "firstUsed" in row.keys() and row["firstUsed"]:
-            dt = prtime_to_datetime(row["firstUsed"])
-            record["date_created_utc"] = dt.isoformat() if dt else None
-        if "lastUsed" in row.keys() and row["lastUsed"]:
-            dt = prtime_to_datetime(row["lastUsed"])
-            record["date_last_used_utc"] = dt.isoformat() if dt else None
-        if "timesUsed" in row.keys():
-            record["count"] = row["timesUsed"]
-
-        # Extract guid for correlation (Firefox 4+)
-        if "guid" in row.keys() and row["guid"]:
-            record["notes"] = f"guid:{row['guid']}"
-
-        records.append(record)
-
-    return records
+    username, password = login["encryptedUsername"], login["encryptedPassword"]
+    if login["guid"]:
+        notes.append(f"guid:{login['guid']}")
+    if login["encType"] is not None:
+        notes.append(f"encType:{login['encType']}")
+    if username:
+        notes.append(f"encryptedUsername:{username[:50]}..." if len(username) > 50 else f"encryptedUsername:{username}")
+    return {
+        **common,
+        "origin_url": login["hostname"] or "",
+        "action_url": login["formSubmitURL"],
+        "signon_realm": login["httpRealm"],
+        "username_element": login["usernameField"] or None,
+        "password_element": login["passwordField"] or None,
+        # Base64; characters UTF-8 cannot encode are written as escapes
+        "password_value_encrypted": password.encode("utf-8", "backslashreplace") if password else None,
+        # Milliseconds, unlike most times of Firefox
+        "date_created_utc": unix_milliseconds_to_iso(login["timeCreated"]),
+        "date_last_used_utc": unix_milliseconds_to_iso(login["timeLastUsed"]),
+        "date_password_modified_utc": unix_milliseconds_to_iso(login["timePasswordChanged"]),
+        "times_used": login["timesUsed"],
+        "notes": notes,
+    }
 
 
-def parse_moz_deleted_formhistory(
-    conn: sqlite3.Connection,
-    browser: str,
-    file_entry: Dict[str, Any],
-    run_id: str,
-    discovered_by: str,
-    *,
-    warning_collector: Optional["ExtractionWarningCollector"] = None,
-) -> List[Dict[str, Any]]:
-    """
-    Parse Firefox moz_deleted_formhistory table.
+_LOGIN_TEXTS = (
+    "hostname", "httpRealm", "formSubmitURL", "usernameField", "passwordField",
+    "encryptedUsername", "encryptedPassword", "guid",
+)
+_LOGIN_NUMBERS = ("encType", "timeCreated", "timeLastUsed", "timePasswordChanged", "timesUsed")
 
-    Firefox stores deleted form history entries with their GUID and deletion
-    timestamp. Useful for forensic analysis to understand deleted data.
-
-    Table structure (Firefox 44+):
-        id: INTEGER PRIMARY KEY
-        timeDeleted: INTEGER (PRTime - microseconds since 1970-01-01)
-        guid: TEXT
-
-    Args:
-        conn: SQLite connection to formhistory.sqlite
-        browser: Browser identifier
-        file_entry: File entry dict with metadata
-        run_id: Current run ID
-        discovered_by: Discovery attribution string
-        warning_collector: Optional warning collector
-
-    Returns:
-        List of deleted form history record dicts
-    """
-    source_file = file_entry.get("logical_path", "formhistory.sqlite")
-
-    if not table_exists(conn, "moz_deleted_formhistory"):
-        LOGGER.debug("No moz_deleted_formhistory table found in %s", source_file)
-        return []
-
-    # Get columns and warn about unknown ones
-    columns = discover_and_warn_unknown_columns(
-        conn, "moz_deleted_formhistory", KNOWN_MOZ_DELETED_FORMHISTORY_COLUMNS,
-        source_file, "deleted_form_history", warning_collector,
-    )
-    formhistory_guid_map = _load_formhistory_guid_lookup(conn)
-    sources_by_history_id, sources_by_guid = _load_deleted_source_correlations(
-        conn, source_file, warning_collector
-    )
-
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM moz_deleted_formhistory")
-
-    records = []
-    for row in cursor:
-        record = {
-            "browser": browser,
-            "profile": file_entry.get("profile"),
-            "guid": row["guid"] if "guid" in row.keys() else None,
-            "run_id": run_id,
-            "source_path": source_file,
-            "discovered_by": discovered_by,
-            "partition_index": file_entry.get("partition_index"),
-            "fs_type": file_entry.get("fs_type"),
-            "logical_path": source_file,
-            "forensic_path": file_entry.get("forensic_path"),
-        }
-
-        # Firefox uses PRTime (microseconds since 1970)
-        if "timeDeleted" in row.keys() and row["timeDeleted"]:
-            dt = prtime_to_datetime(row["timeDeleted"])
-            record["time_deleted_utc"] = dt.isoformat() if dt else None
-
-        guid = record.get("guid")
-        if guid:
-            correlation = formhistory_guid_map.get(guid)
-            notes_parts: List[str] = []
-
-            if correlation:
-                if correlation.get("original_fieldname"):
-                    record["original_fieldname"] = correlation.get("original_fieldname")
-                if correlation.get("original_value") is not None:
-                    record["original_value"] = correlation.get("original_value")
-                notes_parts.append("correlated:moz_formhistory")
-
-                formhistory_id = correlation.get("formhistory_id")
-                if formhistory_id is not None:
-                    source_matches = sources_by_history_id.get(str(formhistory_id), [])
-                    if source_matches:
-                        notes_parts.append(f"sources:{'; '.join(source_matches[:5])}")
-
-            if not notes_parts:
-                guid_source_matches = sources_by_guid.get(guid, [])
-                if guid_source_matches:
-                    notes_parts.append("correlated:moz_history_to_sources")
-                    notes_parts.append(f"sources:{'; '.join(guid_source_matches[:5])}")
-
-            if notes_parts:
-                record["notes"] = " | ".join(notes_parts)
-
-        records.append(record)
-
-    return records
-
-
-# =============================================================================
-# logins.json Parser
-# =============================================================================
 
 def parse_logins_json(
     json_path: Path,
@@ -494,242 +318,130 @@ def parse_logins_json(
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Parse Firefox logins.json file.
+    Parse logins.json.
+
+    A login that was deleted and may still be on the server of Firefox Sync
+    stays in the file with its GUID and the time of its last password only;
+    its record says ``deleted:true`` in the notes.
 
     Args:
-        json_path: Path to logins.json file
-        browser: Browser identifier
-        file_entry: File entry dict with metadata
-        run_id: Current run ID
-        discovered_by: Discovery attribution string
-        warning_collector: Optional warning collector
+        json_path: The copy of the file
+        browser, file_entry, run_id, discovered_by, warning_collector,
+            unread: As in ``parse_formhistory``
 
     Returns:
-        List of credential record dicts ready for database insertion
+        The records for ``credentials``. The texts can hold characters
+        SQLite cannot store (``bindable_record``).
+
+    Raises:
+        ValueError, PartNotRead: The file is no JSON, or holds no list of
+            logins; Firefox writes the list also when it is empty
     """
-    source_file = file_entry.get("logical_path", str(json_path))
+    common = _record(browser, file_entry, json_path, run_id, discovered_by)
+    source_file = common["source_path"]
 
-    try:
-        data = json.loads(json_path.read_text(encoding='utf-8'))
-    except json.JSONDecodeError as e:
-        LOGGER.error("Failed to parse logins.json: %s", e)
-        if warning_collector:
-            warning_collector.add_json_parse_error(
-                filename=source_file,
-                error=str(e),
-                artifact_type="credentials",
-            )
-        return []
-    except Exception as e:
-        LOGGER.error("Failed to read logins.json: %s", e)
-        if warning_collector:
-            warning_collector.add_file_corrupt(
-                filename=source_file,
-                error=str(e),
-                artifact_type="credentials",
-            )
-        return []
+    # Bytes that are not UTF-8 become escapes in the case
+    data = load_json_object(json_path, errors="surrogateescape")
+    if data.get("logins") is None:
+        raise PartNotRead("the file has no logins")
+    logins = list_at(data, "logins")
 
-    # Warn about unknown root-level keys
-    if warning_collector and isinstance(data, dict):
-        unknown_root_keys = set(data.keys()) - KNOWN_LOGINS_JSON_ROOT_KEYS
-        for key in unknown_root_keys:
+    seen_keys: Set[str] = set()
+
+    def record(_: int, entry: JsonEntry) -> Dict[str, Any]:
+        seen_keys.update(entry.keys())
+        deleted = entry.flag("deleted")
+        if entry.data.get("hostname") is None and not deleted:
+            entry.errors.append(ValueError("the login has no hostname"))
+        login = {name: entry.text(name) for name in _LOGIN_TEXTS}
+        login.update({name: entry.number(name) for name in _LOGIN_NUMBERS})
+        found = _login_record(common, login, ["deleted:true"] if deleted else [])
+        # Sync metadata (Firefox 57+)
+        found["notes"] += [
+            f"{name}:{value}"
+            for name, value in (
+                ("syncCounter", entry.number("syncCounter")), ("everSynced", entry.flag("everSynced")),
+            )
+            if value is not None
+        ]
+        return {
+            **found,
+            "username_value": entry.text("username"),
+            "times_used": found["times_used"] or None,
+            "notes": "; ".join(found["notes"]) or None,
+        }
+
+    records = read_entries(enumerate(logins), record, part=_LOGINS, unread=unread)
+
+    if warning_collector:
+        for key in sorted(data.keys() - KNOWN_LOGINS_JSON_ROOT_KEYS):
             warning_collector.add_json_unknown_key(
                 key_path=key,
                 source_file=source_file,
                 artifact_type="credentials",
-                sample_value=str(type(data[key]).__name__),
+                sample_value=type(data[key]).__name__,
             )
-
-    logins = data.get("logins", [])
-
-    records = []
-    seen_entry_keys: Set[str] = set()
-
-    for login in logins:
-        # Track unknown entry keys (do once after seeing all logins)
-        if isinstance(login, dict):
-            seen_entry_keys.update(login.keys())
-
-        record = {
-            "browser": browser,
-            "profile": file_entry.get("profile"),
-            "origin_url": login.get("hostname", ""),
-            "action_url": login.get("formSubmitURL"),
-            "username_value": login.get("username"),
-            "signon_realm": login.get("httpRealm"),
-            "run_id": run_id,
-            "source_path": source_file,
-            "discovered_by": discovered_by,
-            "partition_index": file_entry.get("partition_index"),
-            "fs_type": file_entry.get("fs_type"),
-            "logical_path": source_file,
-            "forensic_path": file_entry.get("forensic_path"),
-        }
-
-        # Form field element names (forensic value: shows which form was used)
-        if login.get("usernameField"):
-            record["username_element"] = login["usernameField"]
-        if login.get("passwordField"):
-            record["password_element"] = login["passwordField"]
-
-        # Store encrypted credentials for forensic record
-        # Both username and password are encrypted in Firefox
-        if login.get("encryptedPassword"):
-            record["password_value_encrypted"] = login["encryptedPassword"].encode('utf-8')
-
-        # Build notes with additional metadata
-        notes_parts = []
-        if login.get("guid"):
-            notes_parts.append(f"guid:{login['guid']}")
-        if login.get("encType") is not None:
-            notes_parts.append(f"encType:{login['encType']}")
-        if login.get("encryptedUsername"):
-            enc_user = login["encryptedUsername"]
-            notes_parts.append(f"encryptedUsername:{enc_user[:50]}..." if len(enc_user) > 50 else f"encryptedUsername:{enc_user}")
-        # Sync metadata (Firefox 57+)
-        if login.get("syncCounter") is not None:
-            notes_parts.append(f"syncCounter:{login['syncCounter']}")
-        if login.get("everSynced") is not None:
-            notes_parts.append(f"everSynced:{login['everSynced']}")
-        if notes_parts:
-            record["notes"] = "; ".join(notes_parts)
-
-        # Firefox timestamps in milliseconds
-        if login.get("timeCreated"):
-            dt = unix_milliseconds_to_datetime(login["timeCreated"])
-            record["date_created_utc"] = dt.isoformat() if dt else None
-        if login.get("timeLastUsed"):
-            dt = unix_milliseconds_to_datetime(login["timeLastUsed"])
-            record["date_last_used_utc"] = dt.isoformat() if dt else None
-        if login.get("timePasswordChanged"):
-            dt = unix_milliseconds_to_datetime(login["timePasswordChanged"])
-            record["date_password_modified_utc"] = dt.isoformat() if dt else None
-        if login.get("timesUsed"):
-            record["times_used"] = login["timesUsed"]
-
-        records.append(record)
-
-    # Warn about unknown entry keys
-    if warning_collector and seen_entry_keys:
-        unknown_entry_keys = seen_entry_keys - KNOWN_LOGINS_JSON_ENTRY_KEYS
-        for key in unknown_entry_keys:
+        for key in sorted(seen_keys - KNOWN_LOGINS_JSON_ENTRY_KEYS):
             warning_collector.add_json_unknown_key(
                 key_path=f"logins[].{key}",
                 source_file=source_file,
                 artifact_type="credentials",
             )
-
     return records
 
 
-# =============================================================================
-# signons.sqlite Parser (Legacy Firefox < 32)
-# =============================================================================
-
-def parse_moz_logins_signons(
-    conn: sqlite3.Connection,
+def parse_signons(
+    db_path: Path,
     browser: str,
     file_entry: Dict[str, Any],
     run_id: str,
     discovered_by: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
+    callbacks: Any = None,
 ) -> List[Dict[str, Any]]:
     """
-    Parse legacy Firefox signons.sqlite database.
-
-    Used in Firefox < 32 (2014) before migration to logins.json.
-    Contains moz_logins table with encrypted credentials.
+    Parse signons.sqlite, which Firefox used before version 32 (2014) and
+    then moved to logins.json.
 
     Args:
-        conn: SQLite connection to signons.sqlite
-        browser: Browser identifier
-        file_entry: File entry dict with metadata
-        run_id: Current run ID
-        discovered_by: Discovery attribution string
-        warning_collector: Optional warning collector
+        db_path: The copy of the database
+        browser, file_entry, run_id, discovered_by, warning_collector,
+            unread, callbacks: As in ``parse_formhistory``
 
     Returns:
-        List of credential record dicts
+        The records for ``credentials``
     """
-    source_file = file_entry.get("logical_path", "signons.sqlite")
+    common = _record(browser, file_entry, db_path, run_id, discovered_by)
 
-    if not table_exists(conn, "moz_logins"):
-        LOGGER.warning("moz_logins table not found in signons.sqlite")
-        return []
+    def record(row: Dict[str, Any]) -> Dict[str, Any]:
+        login = {name: row[name.lower()] for name in (*_LOGIN_TEXTS, *_LOGIN_NUMBERS)}
+        found = _login_record(common, login, ["source:signons.sqlite (legacy)"])
+        return {**found, "notes": "; ".join(found["notes"])}
 
-    # Discover unknown tables
-    discover_unknown_tables(
-        conn, KNOWN_SIGNONS_TABLES, ["moz_", "login", "password"],
-        source_file, "credentials", warning_collector,
-    )
+    def rows() -> Iterator[Dict[str, Any]]:
+        with open_copy(db_path, callbacks) as conn:
+            require_tables(conn, "moz_logins")
+            warn_unknown_schema(
+                warning_collector, conn, common["source_path"], "credentials",
+                known_tables=KNOWN_SIGNONS_TABLES, patterns=["moz_", "login", "password"],
+                known_columns={"moz_logins": KNOWN_MOZ_LOGINS_COLUMNS},
+            )
+            # guid, encType, the times and the count came with later versions
+            later = ("guid", *_LOGIN_NUMBERS)
+            first = [name for name in _LOGIN_TEXTS if name not in later]
+            yield from read_rows(
+                conn,
+                f"SELECT {', '.join(first)}, {column_list(table_columns(conn, 'moz_logins'), later)} FROM moz_logins",
+                "moz_logins",
+                record,
+                side_texts=[name.lower() for name in _LOGIN_TEXTS],
+                side_numbers=[name.lower() for name in _LOGIN_NUMBERS],
+                limit=TextLimit.of(conn), unread=unread, part=_LOGINS,
+            )
 
-    # Get columns and warn about unknown ones
-    columns = discover_and_warn_unknown_columns(
-        conn, "moz_logins", KNOWN_MOZ_LOGINS_COLUMNS,
-        source_file, "credentials", warning_collector,
-    )
-
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM moz_logins")
-
-    records = []
-    for row in cursor:
-        record = {
-            "browser": browser,
-            "profile": file_entry.get("profile"),
-            "origin_url": row["hostname"] if "hostname" in columns else "",
-            "signon_realm": row["httpRealm"] if "httpRealm" in columns else None,
-            "action_url": row["formSubmitURL"] if "formSubmitURL" in columns else None,
-            "run_id": run_id,
-            "source_path": source_file,
-            "discovered_by": discovered_by,
-            "partition_index": file_entry.get("partition_index"),
-            "fs_type": file_entry.get("fs_type"),
-            "logical_path": source_file,
-            "forensic_path": file_entry.get("forensic_path"),
-        }
-
-        # Form field element names
-        if "usernameField" in columns and row["usernameField"]:
-            record["username_element"] = row["usernameField"]
-        if "passwordField" in columns and row["passwordField"]:
-            record["password_element"] = row["passwordField"]
-
-        # Store encrypted credentials for forensic record
-        if "encryptedUsername" in columns and row["encryptedUsername"]:
-            # Username is also encrypted in signons.sqlite
-            record["username_value"] = None  # Can't extract plaintext
-        if "encryptedPassword" in columns and row["encryptedPassword"]:
-            record["password_value_encrypted"] = row["encryptedPassword"].encode('utf-8')
-
-        # Build notes with additional metadata
-        notes_parts = ["source:signons.sqlite (legacy)"]
-        if "guid" in columns and row["guid"]:
-            notes_parts.append(f"guid:{row['guid']}")
-        if "encType" in columns and row["encType"] is not None:
-            notes_parts.append(f"encType:{row['encType']}")
-        if "encryptedUsername" in columns and row["encryptedUsername"]:
-            enc_user = row["encryptedUsername"]
-            notes_parts.append(f"encryptedUsername:{enc_user[:50]}..." if len(enc_user) > 50 else f"encryptedUsername:{enc_user}")
-        record["notes"] = "; ".join(notes_parts)
-
-        # Legacy Firefox uses PRTime (microseconds since 1970)
-        if "timeCreated" in columns and row["timeCreated"]:
-            dt = prtime_to_datetime(row["timeCreated"])
-            record["date_created_utc"] = dt.isoformat() if dt else None
-        if "timeLastUsed" in columns and row["timeLastUsed"]:
-            dt = prtime_to_datetime(row["timeLastUsed"])
-            record["date_last_used_utc"] = dt.isoformat() if dt else None
-        if "timePasswordChanged" in columns and row["timePasswordChanged"]:
-            dt = prtime_to_datetime(row["timePasswordChanged"])
-            record["date_password_modified_utc"] = dt.isoformat() if dt else None
-        if "timesUsed" in columns:
-            record["times_used"] = row["timesUsed"]
-
-        records.append(record)
-
-    return records
+    return read_all(rows(), _LOGINS, unread)

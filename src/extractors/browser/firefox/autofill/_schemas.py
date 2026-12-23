@@ -21,7 +21,7 @@ Initial implementation with schema warning support
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Set
 
 
 # =============================================================================
@@ -36,8 +36,7 @@ KNOWN_FORMHISTORY_TABLES: Set[str] = {
     "moz_deleted_formhistory",
     # SQLite system tables (present in all SQLite databases)
     "sqlite_sequence",
-    # Source attribution tables (Firefox 95+, )
-    # These track where form data originated from
+    # Sources of the entries
     "moz_sources",
     "moz_history_to_sources",
 }
@@ -82,36 +81,16 @@ KNOWN_MOZ_DELETED_FORMHISTORY_COLUMNS: Set[str] = {
     "guid",
 }
 
-# Optional source-correlation tables (Firefox 95+, schema varies by version)
+# Sources of the entries, for example a search engine (version 5 of the
+# database)
 KNOWN_MOZ_SOURCES_COLUMNS: Set[str] = {
     "id",
-    "guid",
-    "source_id",
-    "source_name",
-    "source_url",
-    "name",
-    "url",
-    "origin",
-    "fieldname",
-    "value",
-    "type",
-    "created_at",
-    "updated_at",
+    "source",
 }
 
 KNOWN_MOZ_HISTORY_TO_SOURCES_COLUMNS: Set[str] = {
-    "id",
-    "guid",
-    "form_guid",
     "history_id",
-    "formhistory_id",
-    "form_history_id",
-    "entry_id",
     "source_id",
-    "source",
-    "sourceId",
-    "created_at",
-    "updated_at",
 }
 
 # =============================================================================
@@ -155,6 +134,11 @@ KNOWN_LOGINS_JSON_ENTRY_KEYS: Set[str] = {
     "everSynced",
     # Origin (Firefox 70+)
     "origin",
+    # A login that was deleted and may still be on the sync server
+    "deleted",
+    "timeLastBreachAlertDismissed",
+    # Fields of other clients that this Firefox does not know
+    "encryptedUnknownFields",
 }
 
 # =============================================================================
@@ -179,7 +163,7 @@ KNOWN_MOZ_LOGINS_COLUMNS: Set[str] = {
     "encryptedPassword",
     "guid",
     "encType",
-    # PRTime timestamps
+    # Milliseconds since epoch, as in logins.json
     "timeCreated",
     "timeLastUsed",
     "timePasswordChanged",
@@ -212,26 +196,3 @@ def classify_autofill_file(path: str) -> str:
     """
     filename = path.split('/')[-1].lower()
     return AUTOFILL_FILE_TYPES.get(filename, "unknown")
-
-
-# =============================================================================
-# Helper Functions for Column Name Compatibility
-# =============================================================================
-
-def get_fieldname_column(columns: Set[str]) -> Optional[str]:
-    """
-    Get the correct fieldname column for the Firefox version.
-
-    Modern Firefox uses 'fieldname', older versions used 'name'.
-
-    Args:
-        columns: Set of column names in the table
-
-    Returns:
-        The fieldname column to use, or None if neither exists
-    """
-    if "fieldname" in columns:
-        return "fieldname"
-    if "name" in columns:
-        return "name"
-    return None

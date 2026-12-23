@@ -70,7 +70,6 @@ from .._patterns import (
 from extractors._shared.file_unit import file_unit
 from extractors._shared.unread_parts import UnreadParts, read_all
 from .._parsers import (
-    domain_and_scheme,
     parse_downloads,
     get_download_stats,
     extract_profile_from_path,
@@ -90,6 +89,7 @@ from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.database import insert_browser_inventory, update_inventory_ingestion_status
 from ...._shared.run_id import run_id_for
+from ...._shared.urls import domain_and_scheme
 
 LOGGER = get_logger("extractors.browser.chromium.downloads")
 

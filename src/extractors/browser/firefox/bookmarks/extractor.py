@@ -29,11 +29,10 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Any, Dict, Iterator, List, Optional
 
 from PySide6.QtWidgets import QWidget
 
-from extractors._shared.sqlite_helpers import open_copy_readonly
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import (
@@ -56,14 +55,10 @@ from ...._shared.file_list_discovery import (
 from ...._shared.listed_file_read import listed_row, read_listed_file
 from extractors._shared.extraction_warnings import (
     ExtractionWarningCollector,
-    discover_unknown_tables,
-    discover_unknown_json_keys,
-    CATEGORY_DATABASE,
+    warn_unknown_schema,
     CATEGORY_JSON,
     SEVERITY_ERROR,
-    SEVERITY_WARNING,
     SEVERITY_INFO,
-    WARNING_TYPE_COMPRESSION_ERROR,
     WARNING_TYPE_JSON_PARSE_ERROR,
     WARNING_TYPE_JSON_UNKNOWN_KEY,
 )
@@ -75,12 +70,15 @@ from .._patterns import (
 )
 from .._profile_search import ProfileSearch, find_profiles
 from extractors._shared.file_unit import file_unit
+from extractors._shared.log_text import EVIDENCE_TEXT_LIMIT
+from extractors._shared.unread_parts import PartNotRead, UnreadParts, open_copy
+from extractors._shared.urls import domain_and_scheme
 from .._parsers import (
-    parse_bookmarks,
-    get_bookmark_stats,
-    parse_bookmark_backup,
-    get_bookmark_backup_stats,
+    FirefoxBookmark,
+    bookmarks_of_backup,
     extract_backup_timestamp,
+    load_bookmark_backup,
+    parse_bookmarks,
 )
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
@@ -91,6 +89,7 @@ from core.database import (
     insert_urls,
     update_inventory_ingestion_status,
 )
+from core.database.helpers.sql_utils import bindable_record
 from ...._shared.run_id import run_id_for
 
 
@@ -200,6 +199,9 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         "annos.expires",  # Expiration
         "annos.flags",    # Flags
     }
+
+    # Unknown keys of one backup that are reported; a file can hold any number
+    MAX_UNKNOWN_BACKUP_KEYS = 200
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -542,6 +544,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 )
 
                 # Parse and insert records; an error takes back the rows of the file
+                unread = UnreadParts("Firefox Bookmarks", file_entry.get("logical_path", ""), file_path)
                 with file_unit(evidence_conn) as unit_conn:
                     records = self._parse_and_insert(
                         file_path,
@@ -551,21 +554,28 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                         unit_conn,
                         callbacks,
                         warning_collector=warning_collector,
+                        unread=unread,
                     )
 
-                # Update inventory
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    urls_parsed=records,
-                    records_parsed=records,
-                )
+                    # A file read in part is not "ok" (#233)
+                    update_inventory_ingestion_status(
+                        unit_conn,
+                        inventory_id=inventory_id,
+                        status=unread.status,
+                        urls_parsed=records,
+                        records_parsed=records,
+                        notes=unread.note,
+                    )
 
                 total_records += records
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to ingest {file_entry.get('extracted_path')}: {e}"
+                error_msg = (
+                    f"Failed to ingest {file_entry.get('logical_path', '')} "
+                    f"(copy {file_entry.get('extracted_path')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
@@ -578,10 +588,16 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                         notes=str(e),
                     )
 
-        # Flush collected warnings to database before commit
-        warning_count = warning_collector.flush_to_database(evidence_conn)
-        if warning_count > 0:
-            LOGGER.info("Recorded %d extraction warnings for schema discovery", warning_count)
+        # Flush collected warnings to database before commit; warnings that
+        # cannot be written are reported and none of them is kept
+        try:
+            with file_unit(evidence_conn) as unit_conn:
+                warning_count = warning_collector.flush_to_database(unit_conn)
+            if warning_count > 0:
+                LOGGER.info("Recorded %d extraction warnings for schema discovery", warning_count)
+        except Exception as e:
+            LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            callbacks.on_error("Could not write the extraction warnings", str(e))
 
         evidence_conn.commit()
 
@@ -593,7 +609,12 @@ class FirefoxBookmarksExtractor(BaseExtractor):
             status = "success" if failed_files == 0 else "partial"
             stats.finish_run(evidence_id, self.metadata.name, status=status)
 
-        return {"bookmarks": total_records, "records": total_records}
+        return {
+            "bookmarks": total_records,
+            "records": total_records,
+            # The ingestion frame ends a run with failed files "partial"
+            "failed_files": failed_files,
+        }
 
     # =========================================================================
     # Private Helper Methods
@@ -601,33 +622,23 @@ class FirefoxBookmarksExtractor(BaseExtractor):
 
     def _discover_backup_json_keys(
         self,
-        file_path: Path,
+        backup: Dict[str, Any],
         source_path: str,
         warning_collector: ExtractionWarningCollector,
     ) -> None:
         """
         Discover unknown JSON keys in a bookmark backup file.
 
-        Parses the backup JSON and reports any keys not in KNOWN_BACKUP_JSON_KEYS
-        as schema warnings for forensic review.
+        Reports any keys not in KNOWN_BACKUP_JSON_KEYS as schema warnings for
+        forensic review.
 
         Args:
-            file_path: Path to the jsonlz4 backup file
+            backup: The root folder of the backup
             source_path: Original evidence path for warning context
             warning_collector: Warning collector to add findings to
         """
         try:
-            from .._parsers import decompress_mozlz4
-            import json
-
-            data = file_path.read_bytes()
-            json_data = decompress_mozlz4(data)
-            backup = json.loads(json_data)
-
-            # Discover unknown keys recursively
-            unknown_keys = self._collect_unknown_json_keys(backup, "", set())
-
-            for key_info in unknown_keys:
+            for key_info in self._collect_unknown_json_keys(backup):
                 warning_collector.add_warning(
                     warning_type=WARNING_TYPE_JSON_UNKNOWN_KEY,
                     category=CATEGORY_JSON,
@@ -640,62 +651,51 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                 )
                 LOGGER.debug(
                     "Unknown JSON key in backup %s: %s (%s)",
-                    file_path.name, key_info["path"], key_info["type"]
+                    source_path, key_info["path"], key_info["type"]
                 )
-
         except Exception as e:
-            LOGGER.debug("JSON key discovery failed for %s: %s", file_path, e)
+            LOGGER.debug("JSON key discovery failed for %s: %s", source_path, e)
 
-    def _collect_unknown_json_keys(
-        self,
-        node: dict,
-        path: str,
-        seen_paths: set,
-    ) -> list:
+    def _collect_unknown_json_keys(self, backup: Dict[str, Any]) -> list:
         """
-        Recursively collect unknown JSON keys from bookmark tree.
+        Collect unknown JSON keys from bookmark tree.
 
         Args:
-            node: Current JSON node
-            path: Current dot-separated path
-            seen_paths: Set of paths already reported (to avoid duplicates)
+            backup: The root folder
 
         Returns:
-            List of unknown key info dicts
+            List of unknown key info dicts; ``path`` is dot-separated and
+            cut at ``EVIDENCE_TEXT_LIMIT``
         """
-        if not isinstance(node, dict):
-            return []
-
         results = []
+        seen_paths = set()
+        # Nodes still to look at, the next one last, with the path and the
+        # levels of objects in it; the texts of deep paths would not end
+        nodes = [(backup, "", 0)]
+        while nodes:
+            node, path, level = nodes.pop()
+            inner = []
+            for key, value in node.items():
+                full_path = (f"{path}.{key}" if path else key)[:EVIDENCE_TEXT_LIMIT]
 
-        for key, value in node.items():
-            full_path = f"{path}.{key}" if path else key
+                # Check if this key is known
+                if key not in self.KNOWN_BACKUP_JSON_KEYS and full_path not in seen_paths:
+                    if len(results) == self.MAX_UNKNOWN_BACKUP_KEYS:
+                        return results
+                    seen_paths.add(full_path)
+                    sample = f"<{type(value).__name__}>" if isinstance(value, (dict, list)) else str(value)[:50]
+                    results.append({
+                        "path": full_path,
+                        "type": type(value).__name__,
+                        "sample": sample,
+                    })
 
-            # Check if this key is known
-            if key not in self.KNOWN_BACKUP_JSON_KEYS and full_path not in seen_paths:
-                seen_paths.add(full_path)
-
-                # Get sample value
-                if isinstance(value, (dict, list)):
-                    sample = f"<{type(value).__name__}>"
-                else:
-                    sample = str(value)[:50]
-
-                results.append({
-                    "path": full_path,
-                    "type": type(value).__name__,
-                    "sample": sample,
-                })
-
-            # Recurse into children
-            if isinstance(value, dict):
-                results.extend(self._collect_unknown_json_keys(value, full_path, seen_paths))
-            elif isinstance(value, list):
-                # Check items in children arrays
-                for i, item in enumerate(value[:5]):  # Sample first 5 items
-                    if isinstance(item, dict):
-                        results.extend(self._collect_unknown_json_keys(item, path, seen_paths))
-
+                if isinstance(value, dict) and level < 10:
+                    inner.append((value, full_path, level + 1))
+                elif isinstance(value, list):
+                    # Sample first 5 items
+                    inner.extend((item, path, level) for item in value[:5] if isinstance(item, dict))
+            nodes.extend(reversed(inner))
         return results
 
     def _get_e01_context(self, evidence_fs) -> dict:
@@ -1004,6 +1004,7 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: UnreadParts,
     ) -> int:
         """Parse bookmarks file (SQLite or jsonlz4 backup) and insert records.
 
@@ -1014,18 +1015,17 @@ class FirefoxBookmarksExtractor(BaseExtractor):
         Also:
         - Cross-posts URLs to unified urls table for analysis
         - Discovers unknown tables/keys for schema warnings
-        """
-        import sqlite3
-        from urllib.parse import urlparse
 
+        What cannot be read is added to ``unread`` and reported; the rest is
+        stored. Raises ``PartNotRead`` when no bookmark could be read of a
+        file of which something was not read (#233).
+        """
         if not file_path.exists():
-            LOGGER.warning("Bookmarks file not found: %s", file_path)
-            return 0
+            raise FileNotFoundError(f"Bookmarks file not found: {file_path}")
 
         browser = file_entry.get("browser", "firefox")
         profile = file_entry.get("profile", "Default")
         source_path = file_entry.get("logical_path", "")
-        artifact_type = file_entry.get("artifact_type", "bookmarks")
         source_type = file_entry.get("source_type", "live")
         backup_date = file_entry.get("backup_date")
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
@@ -1036,78 +1036,25 @@ class FirefoxBookmarksExtractor(BaseExtractor):
             if backup_date:
                 discovered_by = f"{discovered_by}:{backup_date}"
 
+        if file_entry.get("artifact_type", "bookmarks") == "bookmark_backup":
+            bookmarks_iter = self._backup_bookmarks(file_path, source_path, warning_collector, unread)
+        else:
+            if warning_collector:
+                self._discover_tables(file_path, source_path, warning_collector, callbacks)
+            bookmarks_iter = parse_bookmarks(file_path, unread=unread)
+
         count = 0
         url_records = []  # Collect URLs for unified urls table
 
+        # Each bookmark is stored when it is read: every one has the whole
+        # path of its folder as a text of its own
         try:
-            # Choose parser based on artifact type
-            if artifact_type == "bookmark_backup":
-                # Parse jsonlz4 backup file - lz4 is REQUIRED, raise error if not available
-                try:
-                    import lz4.block  # noqa: F401
-                except ImportError as e:
-                    error_msg = f"lz4 module required for bookmark backup parsing. Install with: pip install lz4"
-                    LOGGER.error(error_msg)
-                    callbacks.on_error(error_msg, str(file_path))
-
-                    # Record as extraction warning
-                    if warning_collector:
-                        warning_collector.add_warning(
-                            warning_type=WARNING_TYPE_COMPRESSION_ERROR,
-                            category=CATEGORY_JSON,
-                            severity=SEVERITY_ERROR,
-                            artifact_type="bookmark_backup",
-                            source_file=source_path,
-                            item_name="lz4_dependency",
-                            item_value=str(e),
-                            context_json={"file_path": file_entry.get("extracted_path")},
-                        )
-                    raise ImportError(error_msg) from e
-
-                # Discover unknown JSON keys for schema warnings
-                if warning_collector:
-                    self._discover_backup_json_keys(
-                        file_path, source_path, warning_collector
-                    )
-
-                bookmarks_iter = parse_bookmark_backup(file_path)
-            else:
-                # Parse SQLite database
-                # Discover unknown tables for schema warnings
-                if warning_collector:
-                    try:
-                        db_conn = open_copy_readonly(file_path, callbacks=callbacks)
-                        unknown_tables = discover_unknown_tables(
-                            db_conn,
-                            self.KNOWN_PLACES_TABLES,
-                            self.BOOKMARK_TABLE_PATTERNS,
-                        )
-                        for unknown in unknown_tables:
-                            warning_collector.add_unknown_table(
-                                table_name=unknown["name"],
-                                columns=unknown["columns"],
-                                source_file=source_path,
-                                artifact_type="bookmarks",
-                            )
-                        db_conn.close()
-                    except Exception as e:
-                        LOGGER.debug("Schema discovery failed for %s: %s", file_path, e)
-
-                bookmarks_iter = parse_bookmarks(file_path)
-
             for bookmark in bookmarks_iter:
                 insert_bookmark_row(
                     evidence_conn,
                     evidence_id=evidence_id,
                     browser=browser,
-                    url=bookmark.url,
                     profile=profile,
-                    title=bookmark.title,
-                    folder_path=bookmark.folder_path,
-                    bookmark_type=bookmark.bookmark_type,
-                    guid=bookmark.guid,
-                    date_added_utc=bookmark.date_added_utc,
-                    date_modified_utc=bookmark.date_modified_utc,
                     run_id=run_id,
                     source_path=source_path,
                     discovered_by=discovered_by,
@@ -1115,37 +1062,61 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                     fs_type=file_entry.get("fs_type"),
                     logical_path=file_entry.get("logical_path"),
                     forensic_path=file_entry.get("forensic_path"),
+                    # A JSON text can hold characters SQLite cannot store
+                    **bindable_record({
+                        "url": bookmark.url,
+                        "title": bookmark.title,
+                        "folder_path": bookmark.folder_path,
+                        "bookmark_type": bookmark.bookmark_type,
+                        "guid": bookmark.guid,
+                        "date_added_utc": bookmark.date_added_utc,
+                        "date_modified_utc": bookmark.date_modified_utc,
+                    }),
                 )
                 count += 1
 
                 # Collect URL for unified urls table (skip javascript/data URIs)
-                if bookmark.url and not bookmark.url.startswith(("javascript:", "data:")):
-                    parsed = urlparse(bookmark.url)
-                    url_records.append({
+                if not bookmark.url.startswith(("javascript:", "data:")):
+                    domain, scheme = domain_and_scheme(bookmark.url)
+                    url_records.append(bindable_record({
                         "url": bookmark.url,
-                        "domain": parsed.netloc or None,
-                        "scheme": parsed.scheme or None,
+                        "domain": domain,
+                        "scheme": scheme,
                         "discovered_by": discovered_by,
                         "run_id": run_id,
                         "source_path": source_path,
                         "context": f"bookmark:{browser}:{profile}",
                         "first_seen_utc": bookmark.date_added_utc,
-                    })
+                    }))
+        except PartNotRead as error:
+            unread.add("bookmarks", error)
 
-            # Cross-post URLs to unified urls table for analysis
-            if url_records:
-                insert_urls(evidence_conn, evidence_id, url_records)
-                LOGGER.debug("Cross-posted %d bookmark URLs to urls table", len(url_records))
+        unread.raise_if_nothing(count)
+        unread.report(callbacks, LOGGER)
 
-        except ImportError:
-            # lz4 module not available - already handled above with error
-            return 0
+        # Cross-post URLs to unified urls table for analysis
+        if url_records:
+            insert_urls(evidence_conn, evidence_id, url_records)
+            LOGGER.debug("Cross-posted %d bookmark URLs to urls table", len(url_records))
 
-        except ValueError as e:
-            # JSON parse error or decompression error from parse_bookmark_backup;
-            # the caller reports the file and takes back its rows
-            LOGGER.error("Failed to parse bookmark backup %s: %s", file_path, e)
+        if count:
+            source_label = f"backup ({backup_date})" if source_type == "backup" else "live"
+            callbacks.on_log(f"Inserted {count} bookmarks from {browser} ({source_label})", "info")
 
+        return count
+
+    def _backup_bookmarks(
+        self,
+        file_path: Path,
+        source_path: str,
+        warning_collector: Optional[ExtractionWarningCollector],
+        unread: UnreadParts,
+    ) -> Iterator[FirefoxBookmark]:
+        """The bookmarks of a jsonlz4 backup. A file that cannot be
+        decompressed or parsed is also a schema warning."""
+        try:
+            backup = load_bookmark_backup(file_path)
+        except (ValueError, PartNotRead) as e:
             if warning_collector:
                 warning_collector.add_warning(
                     warning_type=WARNING_TYPE_JSON_PARSE_ERROR,
@@ -1156,10 +1127,26 @@ class FirefoxBookmarksExtractor(BaseExtractor):
                     item_name="parse_error",
                     item_value=str(e),
                 )
-            raise RuntimeError(f"Failed to parse bookmark backup: {e}") from e
+            # The file is reported by the caller
+            raise
+        if warning_collector:
+            self._discover_backup_json_keys(backup, source_path, warning_collector)
+        return bookmarks_of_backup(backup, unread=unread)
 
-        if count:
-            source_label = f"backup ({backup_date})" if source_type == "backup" else "live"
-            callbacks.on_log(f"Inserted {count} bookmarks from {browser} ({source_label})", "info")
-
-        return count
+    def _discover_tables(
+        self,
+        file_path: Path,
+        source_path: str,
+        warning_collector: ExtractionWarningCollector,
+        callbacks: ExtractorCallbacks,
+    ) -> None:
+        """Discover unknown tables of places.sqlite for schema warnings."""
+        try:
+            with open_copy(file_path, callbacks) as db_conn:
+                warn_unknown_schema(
+                    warning_collector, db_conn, source_path, "bookmarks",
+                    known_tables=self.KNOWN_PLACES_TABLES, patterns=self.BOOKMARK_TABLE_PATTERNS,
+                )
+        except PartNotRead as e:
+            # parse_bookmarks gives the same error
+            LOGGER.debug("Schema check failed for %s: %s", source_path, e)

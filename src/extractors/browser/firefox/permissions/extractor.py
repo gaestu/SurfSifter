@@ -72,6 +72,7 @@ from ._schemas import (
     FIREFOX_PERMISSION_TYPE_MAP,
 )
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_parts import PartNotRead, UnreadParts
 from ._parsers import (
     parse_permissions_file,
     parse_content_prefs_file,
@@ -96,6 +97,9 @@ class FirefoxPermissionsExtractor(BaseExtractor):
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
     ingestion_tables = ("site_permissions", "browser_cache_inventory", "extraction_warnings")
+    # Earlier versions had the names of the end types 1 and 2 the wrong way
+    # round and other names for the values 8 and 10 (#233)
+    ingestion_not_compared = {"site_permissions": ("permission_value", "expires_type")}
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -471,30 +475,45 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                 discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
 
                 # Parse permissions based on file type using modular parsers
-                if file_type == "content_prefs_sqlite":
-                    records = parse_content_prefs_file(
-                        extracted_path,
-                        file_entry,
-                        run_id,
-                        discovered_by,
-                        warning_collector=warning_collector,
-                        on_error=callbacks.on_error,
+                parse, what = (
+                    (parse_content_prefs_file, "Firefox Site Settings") if file_type == "content_prefs_sqlite"
+                    else (parse_permissions_file, "Firefox Permissions")
+                )
+                unread = UnreadParts(what, logical_path, extracted_path)
+                records = parse(
+                    extracted_path,
+                    file_entry,
+                    run_id,
+                    discovered_by,
+                    warning_collector=warning_collector,
+                    unread=unread,
+                    callbacks=callbacks,
+                )
+                try:
+                    unread.raise_if_nothing(records)
+                except PartNotRead as e:
+                    warning_collector.add_file_corrupt(
+                        filename=logical_path,
+                        error=str(e),
+                        artifact_type=artifact_type,
                     )
-                else:
-                    records = parse_permissions_file(
-                        extracted_path,
-                        file_entry,
-                        run_id,
-                        discovered_by,
-                        warning_collector=warning_collector,
-                        on_error=callbacks.on_error,
-                    )
+                    raise
+                unread.report(callbacks, LOGGER)
 
                 # Insert records; an error takes back the rows of the file
                 count = 0
-                if records:
-                    with file_unit(evidence_conn) as unit_conn:
+                with file_unit(evidence_conn) as unit_conn:
+                    if records:
                         count = insert_permissions(unit_conn, evidence_id, records)
+                    # A file read in part is not "ok" (#233)
+                    update_inventory_ingestion_status(
+                        unit_conn,
+                        inventory_id=inventory_id,
+                        status=unread.status,
+                        records_parsed=count,
+                        notes=unread.note,
+                    )
+                if count:
                     callbacks.on_log(
                         f"Parsed {count} permissions from {file_entry.get('browser', 'firefox')} "
                         f"partition {file_entry.get('partition_index', 0)}",
@@ -502,16 +521,14 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                     )
 
                 total_permissions += count
-
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=count,
-                )
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to ingest {file_entry.get('extracted_path')}: {e}"
+                error_msg = (
+                    f"Failed to ingest {file_entry.get('logical_path', '')} "
+                    f"(copy {file_entry.get('extracted_path')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 failed_files += 1
@@ -524,20 +541,33 @@ class FirefoxPermissionsExtractor(BaseExtractor):
                         notes=str(e),
                     )
 
-        # Flush schema warnings to database
-        warning_count = warning_collector.flush_to_database(evidence_conn)
-        if warning_count > 0:
-            callbacks.on_log(f"Recorded {warning_count} schema warnings", "info")
+        # Flush schema warnings to database; warnings that cannot be written
+        # are reported and none of them is kept
+        try:
+            with file_unit(evidence_conn) as unit_conn:
+                warning_count = warning_collector.flush_to_database(unit_conn)
+            if warning_count > 0:
+                callbacks.on_log(f"Recorded {warning_count} schema warnings", "info")
+        except Exception as e:
+            LOGGER.warning("Failed to flush extraction warnings: %s", e)
+            callbacks.on_error("Could not write the extraction warnings", str(e))
 
         evidence_conn.commit()
 
         # Report ingested counts and finish statistics tracking
         if stats:
             stats.report_ingested(evidence_id, self.metadata.name, records=total_permissions, permissions=total_permissions)
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
             status = "success" if failed_files == 0 else "partial"
             stats.finish_run(evidence_id, self.metadata.name, status=status)
 
-        return {"records": total_permissions, "permissions": total_permissions}
+        return {
+            "records": total_permissions,
+            "permissions": total_permissions,
+            # The ingestion frame ends a run with failed files "partial"
+            "failed_files": failed_files,
+        }
 
     # =========================================================================
     # Helper Methods
