@@ -12,6 +12,7 @@ import time
 import pytest
 
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
+from extractors._shared.unread_parts import UnreadParts
 from extractors.browser.firefox.config._parser import _split_statements, parse_firefox_pref_file
 
 HOMEPAGE = 'user_pref("browser.startup.homepage", "https://home.example/");'
@@ -19,10 +20,14 @@ PROXY = 'user_pref("network.proxy.type", 1);'
 BOTH = {"startup_homepage": "https://home.example/", "proxy_type": "1"}
 
 
-def parse(raw: str, collector=None) -> list:
+def unread_parts() -> UnreadParts:
+    return UnreadParts("Firefox Browser Config", "prefs.js", "copy")
+
+
+def parse(raw: str, collector=None, unread=None) -> list:
     return parse_firefox_pref_file(
         raw, browser="firefox", profile="p", source_path="prefs.js", run_id="r", config_type="prefs_js",
-        warning_collector=collector,
+        warning_collector=collector, unread=unread_parts() if unread is None else unread,
     )
 
 
@@ -31,10 +36,16 @@ def values(raw: str) -> dict:
 
 
 def warnings(raw: str) -> list:
-    """The statements that could not be read."""
+    """The statements that could not be read; the note of the file counts them (#233)."""
     collector = ExtractionWarningCollector(extractor_name="firefox_config", run_id="r", evidence_id=1)
-    parse(raw, collector)
-    return [warning.context_json["statement"] for warning in collector._warnings]
+    unread = unread_parts()
+    parse(raw, collector, unread)
+    statements = [warning.context_json["statement"] for warning in collector._warnings]
+    if statements:
+        assert unread.note.startswith(f"preferences: {len(statements)} statement(s) not read, the first: ")
+    else:
+        assert unread.note is None
+    return statements
 
 
 def test_the_preferences_between_comment_marks_in_values_are_kept() -> None:
@@ -168,4 +179,4 @@ def test_the_time_grows_with_the_size_only(name: str) -> None:
 
 
 def test_statements_and_their_lines() -> None:
-    assert _split_statements('a;\n\n b "x;y" /* ; */ c;d') == [(1, "a;"), (3, 'b "x;y"   c;'), (3, "d")]
+    assert list(_split_statements('a;\n\n b "x;y" /* ; */ c;d')) == [(1, "a;"), (3, 'b "x;y"   c;'), (3, "d")]

@@ -28,9 +28,19 @@ from ._schemas import (
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
 
-from core.logging import get_logger
+from core.database.helpers.sql_utils import SQLITE_INT_MAX, SQLITE_INT_MIN
+from extractors._shared.unread_parts import TextLimit, UnreadParts, row_not_read, value_not_read
 
-LOGGER = get_logger("extractors.browser.firefox.transport_security._parsers")
+# The part of the file, for what of it could not be read
+_PART = "HSTS entries"
+
+# 9999-12-31T23:59:59 UTC, the last time that can be shown as a date
+_LAST_SECOND = 253402300799
+
+# What a line counts of the ``TextLimit`` beside its text: one can have six
+# characters, its record takes hundreds of bytes. Firefox keeps about 1,000
+# entries.
+_RECORD_SIZE = 1000
 
 
 # =============================================================================
@@ -65,7 +75,8 @@ def days_since_epoch_to_iso8601(days: int) -> Optional[str]:
 
 def ms_to_unix_seconds(ms: int) -> Optional[float]:
     """
-    Convert milliseconds since epoch to Unix seconds with validation.
+    Convert milliseconds since epoch to Unix seconds with validation: up to
+    the year 9999. A site can ask for any time, and one far ahead is usual.
 
     Args:
         ms: Milliseconds since Unix epoch
@@ -77,8 +88,7 @@ def ms_to_unix_seconds(ms: int) -> Optional[float]:
         return None
     try:
         unix_seconds = ms / 1000
-        # Sanity check: should be between 1970 and 2100
-        if unix_seconds < 0 or unix_seconds > 4102444800:  # 2100-01-01
+        if unix_seconds > _LAST_SECOND:
             return None
         return unix_seconds
     except (ValueError, OverflowError):
@@ -185,11 +195,12 @@ def parse_line(
     warning_collector: Optional["ExtractionWarningCollector"] = None,
     found_entry_types: Optional[Set[str]] = None,
     found_state_values: Optional[Set[int]] = None,
-) -> Optional[Dict[str, Any]]:
+) -> Tuple[Dict[str, Any], List[ValueError]]:
     """
     Parse a single SiteSecurityServiceState line.
 
-    Firefox format: <host>[^<origin attributes>]:<type>\t<score>\t<last_access>\t<expiry_ms>,<state>,<include_subdomains>
+    Firefox format: <host>[^<origin attributes>]:<type>\\t<score>\\t<last_access>\\t<data>,
+    the data being <expiry_ms>,<state>,<include_subdomains>[,<source>]
 
     The returned ``host`` has no origin-attribute suffix; the suffix is in
     ``origin_attributes`` (with its leading ``^``, empty if none).
@@ -203,29 +214,13 @@ def parse_line(
         found_state_values: Optional set to track found state values
 
     Returns:
-        Parsed entry dict or None if invalid
+        The entry, and an error for each of its values that cannot be used
+        and is None there
+
+    Raises:
+        ValueError: The line is no entry
     """
-    parts = line.split('\t')
-
-    if len(parts) < MIN_LINE_FIELDS:
-        if warning_collector and line.strip():
-            warning_collector.add_warning(
-                warning_type="format_error",
-                category=WARNING_CATEGORY,
-                severity="warning",
-                artifact_type=WARNING_ARTIFACT_TYPE,
-                source_file=source_file,
-                item_name=f"line_{line_num}",
-                item_value=f"insufficient_fields:{len(parts)}",
-                context_json={"line": line[:100]},  # Truncate for safety
-            )
-        LOGGER.debug("Line %d: insufficient parts (%d)", line_num, len(parts))
-        return None
-
-    # Parse host:type
-    host_type = parts[0]
-    match = re.match(r'^(.+):([^:]+)$', host_type)
-    if not match:
+    def refuse(problem: str, reason: str) -> ValueError:
         if warning_collector:
             warning_collector.add_warning(
                 warning_type="format_error",
@@ -234,78 +229,56 @@ def parse_line(
                 artifact_type=WARNING_ARTIFACT_TYPE,
                 source_file=source_file,
                 item_name=f"line_{line_num}",
-                item_value="invalid_host_type_format",
-                context_json={"host_type": host_type[:50]},
+                item_value=problem,
+                context_json={"line": line[:100]},  # Truncate for safety
             )
-        LOGGER.debug("Line %d: invalid host:type format: %s", line_num, host_type)
-        return None
+        return ValueError(f"line {line_num} {reason}")
+
+    parts = line.split('\t')
+    if len(parts) < MIN_LINE_FIELDS:
+        raise refuse(f"insufficient_fields:{len(parts)}", f"has {len(parts)} field(s), not {MIN_LINE_FIELDS}")
+
+    # Parse host:type
+    match = re.match(r'^(.+):([^:]+)$', parts[0])
+    if not match:
+        raise refuse("invalid_host_type_format", "does not start with a host and a type")
 
     host, origin_attributes = split_origin_attributes(match.group(1))
     entry_type = match.group(2)
-
     if not host:
-        if warning_collector:
-            warning_collector.add_warning(
-                warning_type="format_error",
-                category=WARNING_CATEGORY,
-                severity="warning",
-                artifact_type=WARNING_ARTIFACT_TYPE,
-                source_file=source_file,
-                item_name=f"line_{line_num}",
-                item_value="empty_host",
-                context_json={"host_type": host_type[:100]},
-            )
-        LOGGER.debug("Line %d: empty host before the origin attributes", line_num)
-        return None
+        raise refuse("empty_host", "has no host")
 
     # Track entry type for warning collection
     if found_entry_types is not None:
         found_entry_types.add(entry_type)
 
-    # Parse score (parts[1]) - usually 0, not forensically significant
-    score = None
-    try:
-        score = int(parts[1])
-    except ValueError:
-        pass
+    data_parts = parts[3].split(',')
+    errors: List[ValueError] = []
 
-    # Parse last_access (parts[2]) - days since Unix epoch
-    last_access_days = None
-    try:
-        last_access_days = int(parts[2])
-    except ValueError:
-        pass
-
-    # Parse data field (parts[3]): expiry_ms,state,include_subdomains
-    data_parts = parts[3].split(',') if len(parts) > 3 else []
-
-    expiry_ms = None
-    state = None
-    include_subdomains = 0
-
-    if len(data_parts) >= 1:
+    def number(texts: List[str], index: int, name: str) -> Optional[int]:
         try:
-            expiry_ms = int(data_parts[0])
+            value = int(texts[index])
+        except IndexError:
+            errors.append(ValueError(f"line {line_num} has no {name}"))
+            return None
         except ValueError:
-            pass
+            errors.append(ValueError(f"{name} of line {line_num} is no number"))
+            return None
+        if not SQLITE_INT_MIN <= value <= SQLITE_INT_MAX:
+            errors.append(ValueError(f"{name} of line {line_num} has more than 64 bits"))
+            return None
+        return value
 
-    if len(data_parts) >= 2:
-        try:
-            state = int(data_parts[1])
-            # Track state value for warning collection
-            if found_state_values is not None:
-                found_state_values.add(state)
-        except ValueError:
-            pass
-
-    if len(data_parts) >= 3:
-        try:
-            include_subdomains = int(data_parts[2])
-        except ValueError:
-            pass
+    # The score (parts[1]) is not stored; last_access is in days since 1970
+    last_access_days = number(parts, 2, "last_access")
+    expiry_ms = number(data_parts, 0, "expiry")
+    state = number(data_parts, 1, "state")
+    include_subdomains = number(data_parts, 2, "include_subdomains")
+    if state is not None and found_state_values is not None:
+        found_state_values.add(state)
 
     # Warn about unexpected data field format
-    if warning_collector and len(data_parts) != EXPECTED_DATA_PARTS:
+    if warning_collector and len(data_parts) not in EXPECTED_DATA_PARTS:
         warning_collector.add_warning(
             warning_type="format_warning",
             category=WARNING_CATEGORY,
@@ -313,31 +286,21 @@ def parse_line(
             artifact_type=WARNING_ARTIFACT_TYPE,
             source_file=source_file,
             item_name=f"line_{line_num}_data_parts",
-            item_value=f"expected_{EXPECTED_DATA_PARTS}_got_{len(data_parts)}",
+            item_value=f"expected_{EXPECTED_DATA_PARTS[0]}_got_{len(data_parts)}",
         )
-
-    # Convert expiry from milliseconds to seconds with validation
-    expiry_seconds = ms_to_unix_seconds(expiry_ms) if expiry_ms else None
-
-    # Convert last_access from days to ISO 8601
-    last_access_iso = days_since_epoch_to_iso8601(last_access_days) if last_access_days else None
-
-    # Map state to mode string
-    mode = STATE_TO_MODE.get(state) if state is not None else None
 
     return {
         "host": host,
         "origin_attributes": origin_attributes,
         "entry_type": entry_type,
-        "score": score,
         "last_access_days": last_access_days,
-        "last_access_iso": last_access_iso,
+        "last_access_iso": days_since_epoch_to_iso8601(last_access_days),
         "expiry_ms": expiry_ms,
-        "expiry_seconds": expiry_seconds,
+        "expiry_seconds": ms_to_unix_seconds(expiry_ms),
         "state": state,
-        "mode": mode,
+        "mode": STATE_TO_MODE.get(state),
         "include_subdomains": include_subdomains,
-    }
+    }, errors
 
 
 def track_unknown_entry_types(
@@ -357,7 +320,7 @@ def track_unknown_entry_types(
         return
 
     unknown_types = found_types - KNOWN_ENTRY_TYPES
-    for entry_type in unknown_types:
+    for entry_type in sorted(unknown_types):
         warning_collector.add_warning(
             warning_type="unknown_entry_type",
             category=WARNING_CATEGORY,
@@ -367,7 +330,6 @@ def track_unknown_entry_types(
             item_name="entry_type",
             item_value=entry_type,
         )
-        LOGGER.info("Unknown entry type discovered: %s", entry_type)
 
 
 def track_unknown_state_values(
@@ -387,7 +349,7 @@ def track_unknown_state_values(
         return
 
     unknown_values = found_values - set(KNOWN_STATE_VALUES.keys())
-    for value in unknown_values:
+    for value in sorted(unknown_values):
         warning_collector.add_warning(
             warning_type="unknown_state_value",
             category=WARNING_CATEGORY,
@@ -397,7 +359,6 @@ def track_unknown_state_values(
             item_name="state",
             item_value=str(value),
         )
-        LOGGER.info("Unknown state value discovered: %d", value)
 
 
 # =============================================================================
@@ -409,6 +370,7 @@ def parse_transport_security_file(
     source_file: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
     """
     Parse entire SiteSecurityServiceState.txt content.
@@ -417,11 +379,17 @@ def parse_transport_security_file(
         content: File content as string
         source_file: Source file path for warnings
         warning_collector: Optional collector for schema warnings
+        unread: Takes the lines and values that could not be read (#233);
+            without it the first one raises ``PartNotRead``
 
     Returns:
         List of parsed entry dicts
+
+    Raises:
+        PartNotRead: The file has lines, and none could be read
     """
     entries = []
+    limit = TextLimit(len(content))
     found_entry_types: Set[str] = set()
     found_state_values: Set[int] = set()
 
@@ -430,20 +398,27 @@ def parse_transport_security_file(
         if not line or line.startswith('#'):
             continue
 
-        entry = parse_line(
-            line,
-            line_num,
-            source_file,
-            warning_collector=warning_collector,
-            found_entry_types=found_entry_types,
-            found_state_values=found_state_values,
-        )
-
-        if entry:
-            entries.append(entry)
+        try:
+            limit.take_size(_RECORD_SIZE + len(line))
+            entry, errors = parse_line(
+                line,
+                line_num,
+                source_file,
+                warning_collector=warning_collector,
+                found_entry_types=found_entry_types,
+                found_state_values=found_state_values,
+            )
+        except ValueError as error:
+            row_not_read(error, _PART, unread, "line(s)")
+            continue
+        for error in errors:
+            value_not_read(error, _PART, unread, "line(s)")
+        entries.append(entry)
 
     # Track unknown types and values after parsing all lines
     track_unknown_entry_types(found_entry_types, source_file, warning_collector)
     track_unknown_state_values(found_state_values, source_file, warning_collector)
 
+    if unread is not None:
+        unread.raise_if_nothing(entries)
     return entries

@@ -5,14 +5,15 @@ from __future__ import annotations
 import json
 import struct
 
-import lz4.block
 import pytest
 
 from core.database.helpers.browser_config import get_browser_configs
+from extractors._shared.unread_parts import UnreadParts
 from extractors.browser.firefox.config import FirefoxConfigExtractor, parse_firefox_pref_file, parse_search_engines
 from extractors.browser.firefox._parsers import MAX_MOZLZ4_JSON_BYTES
 from extractors.browser.firefox.config._search_engines import verification_hash
 from tests.fixtures.file_list_discovery import mock_callbacks
+from tests.fixtures.files_not_read import mozlz4
 from tests.fixtures.firefox_evidence import ROAMING, FirefoxEvidence
 
 FOLDER = "abc.default-release"
@@ -37,20 +38,20 @@ ADDED_BY_USER = "added by the user, or by Firefox in place of an engine it no lo
 WRONG_HASH = "its verification hash does not match"
 
 
-def mozlz4(data) -> bytes:
-    text = data if isinstance(data, bytes) else json.dumps(data).encode()
-    return b"mozLz40\x00" + lz4.block.compress(text)
-
-
 def search_json(engines, meta=None, version=14) -> bytes:
     return mozlz4({"version": version, "engines": engines, "metaData": meta or {}})
 
 
-def parse(content: bytes, browser: str = "firefox", path: str = PATH):
+def unread_parts() -> UnreadParts:
+    return UnreadParts("Firefox Browser Config", PATH, "copy")
+
+
+def parse(content: bytes, browser: str = "firefox", path: str = PATH, unread=None):
     return [
         (row["config_key"], row["config_value"], row["notes"])
         for row in parse_search_engines(
-            content, browser=browser, profile=FOLDER, source_path=path, run_id="r", config_type="search_json"
+            content, browser=browser, profile=FOLDER, source_path=path, run_id="r", config_type="search_json",
+            unread=unread_parts() if unread is None else unread,
         )
     ]
 
@@ -264,10 +265,17 @@ def test_file_that_is_no_list_of_engines(content):
 
 def test_values_of_a_wrong_type():
     engines = [5, None, {"_name": 7, "_metaData": [], "_urls": {}, "_loadPath": 3}]
-    assert parse(mozlz4({"version": 14, "engines": engines, "metaData": [1]})) == [
-        ("search_default_engine", None, f"{OWN_DEFAULT}; the file does not name the browser's own default"),
+    unread = unread_parts()
+    # metaData names the default engine: without it there is no statement about it
+    assert parse(mozlz4({"version": 14, "engines": engines, "metaData": [1]}), unread=unread) == [
         ("search_engine_added", None, "added by not known"),
     ]
+    assert unread.note == "; ".join([
+        "default engine not read: metaData is a list, not an object",
+        "default engine of private windows not read: metaData is a list, not an object",
+        "search engines: 2 engine(s) not read, the first: the engine is a number, not an object",
+        "search engines: 4 value(s) of kept engine(s) not read, the first: _name is a number, not a text",
+    ])
 
 
 # ------------------------------------------------------------------ in a run

@@ -107,13 +107,18 @@ def sites_text(row: Row) -> str:
         return ""
     try:
         sites = json.loads(associations)
-        text = ", ".join(
-            f"{site['site']} (with subdomains)" if site.get("include_subdomains") else str(site["site"])
-            for site in sites[:MAX_SITES]
-        )
+        text = ", ".join(f"{site['site']}{_subdomains(site)}" for site in sites[:MAX_SITES])
         return text if len(sites) <= MAX_SITES else f"{text} and {len(sites) - MAX_SITES:d} more"
     except (ValueError, TypeError, KeyError, AttributeError):
         return associations[:MAX_CELL_LENGTH]
+
+
+def _subdomains(site: Row) -> str:
+    """null: the file has a value that could not be read."""
+    included = site.get("include_subdomains", False)
+    if included is None:
+        return " (subdomains: unknown)"
+    return " (with subdomains)" if included else ""
 
 
 class FirefoxListModel(QAbstractTableModel):

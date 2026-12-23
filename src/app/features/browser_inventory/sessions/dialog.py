@@ -21,6 +21,8 @@ from app.common.web_links import connect_open_url_button
 from app.common.widgets import add_dialog_body
 from core.logging import get_logger
 
+from .model import pinned_text
+
 
 class SessionDetailsDialog(QDialog):
     """Dialog showing full details for a session tab with navigation history."""
@@ -107,7 +109,7 @@ class SessionDetailsDialog(QDialog):
         tab_index = self.row_data.get("tab_index")
         form.addRow("Window ID:", PlainLabel("N/A" if window_id is None else str(window_id)))
         form.addRow("Tab Index:", PlainLabel("N/A" if tab_index is None else str(tab_index)))
-        form.addRow("Pinned:", PlainLabel("Yes" if self.row_data.get("pinned") else "No"))
+        form.addRow("Pinned:", PlainLabel(pinned_text(self.row_data)))
         group_id = self.row_data.get("group_id")
         form.addRow("Tab Group:", PlainLabel(str(group_id) if group_id else "None"))
         form.addRow("", PlainLabel(""))

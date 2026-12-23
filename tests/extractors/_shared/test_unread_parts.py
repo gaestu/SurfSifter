@@ -19,7 +19,9 @@ from extractors._shared.unread_parts import (
     read_all,
     read_rows,
     require_tables,
+    row_not_read,
     table_columns,
+    value_not_read,
 )
 from tests.fixtures.files_not_read import RunLog, damage_last_leaf, damage_table, execute, set_text_bytes
 
@@ -394,6 +396,17 @@ def test_the_limit_counts_long_texts_and_blobs_only() -> None:
     with pytest.raises(ValueError, match="together more than 67108864 characters"):
         limit.take("x" * 2_001)
     limit.take("short")
+
+
+def test_a_row_and_a_value_found_by_the_parser_itself(unread) -> None:
+    row_not_read(ValueError("bad"), "lines", unread, "line(s)")
+    value_not_read(PartNotRead("odd"), "lines", unread, "line(s)")
+    assert unread.reasons == [
+        "lines: 1 line(s) not read, the first: ValueError: bad",
+        "lines: 1 value(s) of kept line(s) not read, the first: odd",
+    ]
+    with pytest.raises(PartNotRead, match="^bad$"):
+        row_not_read(ValueError("bad"), "lines", None)
 
 
 def test_the_limit_counts_every_size_that_is_given() -> None:

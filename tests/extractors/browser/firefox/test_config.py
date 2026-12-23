@@ -9,6 +9,7 @@ import pytest
 
 from core.database.helpers.browser_config import get_browser_configs, insert_browser_config
 from extractors._shared.extraction_warnings import ExtractionWarningCollector
+from extractors._shared.unread_parts import PartNotRead, UnreadParts
 from extractors.browser.firefox._patterns import get_artifact_patterns
 from extractors.browser.firefox.config import FirefoxConfigExtractor, parse_firefox_pref_file
 from extractors.browser.firefox.config.extractor import MAX_CONFIG_FILE_BYTES
@@ -107,7 +108,7 @@ class TestPatternsAndParser:
         assert [record["config_value"] for record in records] == ["5", "1"]
         assert all(record["value_count"] == 2 for record in records)
 
-    def test_parser_records_warning_for_unsupported_and_malformed_statements(self, evidence_db):
+    def test_parser_records_warning_for_unsupported_and_malformed_statements(self, evidence_db, tmp_path):
         collector = ExtractionWarningCollector(
             extractor_name="firefox_config",
             run_id="run_warn",
@@ -118,6 +119,7 @@ class TestPatternsAndParser:
             user_pref("network.proxy.type", );
         """
 
+        unread = UnreadParts("Firefox Browser Config", "prefs.js", tmp_path)
         records = parse_firefox_pref_file(
             raw,
             browser="firefox",
@@ -126,9 +128,12 @@ class TestPatternsAndParser:
             run_id="run_warn",
             config_type="prefs_js",
             warning_collector=collector,
+            unread=unread,
         )
 
         assert records == []
+        with pytest.raises(PartNotRead, match="preferences: 2 statement"):
+            unread.raise_if_nothing(records)
         assert collector.warning_count == 2
 
         inserted = collector.flush_to_database(evidence_db)
@@ -286,7 +291,7 @@ class TestIngestion:
 
         result = extractor.run_ingestion(tmp_path, evidence_db, 1, {}, mock_callbacks).counts
 
-        assert result == {"records": 0, "config_records": 0}
+        assert result == {"records": 0, "config_records": 0, "failed_files": 1}
         warning_type = evidence_db.execute(
             "SELECT warning_type FROM extraction_warnings WHERE run_id = ?",
             ("run_large_prefs",),

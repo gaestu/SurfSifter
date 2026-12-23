@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
 
@@ -81,6 +82,12 @@ WARNING_TYPE_INI_UNKNOWN_KEY = "ini_unknown_key"
 WARNING_TYPE_PROFILE_NOT_FOUND = "profile_folder_not_found"
 # A profile whose databases are encrypted on disk (#6)
 WARNING_TYPE_PROFILE_ENCRYPTED = "profile_encrypted"
+# The warnings beyond ``limit_per_file``
+WARNING_TYPE_MORE_WARNINGS = "more_warnings"
+
+# For ``ExtractionWarningCollector.limit_per_file``: real files give a few
+WARNINGS_PER_FILE = 1000
+_LONGEST_TEXT = 4000
 
 # Category Constants
 CATEGORY_DATABASE = "database"
@@ -161,7 +168,13 @@ class ExtractionWarningCollector:
     extractor_name: str
     run_id: str
     evidence_id: int
+    # Most warnings kept of one source file (WARNINGS_PER_FILE), for a parser
+    # that warns for each line or entry; a last one says how many more there
+    # were, and long names and values are cut. An error is always kept and
+    # does not count. 0: no limit
+    limit_per_file: int = 0
     _warnings: List[ExtractionWarning] = field(default_factory=list)
+    _of_file: Counter = field(default_factory=Counter)
 
     def add_warning(
         self,
@@ -188,6 +201,12 @@ class ExtractionWarningCollector:
             item_value: Value or additional details
             context_json: Additional context as dict
         """
+        if self.limit_per_file:
+            if severity != SEVERITY_ERROR:
+                self._of_file[source_file] += 1
+                if self._of_file[source_file] > self.limit_per_file:
+                    return
+            item_name, item_value = _cut(item_name), _cut(item_value)
         self._warnings.append(ExtractionWarning(
             warning_type=warning_type,
             item_name=item_name,
@@ -465,6 +484,14 @@ class ExtractionWarningCollector:
         Returns:
             Number of warnings inserted
         """
+        for source_file, found in self._of_file.items():
+            if found > self.limit_per_file:
+                self._warnings.append(ExtractionWarning(
+                    warning_type=WARNING_TYPE_MORE_WARNINGS,
+                    item_name=f"{found - self.limit_per_file} more warning(s) of this file are not listed",
+                    source_file=source_file,
+                ))
+        self._of_file.clear()
         if not self._warnings:
             return 0
 
@@ -481,6 +508,14 @@ class ExtractionWarningCollector:
     def clear(self) -> None:
         """Clear all collected warnings without saving."""
         self._warnings.clear()
+        self._of_file.clear()
+
+
+def _cut(text: Any) -> Any:
+    """A name or value of a warning is evidence text of any length."""
+    if isinstance(text, str) and len(text) > _LONGEST_TEXT:
+        return text[:_LONGEST_TEXT] + "…"
+    return text
 
 
 # =============================================================================

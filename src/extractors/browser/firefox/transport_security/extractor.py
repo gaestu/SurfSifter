@@ -57,6 +57,7 @@ from ...._shared.extracted_paths import (
 from ...._shared.file_list_discovery import (
     discover_from_file_list,
     require_file_list,
+    record_failed_copy,
     open_partition_for_extraction,
     get_ewf_paths_from_evidence_fs,
     NO_EWF_PATHS_REASON,
@@ -66,7 +67,8 @@ from ...._shared.file_list_discovery import (
     abort_on_discovery_error,
 )
 from ...._shared.listed_file_read import listed_row, open_listed_file, stat_listed_file
-from ...._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.extraction_warnings import WARNINGS_PER_FILE, ExtractionWarningCollector
+from ...._shared.unread_parts import UnreadParts
 from .._patterns import (
     FIREFOX_BROWSERS,
     get_browser_display_name,
@@ -89,6 +91,7 @@ from ._parsers import (
 )
 from core.logging import get_logger
 from core.statistics_collector import StatisticsCollector
+from core.database.helpers.sql_utils import bindable_value
 from core.database import (
     insert_urls,
     insert_hsts_entries,
@@ -311,6 +314,8 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 output_dir,
                 manifest_data,
                 callbacks,
+                evidence_id=evidence_id,
+                stats=stats,
             )
 
             if manifest_data["status"] == "cancelled":
@@ -417,10 +422,12 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
             extractor_name=self.metadata.name,
             run_id=run_id,
             evidence_id=evidence_id,
+            limit_per_file=WARNINGS_PER_FILE,
         )
 
         total_urls = 0
         total_hsts = 0
+        failed_files = 0
 
         callbacks.on_progress(0, len(files), "Parsing SiteSecurityServiceState files")
 
@@ -468,21 +475,16 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                # Parse file with warning collection
+                # Parse file with warning collection; what cannot be read is
+                # left out and reported (#233)
+                unread = UnreadParts("Firefox HSTS", file_entry["logical_path"], db_path)
                 entries = self._parse_file_with_warnings(
                     db_path,
                     file_entry,
                     warning_collector,
+                    unread,
                 )
-
-                if not entries:
-                    update_inventory_ingestion_status(
-                        evidence_conn,
-                        inventory_id=inventory_id,
-                        status="ok",
-                        records_parsed=0,
-                    )
-                    continue
+                unread.report(callbacks, LOGGER)
 
                 # An error takes back the rows of the file
                 with file_unit(evidence_conn) as unit_conn:
@@ -505,18 +507,26 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                         warning_collector,
                     )
 
+                    # A file read in part is not "ok" (#233)
+                    update_inventory_ingestion_status(
+                        unit_conn,
+                        inventory_id=inventory_id,
+                        status=unread.status,
+                        records_parsed=url_count + hsts_count,
+                        notes=unread.note,
+                    )
+
                 total_urls += url_count
                 total_hsts += hsts_count
-
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=url_count + hsts_count,
-                )
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
+                failed_files += 1
+                error_msg = (
+                    f"Failed to ingest {file_entry['logical_path']} "
+                    f"(copy {file_entry['extracted_path']}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
@@ -525,12 +535,13 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                         evidence_conn,
                         inventory_id=inventory_id,
                         status="error",
-                        notes=str(e),
+                        notes=bindable_value(str(e)),
                     )
 
         # Flush collected warnings to database
         try:
-            warning_count = warning_collector.flush_to_database(evidence_conn)
+            with file_unit(evidence_conn) as unit_conn:
+                warning_count = warning_collector.flush_to_database(unit_conn)
             if warning_count > 0:
                 LOGGER.info("Recorded %d extraction warnings for schema discovery", warning_count)
                 callbacks.on_log(f"Schema warnings: {warning_count} items detected")
@@ -548,14 +559,17 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 records=total_urls + total_hsts,
                 hsts_entries=total_hsts
             )
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, status="partial" if failed_files else "success")
 
         callbacks.on_log(
             f"Inserted {total_urls} URLs and {total_hsts} HSTS entries (cleartext domains)",
             "info"
         )
 
-        return {"urls": total_urls, "hsts_entries": total_hsts}
+        # The ingestion frame ends a run with failed files "partial"
+        return {"urls": total_urls, "hsts_entries": total_hsts, "failed_files": failed_files}
 
     # ─────────────────────────────────────────────────────────────────
     # Discovery Methods
@@ -695,6 +709,9 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
         output_dir: Path,
         manifest_data: Dict[str, Any],
         callbacks: ExtractorCallbacks,
+        *,
+        evidence_id: int,
+        stats: Optional[StatisticsCollector],
     ) -> None:
         """Copy the discovered files, each from the partition given for it.
 
@@ -784,11 +801,12 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                     manifest_data["files"].append(extracted_file)
 
                     if extracted_file["copy_status"] == "error":
-                        manifest_data["notes"].append(
-                            f"Failed to extract {file_info['logical_path']} "
-                            f"(partition {partition_index}): {extracted_file['error_message']}"
+                        record_failed_copy(
+                            manifest_data, callbacks, file_info["logical_path"],
+                            partition_index, extracted_file["error_message"],
                         )
-                        manifest_data["status"] = "partial"
+                        if stats:
+                            stats.report_failed(evidence_id, self.metadata.name, files=1)
 
     def _skip_partition(
         self,
@@ -971,35 +989,22 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
         file_path: Path,
         file_entry: Dict,
         warning_collector: ExtractionWarningCollector,
+        unread: UnreadParts,
     ) -> List[Dict]:
         """Parse SiteSecurityServiceState.txt with warning collection.
 
-        Uses the parse_transport_security_file function from _parsers module.
+        What cannot be read is added to ``unread``; raises ``PartNotRead``
+        when the file has lines and none could be read.
         """
-        if not file_path.exists():
-            LOGGER.warning("SiteSecurityServiceState.txt not found: %s", file_path)
-            return []
-
         if file_path.stat().st_size > MAX_HSTS_FILE_BYTES:
             raise ValueError(f"Copied file exceeds the {MAX_HSTS_FILE_BYTES} byte safety limit")
 
-        try:
-            content = file_path.read_text(encoding='utf-8', errors='replace')
-        except Exception as e:
-            # The file is reported by the caller
-            LOGGER.warning("Failed to read SiteSecurityServiceState.txt: %s", e)
-            raise RuntimeError(f"Could not read SiteSecurityServiceState.txt: {e}") from e
-
-        source_file = file_entry.get("logical_path", str(file_path))
-
-        # Use parser module for parsing with warning collection
-        entries = parse_transport_security_file(
-            content=content,
-            source_file=source_file,
+        return parse_transport_security_file(
+            content=file_path.read_text(encoding='utf-8', errors='replace'),
+            source_file=file_entry.get("logical_path", str(file_path)),
             warning_collector=warning_collector,
+            unread=unread,
         )
-
-        return entries
 
     def _insert_urls(
         self,
@@ -1127,6 +1132,9 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
             origin_attributes = format_origin_attributes(suffix)
             if origin_attributes:
                 notes += f", origin_attributes={origin_attributes}"
+            if entry.get("expiry_ms") and entry.get("expiry_seconds") is None:
+                # Not a time that can be shown as a date
+                notes += f", expiry_ms={entry['expiry_ms']}"
 
             records_by_key[key] = {
                 "browser": browser,
@@ -1139,7 +1147,8 @@ class FirefoxTransportSecurityExtractor(BaseExtractor):
                 "sts_observed": entry.get("expiry_seconds"),  # Unix seconds
                 "expiry": entry.get("expiry_seconds"),  # Unix seconds
                 "mode": entry.get("mode", "force-https"),
-                "include_subdomains": entry.get("include_subdomains", 0),
+                # None: the value could not be read
+                "include_subdomains": entry.get("include_subdomains"),
                 "entry_type": entry_type,
                 "run_id": run_id,
                 "source_path": source_path,

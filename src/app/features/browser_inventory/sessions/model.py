@@ -17,6 +17,12 @@ from core.logging import get_logger
 logger = get_logger(__name__)
 
 
+def pinned_text(row_data: Dict[str, Any]) -> str:
+    """``Unknown`` for no value: the file does not say it, or it could not be read."""
+    pinned = row_data.get("pinned")
+    return "Unknown" if pinned is None else ("Yes" if pinned else "No")
+
+
 class SessionTabsTableModel(QAbstractTableModel):
     """
     Qt model for session tabs table.
@@ -243,7 +249,7 @@ class SessionTabsTableModel(QAbstractTableModel):
             elif col == self.COL_TAB:
                 return row_data.get("tab_index") or ""  # Use tab_index from DB
             elif col == self.COL_PINNED:
-                return "Yes" if row_data.get("pinned") else "No"
+                return pinned_text(row_data)
             elif col == self.COL_HISTORY:
                 count = self._history_counts.get(row_data.get("id"), 0)
                 return str(count) if count else ""

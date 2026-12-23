@@ -219,10 +219,8 @@ def raising(error: Exception):
 
 
 def counts(case, accounts: int, devices: int, failed_files: int = 0) -> Dict[str, int]:
-    """What the ingestion returns. The Firefox extractor does not count the
-    files it could not read yet (#233, step 3)."""
-    failed = {"failed_files": failed_files} if case.name == "chromium" else {}
-    return {"accounts": accounts, "devices": devices, **failed}
+    """What the ingestion returns."""
+    return {"accounts": accounts, "devices": devices, "failed_files": failed_files}
 
 
 def rewrite_manifest(output_dir, change) -> None:
@@ -504,7 +502,7 @@ def test_unreadable_manifest_entry_does_not_change_the_inventory_row_of_the_file
         )
     ]
     assert statuses == ["ok", "ok"]
-    assert_ingested(collector, case, records=4, accounts=2, status="partial" if case.name == "chromium" else "success")
+    assert_ingested(collector, case, records=4, accounts=2, status="partial")
 
 
 def test_statistics_on_the_same_connection_do_not_commit_the_transaction(
@@ -575,7 +573,8 @@ def firefox_crafted(email) -> bytes:
     return json.dumps({
         "version": 1,
         "k\ud800": 1,
-        "accountData": {"email": email, "uid": BIG},
+        # Without an e-mail and a uid there would be no account
+        "accountData": {"email": email, "uid": BIG if isinstance(email, str) else "uid1"},
     }).encode()
 
 
@@ -584,15 +583,15 @@ CRAFTED = {"chromium": (chrome_crafted, "account_info.k\\ud800"), "firefox": (fi
 
 @pytest.mark.parametrize(
     "email, stored_email",
-    [("evil\ud800", "evil\\ud800"), ({"a": 1}, '{"a": 1}')],
+    [("evil\ud800", "evil\\ud800"), ({"a": 1}, None)],
     ids=["surrogate", "dict"],
 )
 def test_values_sqlite_cannot_store_do_not_cost_the_rows_of_the_other_files(
     case, email, stored_email, tmp_path, evidence_db, case_context, collector
 ):
-    """Every file of the run is written. Such values are stored as text; the
-    Chromium extractor leaves out and reports one that is of another type
-    than the browser writes (#233)."""
+    """Every file of the run is written. Such texts are stored with escapes; a
+    value of another type than the browser writes is left out and reported
+    (#233)."""
     crafted, warning_item = CRAFTED[case.name]
     output_dir, run_id = extract(
         case, {"alice": case.content("alice"), "mallory": crafted(email)},
@@ -612,18 +611,15 @@ def test_values_sqlite_cannot_store_do_not_cost_the_rows_of_the_other_files(
     alice = next(path for path in accounts if "alice" in path)
     mallory = next(path for path in accounts if "mallory" in path)
     assert accounts[alice][0] == "alice@example.com"
-    chromium = case.name == "chromium"
-    if chromium:
-        assert accounts[mallory] == (stored_email if isinstance(email, str) else None, None)
-    else:
-        assert accounts[mallory] == (stored_email, str(BIG))
+    has_uid = case.name == "firefox" and stored_email is None
+    assert accounts[mallory] == (stored_email, "uid1" if has_uid else None)
     statuses = [
         row[0] for row in evidence_db.execute(
             "SELECT ingestion_status FROM browser_cache_inventory WHERE run_id = ? ORDER BY ingestion_status",
             (run_id,),
         )
     ]
-    assert statuses == (["ok", "partial"] if chromium else ["ok", "ok"])
+    assert statuses == ["ok", "partial"]
     warnings = [
         row[0] for row in evidence_db.execute(
             "SELECT item_name FROM extraction_warnings WHERE run_id = ?", (run_id,)
@@ -631,4 +627,4 @@ def test_values_sqlite_cannot_store_do_not_cost_the_rows_of_the_other_files(
     ]
     assert warning_item in warnings
     collector.finish_run.assert_called_once()
-    assert collector.finish_run.call_args.kwargs == {"status": "partial" if chromium else "success"}
+    assert collector.finish_run.call_args.kwargs == {"status": "partial"}

@@ -5,11 +5,19 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from core.logging import get_logger
+from extractors._shared.unread_parts import PartNotRead, TextLimit, UnreadParts, row_not_read
 
-LOGGER = get_logger("extractors.browser.firefox.config.parser")
+# The part of the file, for what of it could not be read
+_PART = "preferences"
+
+# What a row counts of the ``TextLimit`` beside its texts: a statement can have
+# 40 characters, its row takes over a thousand bytes
+_ROW_SIZE = 1000
+
+# What a statement that sets a preference of the user starts with, whole or not
+_USER_PREF = re.compile(r"user_pref\b")
 
 # What has a meaning of its own between the statements of a preferences file.
 # Firefox's parser (modules/libpref/parser/src/lib.rs) takes strings in double
@@ -113,15 +121,24 @@ def parse_firefox_pref_file(
     logical_path: Optional[str] = None,
     forensic_path: Optional[str] = None,
     warning_collector: Optional[Any] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
-    """Parse allowlisted Firefox user preference entries from prefs.js/user.js."""
+    """
+    Parse allowlisted Firefox user preference entries from prefs.js/user.js.
+
+    A statement that cannot be read is counted in ``unread`` (#233); without
+    it the first one raises ``PartNotRead``. A preference that is not on the
+    list is left out by design, and what a file in the folder of an add-on
+    holds beside ``user_pref`` is no fault.
+    """
     records: List[Dict[str, Any]] = []
     parsed_entries: List[Tuple[str, Optional[str], str, str, int]] = []
+    limit = TextLimit(len(raw_text))
+    of_add_on = _is_of_add_on(source_path, profile)
 
-    statements = _split_statements(raw_text)
-    for line_no, statement in statements:
+    for line_no, statement in _split_statements(raw_text):
         stripped = statement.strip()
-        if not stripped:
+        if not stripped.strip("; \t\r\n"):
             continue
 
         parsed = _parse_user_pref_statement(stripped)
@@ -133,11 +150,23 @@ def parse_firefox_pref_file(
                 statement=stripped,
                 line_no=line_no,
             )
+            if not of_add_on or _USER_PREF.match(stripped):
+                row_not_read(
+                    PartNotRead(f"the statement in line {line_no} is no user_pref with a name and a value"),
+                    _PART, unread, "statement(s)",
+                )
             continue
 
         key, value = parsed
         matched_spec = _match_allowlist(key)
         if matched_spec is None:
+            continue
+
+        try:
+            # The key is in the row twice: as it is, and in the note
+            limit.take_size(_ROW_SIZE + 2 * len(key) + len(value or ""))
+        except ValueError as error:
+            row_not_read(error, _PART, unread, "statement(s)")
             continue
 
         parsed_entries.append((
@@ -172,7 +201,14 @@ def parse_firefox_pref_file(
     return records
 
 
-def _split_statements(content: str) -> List[Tuple[int, str]]:
+def _is_of_add_on(path: str, profile: str) -> bool:
+    """Whether the file lies in the folder ``extensions`` of the profile. An
+    add-on has files of the same name there: its own scripts or defaults, not
+    the settings of the browser."""
+    return f"/{profile}/extensions/".lower() in path.replace("\\", "/").lower()
+
+
+def _split_statements(content: str) -> Iterator[Tuple[int, str]]:
     """
     Split the text of a preferences file into its statements.
 
@@ -182,13 +218,12 @@ def _split_statements(content: str) -> List[Tuple[int, str]]:
     Firefox reads nothing after a comment or a string that never ends. Here
     such a one costs only its own statement, because the lines behind it are
     evidence too: the comment ends with its line, the string before the next
-    line that starts with ``user_pref(``. The statement it cuts off is in the
-    result as it is, so that the caller can report it.
+    line that starts with ``user_pref(``. The statement it cuts off is given
+    as it is, so that the caller can report it.
 
-    Returns:
+    Yields:
         The line in which each statement starts, and its text
     """
-    statements: List[Tuple[int, str]] = []
     # The statement being read: its text without comments, and where it starts
     parts: List[str] = []
     started: Optional[int] = None
@@ -202,14 +237,17 @@ def _split_statements(content: str) -> List[Tuple[int, str]]:
             started = begin + len(text) - len(text.lstrip())
         parts.append(text)
 
-    def close() -> None:
+    def close() -> Iterator[Tuple[int, str]]:
+        """The statement that ends here, if there is one."""
         nonlocal started, line, counted_to
-        if started is not None:
-            line += content.count("\n", counted_to, started)
-            counted_to = started
-            statements.append((line, "".join(parts).strip()))
+        statement = "".join(parts).strip()
+        begun = started
         parts.clear()
         started = None
+        if begun is not None:
+            line += content.count("\n", counted_to, begun)
+            counted_to = begun
+            yield line, statement
 
     def line_end(position: int) -> int:
         end = content.find("\n", position)
@@ -222,7 +260,7 @@ def _split_statements(content: str) -> List[Tuple[int, str]]:
         kind = token.group()
         if kind == ";":
             take(taken, token.end())
-            close()
+            yield from close()
             taken = position = token.end()
         elif kind in ("#", "//"):
             take(taken, token.start())
@@ -238,7 +276,7 @@ def _split_statements(content: str) -> List[Tuple[int, str]]:
                 comments_end = False
                 end = line_end(token.end())
                 take(taken, end)
-                close()
+                yield from close()
                 taken = position = end
         else:
             end, ends_well = string_ends.after(kind, token.end())
@@ -248,14 +286,13 @@ def _split_statements(content: str) -> List[Tuple[int, str]]:
             if next_pref and not ends_well:
                 # What would end the string starts one of a later preference
                 take(taken, next_pref.end())
-                close()
+                yield from close()
                 taken = position = next_pref.end()
             else:
                 position = len(content) if end is None else end
 
     take(taken, len(content))
-    close()
-    return statements
+    yield from close()
 
 
 def _string_end(content: str, start: int, quote: str) -> Optional[int]:
@@ -400,7 +437,8 @@ def _parse_string_literal(token: str) -> str:
         out.append(nxt)
         i += 2
 
-    return "".join(out)
+    # Two \\u escapes can be one character
+    return "".join(out).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
 
 
 def _match_allowlist(pref_key: str) -> Optional[PrefSpec]:

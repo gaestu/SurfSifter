@@ -48,13 +48,14 @@ import posixpath
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, Optional, List, Set, Tuple
+from typing import Dict, Any, Optional, List, Tuple
 
 from PySide6.QtWidgets import QWidget
 
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import (
+    inventory_path,
     missing_files,
     report_missing_files,
     resolve_stored_path,
@@ -64,6 +65,7 @@ from .._patterns import (
     FIREFOX_BROWSERS,
 )
 from .._profile_search import ProfileSearch, find_profiles
+from core.database.helpers.sql_utils import bindable_record, bindable_value
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
@@ -80,7 +82,9 @@ from ...._shared.file_list_discovery import (
     record_skipped_partition,
     abort_on_discovery_error,
 )
+from ...._shared.file_unit import file_unit
 from ...._shared.listed_file_read import listed_row, read_listed_file
+from ...._shared.unread_parts import UnreadParts
 
 # Import local modules
 from ._schemas import (
@@ -93,7 +97,7 @@ from ._parsers import (
 )
 
 # Import warning support
-from extractors._shared.extraction_warnings import ExtractionWarningCollector
+from extractors._shared.extraction_warnings import WARNINGS_PER_FILE, ExtractionWarningCollector
 from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.firefox.extensions")
@@ -119,7 +123,15 @@ class FirefoxExtensionsExtractor(BaseExtractor):
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
-    ingestion_tables = ("browser_extensions", "extraction_warnings")
+    ingestion_tables = ("browser_extensions", "browser_cache_inventory", "extraction_warnings")
+    # Earlier versions stored values of another type than Firefox writes as
+    # text, and 0 for a state that could not be read (#233)
+    ingestion_not_compared = {
+        "browser_extensions": (
+            "name", "version", "description", "author", "homepage_url", "enabled", "permissions", "risk_factors",
+            "install_time", "update_time",
+        ),
+    }
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -294,6 +306,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
                 except Exception as e:
                     error_msg = f"Failed to process partition {partition_index}: {e}"
                     LOGGER.error(error_msg, exc_info=True)
+                    callbacks.on_error(error_msg, "")
                     manifest_data["notes"].append(error_msg)
                     manifest_data["status"] = "partial"
 
@@ -345,7 +358,11 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         - Inserts extension metadata into database
         - Writes one row per partition, profile folder and extension_id (#246)
         """
-        from core.database import insert_extensions
+        from core.database import (
+            insert_browser_inventory,
+            insert_extensions,
+            update_inventory_ingestion_status,
+        )
 
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -392,6 +409,7 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             extractor_name=self.metadata.name,
             run_id=run_id,
             evidence_id=evidence_id,
+            limit_per_file=WARNINGS_PER_FILE,
         )
 
         # Continue statistics tracking with same run_id from extraction (may be None in tests)
@@ -413,7 +431,8 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         # The files of one profile folder belong together: addons.json is
         # merged with the extensions.json beside it only (#246)
         file_groups = self._group_files_by_folder(files)
-        records = []
+        inserted = 0
+        failed_files = 0
 
         callbacks.on_progress(0, len(file_groups), "Processing extension files")
 
@@ -426,52 +445,92 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             profile = group_files[0].get("profile", "unknown")
             callbacks.on_progress(i + 1, len(file_groups), f"Processing {browser}/{profile}")
 
-            # The extension IDs of this folder: an entry that is twice in one
-            # extensions.json gives one row
-            seen_ids: Set[str] = set()
-
-            # Parse addons.json first (supplementary data)
-            addons_metadata = {}
-            for file_entry in group_files:
-                if file_entry.get("filename", "").endswith("addons.json"):
-                    if file_entry.get("copy_status") == "error":
-                        continue
-                    addons_metadata = parse_addons_json(
-                        resolve_stored_path(file_entry["extracted_path"], output_dir),
-                        callbacks,
-                        warning_collector=warning_collector,
-                        source_file=file_entry.get("logical_path"),
+            # addons.json first: it adds to the extensions of extensions.json.
+            # An error of one does not cost the other (#233)
+            listing_urls: Dict[str, str] = {}
+            for file_entry in sorted(group_files, key=lambda entry: not self._is_addons_json(entry)):
+                if file_entry.get("copy_status") == "error":
+                    callbacks.on_log(
+                        f"Skipping failed extraction: {file_entry.get('error_message', 'unknown')}", "warning"
                     )
+                    continue
 
-            # Parse extensions.json (primary data) and merge
-            for file_entry in group_files:
-                if file_entry.get("filename", "").endswith("extensions.json"):
-                    if file_entry.get("copy_status") == "error":
-                        continue
-                    extensions = parse_extensions_json(
-                        resolve_stored_path(file_entry["extracted_path"], output_dir),
-                        browser,
-                        profile,
-                        file_entry,
-                        addons_metadata,
-                        callbacks,
-                        warning_collector=warning_collector,
+                path = resolve_stored_path(file_entry["extracted_path"], output_dir)
+                logical_path = file_entry.get("logical_path") or ""
+                unread = UnreadParts("Firefox Extensions", logical_path, path)
+                inventory_id = insert_browser_inventory(
+                    evidence_conn,
+                    evidence_id=evidence_id,
+                    browser=browser,
+                    artifact_type="extensions",
+                    run_id=run_id,
+                    extracted_path=inventory_path(path, output_dir),
+                    extraction_status="ok",
+                    extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
+                    logical_path=logical_path,
+                    profile=profile,
+                    partition_index=file_entry.get("partition_index"),
+                    fs_type=file_entry.get("fs_type"),
+                    forensic_path=file_entry.get("forensic_path"),
+                    extraction_tool=manifest_data.get("extraction_tool"),
+                    file_size_bytes=file_entry.get("file_size_bytes"),
+                    file_md5=file_entry.get("md5"),
+                    file_sha256=file_entry.get("sha256"),
+                )
+                try:
+                    records: List[Dict[str, Any]] = []
+                    if self._is_addons_json(file_entry):
+                        listing_urls = parse_addons_json(
+                            path,
+                            warning_collector=warning_collector,
+                            source_file=logical_path,
+                            unread=unread,
+                        )
+                    else:
+                        extensions = parse_extensions_json(
+                            path,
+                            browser,
+                            profile,
+                            file_entry,
+                            listing_urls,
+                            warning_collector=warning_collector,
+                            unread=unread,
+                        )
+                        records = [
+                            self._create_db_record(ext, run_id, known_extensions)
+                            for ext in self._first_of_each_id(extensions, callbacks)
+                        ]
+                    unread.report(callbacks, LOGGER)
+
+                    # An error takes back the rows of the file
+                    with file_unit(evidence_conn) as unit_conn:
+                        count = insert_extensions(unit_conn, evidence_id, records)
+                        # A file read in part is not "ok" (#233)
+                        update_inventory_ingestion_status(
+                            unit_conn,
+                            inventory_id=inventory_id,
+                            status=unread.status,
+                            records_parsed=len(listing_urls) if self._is_addons_json(file_entry) else count,
+                            notes=unread.note,
+                        )
+                    inserted += count
+                    if unread:
+                        failed_files += 1
+
+                except Exception as e:
+                    failed_files += 1
+                    warning_collector.add_file_corrupt(
+                        filename=logical_path, error=str(e), artifact_type="extensions",
                     )
-
-                    for ext in extensions:
-                        if ext.get("extension_id") in seen_ids:
-                            callbacks.on_log(
-                                f"Skipping duplicate: {ext.get('name')} ({ext.get('extension_id')})",
-                                "info"
-                            )
-                            continue
-                        seen_ids.add(ext.get("extension_id"))
-
-                        record = self._create_db_record(ext, run_id, known_extensions)
-                        records.append(record)
-
-        # Batch insert
-        inserted = insert_extensions(evidence_conn, evidence_id, records)
+                    error_msg = f"Failed to ingest {logical_path} (copy {file_entry['extracted_path']}): {e}"
+                    LOGGER.error(error_msg, exc_info=True)
+                    callbacks.on_error(error_msg, "")
+                    update_inventory_ingestion_status(
+                        evidence_conn,
+                        inventory_id=inventory_id,
+                        status="error",
+                        notes=bindable_value(str(e)),
+                    )
 
         # Flush warnings to database
         warning_count = warning_collector.flush_to_database(evidence_conn)
@@ -483,9 +542,31 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         # Report ingested counts and finish statistics tracking
         if stats:
             stats.report_ingested(evidence_id, self.metadata.name, records=inserted, extensions=inserted)
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, status="partial" if failed_files else "success")
 
-        return {"records": inserted, "extensions": inserted, "xpi_files": len(xpi_files)}
+        return {
+            "records": inserted,
+            "extensions": inserted,
+            "xpi_files": len(xpi_files),
+            # The ingestion frame ends a run with failed files "partial"
+            "failed_files": failed_files,
+        }
+
+    @staticmethod
+    def _is_addons_json(file_entry: Dict[str, Any]) -> bool:
+        return (file_entry.get("filename") or "").lower().endswith("addons.json")
+
+    @staticmethod
+    def _first_of_each_id(extensions: List[Dict[str, Any]], callbacks: ExtractorCallbacks) -> List[Dict[str, Any]]:
+        """The extensions of a file, without an entry whose id came before."""
+        first: Dict[str, Dict[str, Any]] = {}
+        for ext in extensions:
+            callbacks.on_log(f"Found extension: {ext['name']}", "info")
+            if first.setdefault(ext["extension_id"], ext) is not ext:
+                callbacks.on_log(f"Skipping duplicate: {ext['name']} ({ext['extension_id']})", "info")
+        return list(first.values())
 
     # =========================================================================
     # Helper Methods
@@ -741,8 +822,11 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             except Exception as e:
                 error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
+                callbacks.on_error(error_msg, "")
                 manifest_data["notes"].append(error_msg)
                 manifest_data["status"] = "partial"
+                if stats:
+                    stats.report_failed(evidence_id, self.metadata.name, files=1)
 
         # Extract XPI files
         for file_info in xpi_files:
@@ -768,8 +852,11 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             except Exception as e:
                 error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
                 LOGGER.error(error_msg, exc_info=True)
+                callbacks.on_error(error_msg, "")
                 manifest_data["notes"].append(error_msg)
                 manifest_data["status"] = "partial"
+                if stats:
+                    stats.report_failed(evidence_id, self.metadata.name, files=1)
 
         return progress
 
@@ -876,8 +963,9 @@ class FirefoxExtensionsExtractor(BaseExtractor):
         known_extensions: Dict
     ) -> Dict:
         """Create a database record from parsed extension info."""
-        # Calculate permission risk
-        permissions = ext.get("permissions", [])
+        # Calculate permission risk from the names; the list is stored whole
+        stored_permissions = ext.get("permissions", [])
+        permissions = [name for name in stored_permissions if isinstance(name, str)]
         host_permissions = ext.get("host_permissions", [])
         risk_level = calculate_risk_level(permissions, host_permissions)
 
@@ -906,7 +994,8 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             known_extensions
         )
 
-        return {
+        # The texts come from the evidence: characters SQLite cannot store
+        return bindable_record({
             "browser": ext.get("browser"),
             "profile": ext.get("profile"),
             "extension_id": ext.get("extension_id"),
@@ -915,9 +1004,9 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             "description": self._normalize_text_field(ext.get("description")),
             "author": self._normalize_text_field(ext.get("author")),
             "homepage_url": self._normalize_text_field(ext.get("homepage_url")),
-            "enabled": ext.get("enabled", 1),
+            "enabled": ext.get("enabled"),
             "manifest_version": ext.get("manifest_version"),
-            "permissions": json.dumps(permissions) if permissions else None,
+            "permissions": json.dumps(stored_permissions) if stored_permissions else None,
             "host_permissions": json.dumps(host_permissions) if host_permissions else None,
             "content_scripts": None,  # Not available in extensions.json
             "install_time": ext.get("install_time_utc") or ext.get("install_time"),
@@ -932,4 +1021,4 @@ class FirefoxExtensionsExtractor(BaseExtractor):
             "logical_path": ext.get("logical_path"),
             "forensic_path": ext.get("forensic_path"),
             "notes": self._normalize_text_field(known_match.get("notes") if known_match else None),
-        }
+        })

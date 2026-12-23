@@ -217,18 +217,16 @@ def sync_data(out: Path, mp):
 
 def transport_security(out: Path, mp):
     path = out / "SiteSecurityServiceState.txt"
-    # The last line has too few fields: an extraction warning
+    # The type of the last line is not known: an extraction warning
     path.write_text("a.example:HSTS\t0\t19000\t1893456000000,1,0\nb.example:HSTS\t0\t19001\t1893456000000,1,1\n"
-                    "broken line\n")
+                    "c.example:OTHER\t0\t19001\t1893456000000,1,1\n")
     write_manifest(out, [_entry(path, "transport_security")])
 
 
 def config(out: Path, mp):
     path = out / "prefs.js"
     path.write_text('user_pref("browser.startup.homepage", "https://example.org");\n'
-                    'user_pref("browser.startup.page", 3);\nuser_pref("network.proxy.type", 1);\n'
-                    # Not a preference statement: an extraction warning
-                    'unknown_statement("x", 1);\n')
+                    'user_pref("browser.startup.page", 3);\nuser_pref("network.proxy.type", 1);\n')
     search = out / "search.json.mozlz4"
     search.write_bytes(b"mozLz40\x00" + lz4.block.compress(json.dumps({
         "version": 14,
@@ -435,7 +433,7 @@ FIXTURES = {
     "firefox_permissions": ReingestFixture(permissions, ("site_permissions", "extraction_warnings")),
     "firefox_sync_data": ReingestFixture(sync_data, ("sync_data",)),
     "firefox_transport_security": ReingestFixture(transport_security, ("hsts_entries", "extraction_warnings")),
-    "firefox_config": ReingestFixture(config, ("browser_config", "extraction_warnings")),
+    "firefox_config": ReingestFixture(config, ("browser_config",)),
     "firefox_profiles": ReingestFixture(
         profiles, ("firefox_profiles", "firefox_installs", "firefox_containers", "extraction_warnings"),
     ),
@@ -445,7 +443,7 @@ FIXTURES = {
         ("local_storage", "indexeddb_databases", "indexeddb_entries", "urls", "emails", "storage_tokens",
          "browser_cache_inventory", "extraction_warnings"),
     ),
-    "firefox_extensions": ReingestFixture(extensions, ("browser_extensions",)),
+    "firefox_extensions": ReingestFixture(extensions, ("browser_extensions", "browser_cache_inventory")),
     "tor_state": ReingestFixture(tor_state, ("tor_state", "extraction_warnings")),
     "cache_firefox": ReingestFixture(cache, ("urls", "firefox_cache_index")),
 }

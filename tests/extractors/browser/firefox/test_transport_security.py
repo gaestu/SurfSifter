@@ -26,6 +26,7 @@ from extractors._shared.file_list_discovery import (
     FILE_LIST_REQUIRED_TITLE,
     FileListQueryError,
 )
+from extractors._shared.unread_parts import PartNotRead
 from extractors.browser.firefox.transport_security import FirefoxTransportSecurityExtractor
 from extractors.browser.firefox.transport_security import extractor as extractor_module
 from extractors.browser.firefox.transport_security._parsers import (
@@ -330,7 +331,7 @@ class TestExtractionPerPartition:
             output_dir, evidence_db, case_context.evidence_id, {}, callbacks
         ).counts
 
-        assert counts == {"urls": 1, "hsts_entries": 1}
+        assert counts == {"urls": 1, "hsts_entries": 1, "failed_files": 0}
         rows = get_hsts_entries(evidence_db, case_context.evidence_id)
         assert len(rows) == 1
         assert rows[0]["decoded_host"] == "partition-two.example"
@@ -365,7 +366,7 @@ class TestExtractionPerPartition:
             output_dir, evidence_db, case_context.evidence_id, {}, callbacks
         ).counts
 
-        assert counts == {"urls": 1, "hsts_entries": 1}
+        assert counts == {"urls": 1, "hsts_entries": 1, "failed_files": 1}
         warnings = get_extraction_warnings_by_run(
             evidence_db, case_context.evidence_id, extractor.metadata.name, manifest["run_id"]
         )
@@ -674,7 +675,7 @@ class TestFailuresAreVisible:
             output_dir, evidence_db, case_context.evidence_id, {}, callbacks
         ).counts
 
-        assert counts == {"urls": 0, "hsts_entries": 0}
+        assert counts == {"urls": 0, "hsts_entries": 0, "failed_files": 1}
         callbacks.on_error.assert_called_once()
         assert "safety limit" in callbacks.on_error.call_args.args[0]
 
@@ -915,7 +916,7 @@ class TestHstsEntriesKey:
         counts = self._ingest(extractor, output_dir, evidence_db, case_context, callbacks).counts
 
         rows = get_hsts_entries(evidence_db, case_context.evidence_id)
-        assert counts == {"urls": 4, "hsts_entries": 4}
+        assert counts == {"urls": 4, "hsts_entries": 4, "failed_files": 0}
         assert len(rows) == 4
         shared = sorted(
             (r["partition_index"], r["expiry"], r["include_subdomains"], r["forensic_path"])
@@ -962,7 +963,7 @@ class TestHstsEntriesKey:
         counts = self._ingest(extractor, output_dir, evidence_db, case_context, callbacks).counts
 
         rows = get_hsts_entries(evidence_db, case_context.evidence_id)
-        assert counts == {"urls": 3, "hsts_entries": 3}
+        assert counts == {"urls": 3, "hsts_entries": 3, "failed_files": 0}
         assert len(rows) == 3
         example = sorted(
             (r["entry_type"], r["expiry"], r["include_subdomains"])
@@ -1079,9 +1080,9 @@ class TestOriginAttributes:
     def test_empty_host_is_a_format_error(self):
         collector = Mock()
 
-        entries = self._parse(f"{SUFFIX_NEWS}:HSTS\t0\t19000\t1893456000000,1,0\n", collector)
+        with pytest.raises(PartNotRead, match="line 1 has no host"):
+            self._parse(f"{SUFFIX_NEWS}:HSTS\t0\t19000\t1893456000000,1,0\n", collector)
 
-        assert entries == []
         values = [c.kwargs["item_value"] for c in collector.add_warning.call_args_list]
         assert "empty_host" in values
 
@@ -1142,7 +1143,7 @@ class TestOriginAttributesIngestion:
             + f"tracker.example{SUFFIX_SHOP}:HSTS\t0\t19701\t1893456000000,1,1\n".encode(),
         )
 
-        assert counts.counts == {"urls": 3, "hsts_entries": 3}
+        assert counts.counts == {"urls": 3, "hsts_entries": 3, "failed_files": 0}
         rows = get_hsts_entries(evidence_db, case_context.evidence_id)
         assert {r["decoded_host"] for r in rows} == {"tracker.example"}
         by_key = {r["hashed_host"]: r for r in rows}

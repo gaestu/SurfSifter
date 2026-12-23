@@ -70,14 +70,16 @@ from .._patterns import (
 )
 from .._profile_search import ProfileSearch, find_profiles
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_parts import UnreadParts
 from ._parsers import (
-    decompress_session_file,
+    load_session_file,
     parse_session_data,
     collect_all_urls,
 )
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
+from core.database.helpers.sql_utils import bindable_value
 from core.database import (
     insert_session_windows,
     insert_session_tabs,
@@ -88,7 +90,7 @@ from core.database import (
     update_inventory_ingestion_status,
     insert_urls,
 )
-from extractors._shared.extraction_warnings import ExtractionWarningCollector
+from extractors._shared.extraction_warnings import WARNINGS_PER_FILE, ExtractionWarningCollector
 from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.firefox.sessions")
@@ -118,6 +120,13 @@ class FirefoxSessionsExtractor(BaseExtractor):
         "browser_cache_inventory",
         "extraction_warnings",
     )
+    # Earlier versions stored values of another type than Firefox writes as
+    # they are, true as a time in 1970, and any value of pinned as true or
+    # false (#233)
+    ingestion_not_compared = {
+        "session_tabs": ("title", "pinned", "group_id", "last_accessed_utc", "created_at_utc"),
+        "closed_tabs": ("title", "original_tab_index", "closed_at_utc"),
+    }
 
     SUPPORTED_BROWSERS = list(FIREFOX_BROWSERS.keys())
 
@@ -275,6 +284,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
                             except Exception as e:
                                 error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
                                 LOGGER.error(error_msg, exc_info=True)
+                                callbacks.on_error(error_msg, "")
                                 manifest_data["notes"].append(error_msg)
                                 manifest_data["status"] = "partial"
                                 if stats:
@@ -364,6 +374,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
             extractor_name=self.metadata.name,
             run_id=run_id,
             evidence_id=evidence_id,
+            limit_per_file=WARNINGS_PER_FILE,
         )
 
         # Start statistics tracking
@@ -390,6 +401,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
             "urls": 0,
             "form_data": 0,
         }
+        failed_files = 0
 
         callbacks.on_progress(0, len(files), "Parsing session files")
 
@@ -429,7 +441,9 @@ class FirefoxSessionsExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                # An error takes back the rows of the file
+                # What cannot be read is left out and reported (#233); an
+                # error takes back the rows of the file
+                unread = UnreadParts("Firefox Sessions", file_entry["logical_path"], db_path)
                 with file_unit(evidence_conn) as unit_conn:
                     counts = self._parse_session_file(
                         db_path,
@@ -439,21 +453,28 @@ class FirefoxSessionsExtractor(BaseExtractor):
                         unit_conn,
                         callbacks,
                         warning_collector=warning_collector,
+                        unread=unread,
+                    )
+                    # A file read in part is not "ok" (#233)
+                    update_inventory_ingestion_status(
+                        unit_conn,
+                        inventory_id=inventory_id,
+                        status=unread.status,
+                        records_parsed=sum(counts.values()),
+                        notes=unread.note,
                     )
 
                 for key in totals:
                     totals[key] += counts.get(key, 0)
-
-                total_records = sum(counts.values())
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=total_records,
-                )
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to ingest {file_entry['extracted_path']}: {e}"
+                failed_files += 1
+                error_msg = (
+                    f"Failed to ingest {file_entry['logical_path']} "
+                    f"(copy {file_entry['extracted_path']}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
@@ -462,7 +483,7 @@ class FirefoxSessionsExtractor(BaseExtractor):
                         evidence_conn,
                         inventory_id=inventory_id,
                         status="error",
-                        notes=str(e),
+                        notes=bindable_value(str(e)),
                     )
 
         # Flush schema warnings to database
@@ -476,9 +497,12 @@ class FirefoxSessionsExtractor(BaseExtractor):
 
         if stats:
             stats.report_ingested(evidence_id, self.metadata.name, records=total_all, **totals)
-            stats.finish_run(evidence_id, self.metadata.name, "success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, "partial" if failed_files else "success")
 
-        return totals
+        # The ingestion frame ends a run with failed files "partial"
+        return {**totals, "failed_files": failed_files}
 
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
@@ -728,36 +752,37 @@ class FirefoxSessionsExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: UnreadParts,
     ) -> Dict[str, int]:
-        """Parse Firefox session file and insert records."""
+        """Parse Firefox session file and insert records. What cannot be read
+        is added to ``unread`` and reported; raises when nothing was read."""
         counts = {"windows": 0, "tabs": 0, "history": 0, "closed_tabs": 0, "urls": 0, "form_data": 0}
 
-        file_type = file_entry.get("file_type", "")
         browser = file_entry["browser"]
         profile = file_entry.get("profile", "default")
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
 
-        # Decompress and parse session file
-        session_data = decompress_session_file(file_path, file_type, warning_collector)
-
-        if session_data is None:
-            # The file is reported by the caller; the extraction warnings say why
-            raise RuntimeError("Could not read the session file")
-        if not session_data:
-            LOGGER.warning("No session data parsed from %s", file_path)
-            return counts
-
-        # Parse session data into records
-        parsed = parse_session_data(
-            session_data,
-            file_entry,
-            run_id,
-            evidence_id,
-            browser,
-            profile,
-            discovered_by,
-            warning_collector,
-        )
+        try:
+            session_data, json_size = load_session_file(file_path)
+            parsed = parse_session_data(
+                session_data,
+                file_entry,
+                run_id,
+                browser,
+                profile,
+                discovered_by,
+                warning_collector,
+                json_size=json_size,
+                unread=unread,
+            )
+        except Exception as e:
+            if warning_collector:
+                warning_collector.add_file_corrupt(
+                    filename=file_entry["logical_path"], error=str(e), artifact_type="sessions",
+                )
+            # The file is reported by the caller
+            raise
+        unread.report(callbacks, LOGGER)
 
         # Insert window records
         if parsed["windows"]:
@@ -796,7 +821,6 @@ class FirefoxSessionsExtractor(BaseExtractor):
             parsed["tabs"],
             parsed["history"],
             parsed["closed_tabs"],
-            browser,
             profile,
             run_id,
             discovered_by,

@@ -59,7 +59,8 @@ from ...._shared.file_list_discovery import (
     abort_extraction,
     abort_on_file_list_error,
 )
-from ...._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.extraction_warnings import WARNINGS_PER_FILE, ExtractionWarningCollector
+from ...._shared.unread_parts import UnreadParts
 from ._patterns import (
     TOR_ARTIFACT_PATTERNS,
     get_all_tor_patterns,
@@ -76,6 +77,7 @@ from core.database import (
     insert_browser_inventory,
     update_inventory_ingestion_status,
 )
+from core.database.helpers.sql_utils import bindable_value
 from core.database.helpers.browser_config import (
     insert_browser_configs,
     insert_tor_states,
@@ -280,6 +282,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
                             except Exception as e:
                                 error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
                                 LOGGER.error(error_msg, exc_info=True)
+                                callbacks.on_error(error_msg, "")
                                 manifest_data["notes"].append(error_msg)
                                 manifest_data["status"] = "partial"
                                 if stats:
@@ -378,6 +381,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
             extractor_name=self.metadata.name,
             run_id=run_id,
             evidence_id=evidence_id,
+            limit_per_file=WARNINGS_PER_FILE,
         )
 
         stats = StatisticsCollector.instance()
@@ -394,6 +398,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
         total_files = 0
         total_config_records = 0
         total_state_records = 0
+        failed_files = 0
 
         callbacks.on_progress(0, len(files), "Parsing Tor state files")
 
@@ -437,58 +442,54 @@ class FirefoxTorStateExtractor(BaseExtractor):
                     file_sha256=file_entry.get("sha256"),
                 )
 
-                records_parsed = 0
-                notes = None
+                config_records = state_records = 0
+                summary: Dict[str, Any] = {}
                 file_type = file_entry.get("file_type")
                 source_path = file_entry.get("logical_path", "")
+                unread = UnreadParts("Tor State", source_path, file_path)
 
                 # Parse based on file type; an error takes back the rows of the file
-                summary: Dict[str, Any] = {}
-                if file_type == "torrc":
-                    with file_unit(evidence_conn) as unit_conn:
+                with file_unit(evidence_conn) as unit_conn:
+                    if file_type == "torrc":
                         config_records, summary = self._ingest_torrc(
                             file_path, source_path, file_entry, run_id, evidence_id, unit_conn,
-                            warning_collector=warning_collector,
+                            warning_collector=warning_collector, unread=unread,
                         )
-                    total_config_records += config_records
-                    records_parsed = config_records
-                    notes = json.dumps(summary, sort_keys=True)
-
-                elif file_type == "state":
-                    with file_unit(evidence_conn) as unit_conn:
+                    elif file_type == "state":
                         state_records, summary = self._ingest_state_file(
                             file_path, source_path, file_entry, run_id, evidence_id, unit_conn,
-                            warning_collector=warning_collector,
+                            warning_collector=warning_collector, unread=unread,
                         )
-                    total_state_records += state_records
-                    records_parsed = state_records
-                    notes = json.dumps(summary, sort_keys=True)
+                    elif file_type == "cached":
+                        # Basic cached file analysis
+                        summary = parse_cached_file(
+                            file_path, source_path, file_type,
+                            warning_collector=warning_collector,
+                        )["summary"]
+                    unread.report(callbacks, LOGGER)
 
-                elif file_type == "cached":
-                    # Basic cached file analysis
-                    parsed = parse_cached_file(
-                        file_path, source_path, file_type,
-                        warning_collector=warning_collector,
+                    # A file read in part is not "ok" (#233)
+                    notes = [unread.note, json.dumps(summary, sort_keys=True) if summary else None]
+                    update_inventory_ingestion_status(
+                        unit_conn,
+                        inventory_id=inventory_id,
+                        status=unread.status,
+                        records_parsed=config_records + state_records,
+                        notes="; ".join(filter(None, notes)) or None,
                     )
-                    summary = parsed.get("summary", {})
-                    notes = json.dumps(summary, sort_keys=True)
 
-                # The parsers name a file they could not read in the summary
-                if summary.get("error"):
-                    callbacks.on_error(f"Could not read {source_path or file_path.name}", str(summary["error"]))
-
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=records_parsed,
-                    notes=notes,
-                )
-
+                total_config_records += config_records
+                total_state_records += state_records
                 total_files += 1
+                if unread:
+                    failed_files += 1
 
             except Exception as e:
-                error_msg = f"Failed to ingest {file_entry.get('extracted_path')}: {e}"
+                failed_files += 1
+                error_msg = (
+                    f"Failed to ingest {file_entry.get('logical_path')} "
+                    f"(copy {file_entry.get('extracted_path')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
 
@@ -497,7 +498,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
                         evidence_conn,
                         inventory_id=inventory_id,
                         status="error",
-                        notes=str(e),
+                        notes=bindable_value(str(e)),
                     )
 
         # Flush warnings to database
@@ -510,12 +511,16 @@ class FirefoxTorStateExtractor(BaseExtractor):
         total_records = total_config_records + total_state_records
         if stats:
             stats.report_ingested(evidence_id, self.metadata.name, records=total_records, files=total_files)
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, status="partial" if failed_files else "success")
 
         return {
             "files": total_files,
             "config_records": total_config_records,
             "state_records": total_state_records,
+            # The ingestion frame ends a run with failed files "partial"
+            "failed_files": failed_files,
         }
 
     # -------------------------------------------------------------------------
@@ -790,6 +795,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
         evidence_conn,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: UnreadParts,
     ) -> tuple[int, Dict]:
         """
         Parse torrc and insert into browser_config table.
@@ -797,7 +803,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
         Returns:
             Tuple of (record_count, summary_dict)
         """
-        parsed = parse_torrc(file_path, source_path, warning_collector=warning_collector)
+        parsed = parse_torrc(file_path, source_path, warning_collector=warning_collector, unread=unread)
 
         if not parsed["records"]:
             return 0, parsed["summary"]
@@ -832,6 +838,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
         evidence_conn,
         *,
         warning_collector: Optional[ExtractionWarningCollector] = None,
+        unread: UnreadParts,
     ) -> tuple[int, Dict]:
         """
         Parse Tor state file and insert into tor_state table.
@@ -839,7 +846,7 @@ class FirefoxTorStateExtractor(BaseExtractor):
         Returns:
             Tuple of (record_count, summary_dict)
         """
-        parsed = parse_state_file(file_path, source_path, warning_collector=warning_collector)
+        parsed = parse_state_file(file_path, source_path, warning_collector=warning_collector, unread=unread)
 
         if not parsed["records"]:
             return 0, parsed["summary"]

@@ -6,6 +6,7 @@ import json
 import pytest
 
 from core.database import get_firefox_containers, get_firefox_installs, get_firefox_profiles
+from extractors._shared.unread_parts import UnreadParts
 from extractors.browser.firefox._profiles_ini import MAX_INI_BYTES
 from extractors.browser.firefox.profiles._parsers import (
     Problem,
@@ -75,8 +76,16 @@ def test_section_behind_a_gap_is_kept_and_marked():
     assert [(item.section, item.behind_gap) for item in content.profiles] == [("Profile0", False), ("Profile2", True)]
 
 
+def unread_parts() -> UnreadParts:
+    return UnreadParts("Firefox Profiles", "/file", "copy")
+
+
 def test_unknown_parts_of_profiles_ini_are_named():
-    content = parse_profiles_ini(b"[Profile0]\nPath=a\nNew=1\n[Other]\nx=1\n[BackgroundTasksProfiles]\nx=y\nlost\n")
+    unread = unread_parts()
+    content = parse_profiles_ini(
+        b"[Profile0]\nPath=a\nNew=1\n[Other]\nx=1\n[BackgroundTasksProfiles]\nx=y\nlost\n", unread=unread,
+    )
+    assert unread.note == "lines of the file: 1 line(s) not read, the first: line 8: lost"
     assert Problem("unknown_key", "New", "section ProfileN") in content.problems
     assert Problem("unknown_key", "[Other]", "section") in content.problems
     assert [item.item for item in content.problems if item.kind == "ignored_lines"] == ["1 line(s)"]
@@ -128,12 +137,18 @@ def test_containers_of_every_version():
 
 
 def test_wrong_values_of_containers_json_are_named_and_cost_no_other_container():
+    unread = unread_parts()
     content = parse_containers_json(containers_json(
         {"userContextId": "1"}, "text", {"userContextId": True}, {"userContextId": 2**32}, {"userContextId": -1},
         {"userContextId": 3, "icon": 5, "name": None, "extra": 1},
         siteAssociations={"a.example": "x", "gone.example": 6},
         other=1,
-    ))
+    ), unread=unread)
+    assert unread.note == "; ".join([
+        "sites of the containers: 1 site(s) not read, the first: no valid container for a.example",
+        "containers: 5 container(s) not read, the first: the container has no valid number (userContextId)",
+        "containers: 1 value(s) of kept container(s) not read, the first: icon of container 3 is a number",
+    ])
     assert [row["user_context_id"] for row in content.containers] == [3]
     assert "icon" not in content.containers[0]
     assert {(item.kind, item.item) for item in content.problems} == {

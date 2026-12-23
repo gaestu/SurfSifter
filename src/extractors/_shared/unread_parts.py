@@ -61,6 +61,7 @@ __all__ = [
     "read_all",
     "read_rows",
     "require_tables",
+    "row_not_read",
     "table_columns",
     "text_encoding",
     "value_not_read",
@@ -218,6 +219,16 @@ def value_not_read(error: Exception, part: str, unread: Optional[UnreadParts], u
     unread.values(part, unit).add(error)
 
 
+def row_not_read(error: Exception, part: str, unread: Optional[UnreadParts], unit: str = "row(s)") -> None:
+    """Count a row of ``part`` that is left out. Without ``unread`` it is
+    raised, as ``PartNotRead``."""
+    if unread is None:
+        if isinstance(error, PartNotRead):
+            raise error
+        raise PartNotRead(str(error)) from error
+    unread.rows(part, unit).add(error)
+
+
 def error_text(error: BaseException) -> str:
     """The text of the SQLite error behind ``error`` (``safe_execute`` puts
     "Query execution failed: " before it)."""
@@ -286,6 +297,10 @@ class TextLimit:
     @property
     def refused_too_often(self) -> bool:
         return self._refused > _REFUSED_TOO_OFTEN * self.limit
+
+    def allows(self, length: int) -> bool:
+        """Whether a text of this length would be taken."""
+        return length <= self._left
 
     @classmethod
     def of(cls, conn: sqlite3.Connection) -> "TextLimit":

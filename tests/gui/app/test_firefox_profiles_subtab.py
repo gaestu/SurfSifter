@@ -170,12 +170,25 @@ def test_menu_of_a_row_has_no_tag_entry(subtab) -> None:
 def test_texts_of_odd_values() -> None:
     assert sites_text({"site_associations": '[{"site": "a", "include_subdomains": true}, {"site": "b"}]'}) == (
         "a (with subdomains), b")
+    # The file had a value that could not be read (#233)
+    assert sites_text({"site_associations": '[{"site": "a", "include_subdomains": null}]'}) == "a (subdomains: unknown)"
     assert sites_text({"site_associations": "{broken"}) == "{broken"
     assert sites_text({"site_associations": "[1]"}) == "[1]"
     assert default_text({"is_default": 0}) == ""
     assert default_text({"is_default": 1, "default_of_installs": "A"}) == "Of an installation, Default=1"
     many = sites_text({"site_associations": json.dumps([{"site": str(number)} for number in range(250)])})
     assert many.endswith("199 and 50 more")
+
+
+@pytest.mark.parametrize("pinned, shown", [(1, "Yes"), (0, "No"), (None, "Unknown")])
+def test_a_tab_whose_pinned_state_was_not_read(qtbot, pinned, shown) -> None:
+    row = {"url": "https://a.example/", "pinned": pinned}
+    model = SessionTabsTableModel(None, 1, "x")
+    model._rows = [row]
+    assert model.data(model.index(0, model.COL_PINNED), Qt.DisplayRole) == shown
+    dialog = SessionDetailsDialog(row)
+    qtbot.addWidget(dialog)
+    assert fields(dialog)["Pinned:"] == shown
 
 
 def test_a_very_long_text_is_cut_in_the_tooltip_and_the_dialog(qtbot) -> None:

@@ -90,6 +90,7 @@ def _file_entry(directory: Path, index: int) -> dict:
 
 # Keys beyond the generic entry, by "<family>.<artifact>".
 #   entry: replaces keys of each file entry
+#   manifest: more keys of the manifest itself
 #   files_key: the manifest key of the file list
 #   run_dir: the manifest is in a folder named after the run
 #   absolute: extracted_path is an absolute path
@@ -98,6 +99,8 @@ def _file_entry(directory: Path, index: int) -> dict:
 MANIFESTS: dict[str, dict] = {
     "chromium.cache": {"run_dir": True, "output_relative": True, "entry": {"artifact_type": "cache_simple"}},
     "firefox.cache": {"run_dir": True, "entry": {"artifact_type": "cache_firefox", "browser": "firefox"}},
+    "firefox.extensions": {"entry": {"browser": "firefox", "filename": "extensions.json"},
+                           "manifest": {"extractor": "firefox_extensions"}},
     "firefox.permissions": {"absolute": True},
     "firefox.profiles": {"entry": {"browser": "firefox", "file_type": "containers_json"}},
     "firefox.storage": {
@@ -135,6 +138,7 @@ def _generic_run(output_dir: Path, spec: dict, *, with_run_id: bool = True) -> N
         "status": "ok",
         "extraction_timestamp_utc": TIMESTAMP,
         spec.get("files_key", "files"): files,
+        **spec.get("manifest", {}),
     }
     if with_run_id:
         manifest["run_id"] = RUN_ID

@@ -466,14 +466,13 @@ def read_profiles_ini_files(
             with open_listed_partition(evidence_fs, partition) as partition_fs:
                 for match in matches:
                     try:
-                        content = read_small_file(partition_fs, match.file_path, match).content
+                        ini = parse_ini(read_small_file(partition_fs, match.file_path, match).content)
+                        ini.require_section()
                     except Exception as exc:
                         LOGGER.warning("Reading a profiles.ini failed: %s", exc)
                         notes.append(_unread_note(match.file_path, partition, str(exc)))
                         continue
-                    files.append(ProfilesIni(
-                        match.file_path, partition, browser_of_ini(match.file_path), parse_ini(content),
-                    ))
+                    files.append(ProfilesIni(match.file_path, partition, browser_of_ini(match.file_path), ini))
         except PartitionUnavailable as exc:
             notes.extend(_unread_note(match.file_path, partition, exc.reason) for match in matches)
     return files

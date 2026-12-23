@@ -63,13 +63,14 @@ from ...._shared.file_list_discovery import (
     abort_extraction,
     abort_on_file_list_error,
 )
-from ...._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.extraction_warnings import WARNINGS_PER_FILE, ExtractionWarningCollector
+from ...._shared.unread_parts import UnreadParts
 from ...._shared.log_text import EVIDENCE_TEXT_LIMIT, log_safe
 from .._patterns import (
     FIREFOX_BROWSERS,
 )
 from .._profile_search import ProfileSearch, find_profiles
-from ._parsers import parse_firefox_sync
+from ._parsers import load_signed_in_user, parse_firefox_sync
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
@@ -289,6 +290,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                             except Exception as e:
                                 error_msg = f"Failed to extract {file_info['logical_path']}: {e}"
                                 LOGGER.error(error_msg, exc_info=True)
+                                callbacks.on_error(error_msg, "")
                                 manifest_data["notes"].append(error_msg)
                                 manifest_data["status"] = "partial"
                                 if stats:
@@ -399,6 +401,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
             extractor_name=self.metadata.name,
             run_id=run_id,
             evidence_id=evidence_id,
+            limit_per_file=WARNINGS_PER_FILE,
         )
 
         callbacks.on_progress(0, len(files), "Parsing Firefox sync data")
@@ -409,6 +412,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
         accounts_batch: List[Dict[str, Any]] = []
         devices_batch: List[Dict[str, Any]] = []
         ingestion_cancelled = False
+        failed_files = 0
 
         for i, file_entry in enumerate(files):
             if callbacks.is_cancelled():
@@ -431,6 +435,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
 
                 if not extracted_path.exists():
                     callbacks.on_error("Missing file", str(extracted_path))
+                    failed_files += 1
                     continue
 
                 # Build the inventory row of this file
@@ -461,8 +466,7 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                 inventory_entry["values"] = bindable_record(inventory_entry["values"])
                 inventory_entries.append(inventory_entry)
 
-                content = extracted_path.read_text(encoding="utf-8", errors="replace")
-                data = json.loads(content)
+                data = load_signed_in_user(extracted_path.read_text(encoding="utf-8", errors="replace"))
 
                 browser = file_entry.get("browser", "firefox")
                 profile = file_entry.get("profile", "Default")
@@ -470,11 +474,14 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                 partition_index = file_entry.get("partition_index")
 
                 # Parse Firefox sync data with schema warning support
+                unread = UnreadParts("Firefox Sync Data", source_path, extracted_path)
                 parsed = parse_firefox_sync(
                     data,
                     warning_collector=warning_collector,
                     source_file=source_path,
+                    unread=unread,
                 )
+                unread.report(callbacks, LOGGER)
 
                 # Prepare account records for batch insert
                 for account in parsed.get("accounts", []):
@@ -489,7 +496,10 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                         "profile_path": account.get("profile_path", ""),
                         "last_sync_utc": account.get("last_sync_time"),
                         "last_sync_time": account.get("last_sync_time"),
-                        "sync_enabled": 1 if account.get("sync_enabled") else 0,
+                        # NULL: the setting could not be read
+                        "sync_enabled": (
+                            None if account["sync_enabled"] is None else int(account["sync_enabled"])
+                        ),
                         "sync_types": json.dumps(account.get("synced_types", [])),
                         "synced_types": json.dumps(account.get("synced_types", [])),
                         "raw_data": None,  # the raw JSON is not stored (#162)
@@ -516,23 +526,27 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                         "run_id": run_id,
                     }))
 
-                # Inventory status with parsed counts
-                inventory_entry["status"] = "ok"
+                # Inventory status with parsed counts; a file read in part is
+                # not "ok" (#233)
+                inventory_entry["status"] = unread.status
+                inventory_entry["notes"] = unread.note
+                if unread:
+                    failed_files += 1
                 inventory_entry["records_parsed"] = (
                     len(parsed.get("accounts", [])) + len(parsed.get("devices", []))
                 )
 
-            except json.JSONDecodeError as e:
-                warning_collector.add_json_parse_error(
-                    filename=str(file_entry.get("extracted_path", "unknown")),
-                    error=str(e),
-                )
-                callbacks.on_error(f"JSON parse error in {file_entry.get('extracted_path', 'unknown')}", str(e))
-                if inventory_entry is not None:
-                    inventory_entry["status"] = "error"
-                    inventory_entry["notes"] = bindable_value(str(e))
             except Exception as e:
-                error_msg = f"Failed to parse {file_entry['extracted_path']}: {e}"
+                failed_files += 1
+                if isinstance(e, json.JSONDecodeError):
+                    warning_collector.add_json_parse_error(
+                        filename=file_entry.get("logical_path") or "unknown",
+                        error=str(e),
+                    )
+                error_msg = (
+                    f"Failed to ingest {file_entry.get('logical_path')} "
+                    f"(copy {file_entry.get('extracted_path')}): {e}"
+                )
                 LOGGER.error(error_msg, exc_info=True)
                 callbacks.on_error(error_msg, "")
                 if inventory_entry is not None:
@@ -579,11 +593,14 @@ class FirefoxSyncDataExtractor(BaseExtractor):
                 records=results["accounts"] + results["devices"],
                 accounts=results["accounts"],
             )
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, status="partial" if failed_files else "success")
 
         callbacks.on_step(f"Ingested {results['accounts']} accounts, {results['devices']} devices")
 
-        return results
+        # The ingestion frame ends a run with failed files "partial"
+        return {**results, "failed_files": failed_files}
 
     # ─────────────────────────────────────────────────────────────────
     # Helper Methods
@@ -800,8 +817,9 @@ class FirefoxSyncDataExtractor(BaseExtractor):
             accounts_preview = 0
             devices_preview = 0
             try:
-                data = json.loads(file_content.decode("utf-8", errors="replace"))
-                parsed = parse_firefox_sync(data)
+                data = load_signed_in_user(file_content.decode("utf-8", errors="replace"))
+                # The ingestion reports what of the file cannot be read
+                parsed = parse_firefox_sync(data, unread=UnreadParts("Firefox Sync Data", source_path, dest_path))
                 accounts_preview = len(parsed.get("accounts", []))
                 devices_preview = len(parsed.get("devices", []))
             except Exception:

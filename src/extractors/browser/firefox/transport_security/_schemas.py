@@ -80,8 +80,10 @@ PRTIME_DAYS_TO_SECONDS = 86400  # seconds per day
 # Minimum number of tab-separated fields in a valid line
 MIN_LINE_FIELDS = 4
 
-# Expected number of comma-separated values in data field
-EXPECTED_DATA_PARTS = 3
+# Numbers of comma-separated values in the data field: expiry, state and
+# include_subdomains; Firefox 60 and later also write where the entry comes
+# from (source)
+EXPECTED_DATA_PARTS = (3, 4)
 
 
 # =============================================================================

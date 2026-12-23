@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
 
 from ._schemas import KNOWN_TORRC_DIRECTIVES, KNOWN_STATE_KEYS, get_directive_category
-from core.logging import get_logger
+from extractors._shared.unread_parts import TextLimit, UnreadParts, row_not_read
 
 if TYPE_CHECKING:
     from extractors._shared.extraction_warnings import ExtractionWarningCollector
@@ -26,7 +26,20 @@ __all__ = [
     "parse_cached_file",
 ]
 
-LOGGER = get_logger("extractors.browser.firefox.tor_state._parsers")
+# What a line counts of the ``TextLimit`` beside its text: one can have two
+# characters, its record takes hundreds of bytes
+_RECORD_SIZE = 400
+
+
+def _take_line(limit: TextLimit, line: str, line_num: int, part: str, unread: Optional[UnreadParts]) -> bool:
+    """Whether the file may give one more line; a file made to be large gives
+    millions, and the lines beyond the limit are counted."""
+    try:
+        limit.take_size(_RECORD_SIZE + len(line))
+        return True
+    except ValueError as error:
+        row_not_read(ValueError(f"line {line_num}: {error}"), part, unread, "line(s)")
+        return False
 
 
 def parse_torrc(
@@ -34,6 +47,7 @@ def parse_torrc(
     source_path: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> Dict[str, Any]:
     """
     Parse a torrc configuration file.
@@ -42,6 +56,7 @@ def parse_torrc(
         file_path: Path to extracted torrc file
         source_path: Original source path for provenance
         warning_collector: Optional collector for schema warnings
+        unread: Takes the lines beyond the limit of a file (#233)
 
     Returns:
         Dict with:
@@ -49,27 +64,12 @@ def parse_torrc(
         - records: List of dicts ready for database insertion
         - summary: Summary stats about the config
         - found_directives: Set of all directive names found
+
+    Raises:
+        OSError: The file could not be read
     """
-    try:
-        content = file_path.read_text(encoding="utf-8", errors="replace")
-    except Exception as e:
-        LOGGER.warning("Failed to read torrc at %s: %s", file_path, e)
-        if warning_collector:
-            warning_collector.add_warning(
-                warning_type="file_read_error",
-                category="binary",
-                severity="error",
-                artifact_type="tor_config",
-                source_file=source_path,
-                item_name=str(file_path),
-                item_value=str(e),
-            )
-        return {
-            "settings": {},
-            "records": [],
-            "summary": {"setting_count": 0, "error": str(e)},
-            "found_directives": set(),
-        }
+    content = file_path.read_text(encoding="utf-8", errors="replace")
+    limit = TextLimit(len(content))
 
     settings: Dict[str, List[str]] = {}
     found_directives: Set[str] = set()
@@ -85,11 +85,14 @@ def parse_torrc(
         if "#" in line:
             # Be careful: some values contain # (e.g., bridge fingerprints)
             # Only strip comment if there's whitespace before #
-            comment_match = re.search(r'\s+#', line)
+            comment_match = re.search(r'\s#', line)
             if comment_match:
                 line = line[:comment_match.start()].strip()
 
         if not line:
+            continue
+
+        if not _take_line(limit, line, line_num, "directives", unread):
             continue
 
         # Parse directive and value
@@ -157,6 +160,7 @@ def parse_state_file(
     source_path: str,
     *,
     warning_collector: Optional["ExtractionWarningCollector"] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> Dict[str, Any]:
     """
     Parse a Tor state file.
@@ -172,6 +176,7 @@ def parse_state_file(
         file_path: Path to extracted state file
         source_path: Original source path for provenance
         warning_collector: Optional collector for schema warnings
+        unread: Takes the lines beyond the limit of a file (#233)
 
     Returns:
         Dict with:
@@ -179,27 +184,12 @@ def parse_state_file(
         - records: List of dicts ready for database insertion
         - summary: Summary stats
         - found_keys: Set of all state keys found
+
+    Raises:
+        OSError: The file could not be read
     """
-    try:
-        content = file_path.read_text(encoding="utf-8", errors="replace")
-    except Exception as e:
-        LOGGER.warning("Failed to read state file at %s: %s", file_path, e)
-        if warning_collector:
-            warning_collector.add_warning(
-                warning_type="file_read_error",
-                category="binary",
-                severity="error",
-                artifact_type="tor_state",
-                source_file=source_path,
-                item_name=str(file_path),
-                item_value=str(e),
-            )
-        return {
-            "entries": {},
-            "records": [],
-            "summary": {"entry_count": 0, "error": str(e)},
-            "found_keys": set(),
-        }
+    content = file_path.read_text(encoding="utf-8", errors="replace")
+    limit = TextLimit(len(content))
 
     entries: Dict[str, List[str]] = {}
     found_keys: Set[str] = set()
@@ -208,6 +198,9 @@ def parse_state_file(
         line = line.strip()
 
         if not line:
+            continue
+
+        if not _take_line(limit, line, line_num, "state entries", unread):
             continue
 
         # State file format: KEY VALUE
@@ -297,15 +290,7 @@ def parse_cached_file(
     Returns:
         Dict with summary info about the cached file
     """
-    try:
-        content = file_path.read_bytes()
-    except Exception as e:
-        LOGGER.warning("Failed to read cached file at %s: %s", file_path, e)
-        return {
-            "summary": {"error": str(e)},
-            "records": [],
-        }
-
+    content = file_path.read_bytes()
     size_bytes = len(content)
 
     # Try to decode as text for analysis

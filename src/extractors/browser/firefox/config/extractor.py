@@ -7,11 +7,11 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from PySide6.QtWidgets import QWidget
 
-from ...._shared.extraction_warnings import ExtractionWarningCollector
+from ...._shared.extraction_warnings import WARNINGS_PER_FILE, ExtractionWarningCollector
 from ...._shared.file_list_discovery import (
     abort_on_discovery_error,
     PartitionUnavailable,
@@ -21,7 +21,9 @@ from ...._shared.file_list_discovery import (
     record_skipped_partition,
     require_file_list,
 )
+from ...._shared.file_unit import file_unit
 from ...._shared.listed_file_read import listed_row, read_listed_file
+from ...._shared.unread_parts import UnreadParts
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from ...._shared.extracted_paths import (
@@ -42,6 +44,7 @@ from core.database import (
     update_inventory_ingestion_status,
 )
 from core.database.helpers.browser_config import insert_browser_configs
+from core.database.helpers.sql_utils import bindable_record, bindable_value
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
@@ -296,10 +299,14 @@ class FirefoxConfigExtractor(BaseExtractor):
             extractor_name=self.metadata.name,
             run_id=run_id,
             evidence_id=evidence_id,
+            limit_per_file=WARNINGS_PER_FILE,
         )
 
         total_records = 0
-        buffered_records: List[Dict[str, Any]] = []
+        failed_files = 0
+        # Every file is parsed before the rows of the first one are written:
+        # the note on user.js needs both files of a profile
+        parsed_files: List[Tuple[Dict[str, Any], Path, Union[List[Dict[str, Any]], Exception], UnreadParts]] = []
         callbacks.on_progress(0, len(files), "Parsing Firefox config files")
         try:
             for index, file_entry in enumerate(files):
@@ -322,78 +329,36 @@ class FirefoxConfigExtractor(BaseExtractor):
                 # The stored path is relative to the output folder; one of an
                 # earlier version is absolute and is mapped to it (#174)
                 extracted_path = resolve_stored_path(file_entry["extracted_path"], output_dir)
-
-                inventory_id = insert_browser_inventory(
-                    evidence_conn,
-                    evidence_id=evidence_id,
-                    browser=file_entry["browser"],
-                    artifact_type="config",
-                    run_id=run_id,
-                    extracted_path=inventory_path(extracted_path, output_dir),
-                    extraction_status="ok",
-                    extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
-                    logical_path=file_entry["logical_path"],
-                    profile=file_entry.get("profile"),
-                    partition_index=file_entry.get("partition_index"),
-                    fs_type=file_entry.get("fs_type"),
-                    forensic_path=file_entry.get("forensic_path"),
-                    extraction_tool=manifest_data.get("extraction_tool"),
-                    file_size_bytes=file_entry.get("file_size_bytes"),
-                    file_md5=file_entry.get("md5"),
-                    file_sha256=file_entry.get("sha256"),
-                )
-
+                unread = UnreadParts("Firefox Browser Config", file_entry["logical_path"], extracted_path)
+                parsed: Union[List[Dict[str, Any]], Exception]
                 try:
                     self._validate_config_file_size(extracted_path, file_entry)
-                    file_records = self._parse_file(extracted_path, file_entry, run_id, warning_collector)
-                except ValueError as exc:
-                    warning_collector.add_warning(
-                        warning_type="file_corrupt",
-                        item_name=file_entry["logical_path"],
-                        severity="warning",
-                        category="json",
+                    parsed = self._parse_file(extracted_path, file_entry, run_id, warning_collector, unread)
+                    # A file of which something was not read and that gave no
+                    # row is one that could not be ingested (#233)
+                    unread.raise_if_nothing(parsed)
+                except Exception as exc:
+                    parsed = exc
+                    warning_collector.add_file_corrupt(
+                        filename=file_entry["logical_path"],
+                        error=str(exc),
                         artifact_type=file_entry.get("file_type"),
-                        source_file=file_entry["logical_path"],
-                        item_value=str(exc),
                     )
-                    callbacks.on_error(f"Could not read {file_entry['logical_path']}", str(exc))
-                    update_inventory_ingestion_status(
-                        evidence_conn,
-                        inventory_id=inventory_id,
-                        status="error",
-                        notes=str(exc),
-                    )
-                    continue
-                except OSError as exc:
-                    warning_collector.add_warning(
-                        warning_type="file_corrupt",
-                        item_name=file_entry["logical_path"],
-                        severity="error",
-                        category="json",
-                        artifact_type=file_entry.get("file_type"),
-                        source_file=file_entry["logical_path"],
-                        item_value=str(exc),
-                    )
-                    callbacks.on_error(f"Could not read {file_entry['logical_path']}", str(exc))
-                    update_inventory_ingestion_status(
-                        evidence_conn,
-                        inventory_id=inventory_id,
-                        status="error",
-                        notes=str(exc),
-                    )
-                    continue
+                parsed_files.append((file_entry, extracted_path, parsed, unread))
 
-                buffered_records.extend(file_records)
-
-                update_inventory_ingestion_status(
-                    evidence_conn,
-                    inventory_id=inventory_id,
-                    status="ok",
-                    records_parsed=len(file_records),
+            self._annotate_user_js_overrides(
+                [record for _, _, parsed, _ in parsed_files if isinstance(parsed, list) for record in parsed]
+            )
+            for file_entry, extracted_path, parsed, unread in parsed_files:
+                if callbacks.is_cancelled():
+                    break
+                written = self._write_file(
+                    evidence_conn, evidence_id, output_dir, manifest_data,
+                    file_entry, extracted_path, parsed, unread, callbacks,
                 )
-
-            self._annotate_user_js_overrides(buffered_records)
-            total_records = insert_browser_configs(evidence_conn, evidence_id, buffered_records) if buffered_records else 0
+                total_records += written or 0
+                if written is None or unread:
+                    failed_files += 1
         finally:
             warning_collector.flush_to_database(evidence_conn)
 
@@ -406,9 +371,72 @@ class FirefoxConfigExtractor(BaseExtractor):
                 records=total_records,
                 config_records=total_records,
             )
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, status="partial" if failed_files else "success")
 
-        return {"records": total_records, "config_records": total_records}
+        # The ingestion frame ends a run with failed files "partial"
+        return {"records": total_records, "config_records": total_records, "failed_files": failed_files}
+
+    def _write_file(
+        self,
+        evidence_conn,
+        evidence_id: int,
+        output_dir: Path,
+        manifest_data: Dict[str, Any],
+        file_entry: Dict[str, Any],
+        extracted_path: Path,
+        parsed: Union[List[Dict[str, Any]], Exception],
+        unread: UnreadParts,
+        callbacks: ExtractorCallbacks,
+    ) -> Optional[int]:
+        """Write the rows of one file, all or none, and its inventory row.
+        Returns the number of rows; None: the file could not be ingested."""
+        inventory_id = insert_browser_inventory(
+            evidence_conn,
+            evidence_id=evidence_id,
+            browser=file_entry["browser"],
+            artifact_type="config",
+            run_id=manifest_data["run_id"],
+            extracted_path=inventory_path(extracted_path, output_dir),
+            extraction_status="ok",
+            extraction_timestamp_utc=manifest_data["extraction_timestamp_utc"],
+            logical_path=file_entry["logical_path"],
+            profile=file_entry.get("profile"),
+            partition_index=file_entry.get("partition_index"),
+            fs_type=file_entry.get("fs_type"),
+            forensic_path=file_entry.get("forensic_path"),
+            extraction_tool=manifest_data.get("extraction_tool"),
+            file_size_bytes=file_entry.get("file_size_bytes"),
+            file_md5=file_entry.get("md5"),
+            file_sha256=file_entry.get("sha256"),
+        )
+        try:
+            if isinstance(parsed, Exception):
+                raise parsed
+            unread.report(callbacks, LOGGER)
+            with file_unit(evidence_conn) as unit_conn:
+                count = insert_browser_configs(unit_conn, evidence_id, map(bindable_record, parsed))
+                # A file read in part is not "ok" (#233)
+                update_inventory_ingestion_status(
+                    unit_conn,
+                    inventory_id=inventory_id,
+                    status=unread.status,
+                    records_parsed=count,
+                    notes=unread.note,
+                )
+        except Exception as exc:
+            error_msg = f"Failed to ingest {file_entry['logical_path']} (copy {file_entry['extracted_path']}): {exc}"
+            LOGGER.error(error_msg, exc_info=True)
+            callbacks.on_error(error_msg, "")
+            update_inventory_ingestion_status(
+                evidence_conn,
+                inventory_id=inventory_id,
+                status="error",
+                notes=bindable_value(str(exc)),
+            )
+            return None
+        return count
 
     @staticmethod
     def _parse_file(
@@ -416,8 +444,10 @@ class FirefoxConfigExtractor(BaseExtractor):
         file_entry: Dict[str, Any],
         run_id: str,
         warning_collector: ExtractionWarningCollector,
+        unread: UnreadParts,
     ) -> List[Dict[str, Any]]:
-        """The rows of one copied file; ValueError or OSError if it cannot be read."""
+        """The rows of one copied file; raises if it cannot be read. What of it
+        cannot be read is added to ``unread``."""
         file_type = file_entry.get("file_type", "prefs_js")
         provenance = {
             "browser": file_entry.get("browser", "firefox"),
@@ -431,10 +461,11 @@ class FirefoxConfigExtractor(BaseExtractor):
             "forensic_path": file_entry.get("forensic_path"),
         }
         if file_type == "search_json":
-            return parse_search_engines(extracted_path.read_bytes(), **provenance)
+            return parse_search_engines(extracted_path.read_bytes(), unread=unread, **provenance)
         return parse_firefox_pref_file(
             extracted_path.read_text(encoding="utf-8", errors="replace"),
             warning_collector=warning_collector,
+            unread=unread,
             **provenance,
         )
 

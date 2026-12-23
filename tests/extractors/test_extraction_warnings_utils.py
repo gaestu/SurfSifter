@@ -412,3 +412,47 @@ class TestCollectorIntegration:
         table_names = {w["item_name"] for w in warnings}
         assert "unknown_table" in table_names
         assert "another_unknown" in table_names
+
+
+class TestLimitPerFile:
+    """A parser that warns for each line of a file made to have millions (#233)."""
+
+    def _collect(self, evidence_db, limit: int) -> list:
+        collector = ExtractionWarningCollector(
+            extractor_name="x", run_id="r", evidence_id=1, limit_per_file=limit,
+        )
+        for name, count in (("/a", 5), ("/b", 3)):
+            for number in range(count):
+                collector.add_warning("line", str(number), item_value="v" * 5000, source_file=name)
+        collector.flush_to_database(evidence_db)
+        # A second flush adds nothing
+        assert collector.flush_to_database(evidence_db) == 0
+        return [tuple(row) for row in evidence_db.execute(
+            "SELECT source_file, warning_type, item_name, length(item_value) FROM extraction_warnings ORDER BY id"
+        )]
+
+    def test_the_last_warning_says_how_many_more(self, evidence_db):
+        rows = self._collect(evidence_db, 3)
+        assert [row for row in rows if row[1] != "line"] == [
+            ("/a", "more_warnings", "2 more warning(s) of this file are not listed", None),
+        ]
+        assert [(row[0], row[2], row[3]) for row in rows if row[1] == "line"] == [
+            (name, str(number), 4001) for name in ("/a", "/b") for number in range(3)
+        ]
+
+    def test_an_error_is_always_kept(self, evidence_db):
+        """The one that says that the file could not be read comes last."""
+        collector = ExtractionWarningCollector(extractor_name="x", run_id="r", evidence_id=1, limit_per_file=2)
+        for number in range(4):
+            collector.add_warning("line", str(number), source_file="/a")
+        collector.add_file_corrupt(filename="/a", error="broken")
+        collector.flush_to_database(evidence_db)
+        assert [tuple(row) for row in evidence_db.execute(
+            "SELECT warning_type, item_name FROM extraction_warnings ORDER BY id"
+        )][2:] == [
+            ("file_corrupt", "/a"), ("more_warnings", "2 more warning(s) of this file are not listed"),
+        ]
+
+    def test_no_limit_by_default(self, evidence_db):
+        rows = self._collect(evidence_db, 0)
+        assert len(rows) == 8 and {row[3] for row in rows} == {5000}

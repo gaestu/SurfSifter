@@ -792,23 +792,41 @@ def get_bookmark_stats(db_path: Path) -> FirefoxBookmarkStats:
 # size is written in the file and is not trusted
 MAX_MOZLZ4_JSON_BYTES = 64 * 1024 * 1024
 
-_MOZLZ4_MAGIC = b"mozLz40\x00"
+# An object or list of the JSON takes about a hundred bytes of memory, however
+# short its text is. No real file has one for every 16 bytes at that size
+_MAX_JSON_NODES = 8_000_000
+
+MOZLZ4_MAGIC = b"mozLz40\x00"
 
 
-def load_mozlz4_json(content: bytes, *, errors: str = "strict") -> Any:
+def decompressed_limit(file_size: int, *, most: int = MAX_MOZLZ4_JSON_BYTES) -> int:
+    """
+    The most bytes a session or settings file may have decompressed: 32 times
+    its size, at least 16 MB, and not more than ``most``. Real files have 2 to
+    4 times their size, one with thousands of tabs can have 20. A small file
+    can be made that says 250 times, and what it holds takes gigabytes.
+    """
+    return min(max(16 * 1024 * 1024, 32 * file_size), most)
+
+
+def load_mozlz4_json(content: bytes, *, errors: str = "strict", limit: int = MAX_MOZLZ4_JSON_BYTES) -> Any:
     """
     What a JSON file in Mozilla LZ4 format holds.
 
     ``errors`` says what becomes of bytes that are not UTF-8, as in
     ``bytes.decode``. Raises ``ValueError`` for everything that is wrong with
-    the file.
+    the file, also when it says that it has more than ``limit`` bytes
+    decompressed.
     """
-    if content.startswith(_MOZLZ4_MAGIC) and len(content) >= 12:
+    if content.startswith(MOZLZ4_MAGIC) and len(content) >= 12:
         size = struct.unpack_from("<I", content, 8)[0]
-        if size > MAX_MOZLZ4_JSON_BYTES:
-            raise ValueError(f"the decompressed file would exceed the {MAX_MOZLZ4_JSON_BYTES} byte safety limit")
+        if size > limit:
+            raise ValueError(f"the decompressed file would exceed the {limit} byte safety limit")
+    data = decompress_mozlz4(content)
+    if data.count(b"[") + data.count(b"{") > _MAX_JSON_NODES:
+        raise ValueError(f"the JSON text has more than {_MAX_JSON_NODES} objects and lists")
     try:
-        return json.loads(decompress_mozlz4(content).decode("utf-8-sig", errors=errors))
+        return json.loads(data.decode("utf-8-sig", errors=errors))
     except RecursionError as exc:
         raise ValueError("the JSON text is nested too deep") from exc
 
@@ -833,7 +851,7 @@ def decompress_mozlz4(data: bytes) -> bytes:
     if len(data) < 8:
         raise ValueError("Data too short for mozLz4 format")
 
-    if not data.startswith(_MOZLZ4_MAGIC):
+    if not data.startswith(MOZLZ4_MAGIC):
         raise ValueError(f"Invalid mozLz4 magic: {data[:8]!r}")
 
     try:

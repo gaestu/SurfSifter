@@ -3,7 +3,9 @@ Parsers for the four files of the Firefox Profiles extractor (#6, #4).
 
 They take the bytes of a file and give plain values; nothing here knows the
 evidence or the database. What a file has that is not known is given back in
-``problems``, for the extraction warnings.
+``problems``, for the extraction warnings. What of it cannot be read is
+counted in an ``UnreadParts`` too (#233); without one the first such thing
+raises ``PartNotRead``.
 """
 
 from __future__ import annotations
@@ -14,6 +16,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from core.database.helpers.firefox_profiles import user_context_id_or_none
+from extractors._shared.unread_json import json_type
+from extractors._shared.unread_parts import PartNotRead, UnreadParts, row_not_read, value_not_read
 
 from .._profile_search import profile_sections
 from .._profiles_ini import IniFile, parse_ini
@@ -26,6 +30,8 @@ SHORTENED = "shortened"
 
 # Not more than this many problems of one file are given
 MAX_PROBLEMS = 50
+# Names of sites written into one problem; the copied file has all of them
+MAX_SITES_NAMED = 100
 # These values of an INI file go into the rows of several profiles or
 # installations. Real ones are short; a longer one is cut and reported, or a
 # file of 1 MB could fill the disk. The copied file has all of it
@@ -44,8 +50,30 @@ class Problem:
 
 
 def _limited(problems: Iterable[Problem]) -> List[Problem]:
-    """Each problem once, at most ``MAX_PROBLEMS``, the unknown keys last."""
-    return sorted(dict.fromkeys(problems), key=lambda problem: problem.kind == UNKNOWN_KEY)[:MAX_PROBLEMS]
+    """Each problem once, at most ``MAX_PROBLEMS`` and one that says how many
+    more there are, the unknown keys last."""
+    found = sorted(dict.fromkeys(problems), key=lambda problem: problem.kind == UNKNOWN_KEY)
+    more = len(found) - MAX_PROBLEMS
+    if more <= 0:
+        return found
+    return [*found[:MAX_PROBLEMS], Problem(found[MAX_PROBLEMS].kind, "more", f"{more:d} more are not listed")]
+
+
+def _empty_sections(ini: IniFile) -> List[Problem]:
+    """The sections without a key, which give no row."""
+    return [
+        Problem(UNKNOWN_KEY, f"[{name}]", "section without a key") for name in sorted(ini.headers - set(ini.sections))
+    ]
+
+
+def _read_ini(content: bytes, unread: Optional[UnreadParts]) -> IniFile:
+    """The INI file; ``ValueError`` when it is not empty and has no section.
+    The lines Firefox ignores are counted."""
+    ini = parse_ini(content)
+    ini.require_section()
+    for number, text in ini.ignored:
+        row_not_read(PartNotRead(f"line {number:d}: {text}"), "lines of the file", unread, "line(s)")
+    return ini
 
 
 def _ignored(ini: IniFile) -> List[Problem]:
@@ -119,10 +147,10 @@ def _unknown_keys(section: str, values: Mapping[str, str], known: Iterable[str])
     return [Problem(UNKNOWN_KEY, key, f"section {section}") for key in values if key not in known]
 
 
-def parse_profiles_ini(content: bytes) -> ProfilesIniContent:
+def parse_profiles_ini(content: bytes, *, unread: Optional[UnreadParts] = None) -> ProfilesIniContent:
     """Read a ``profiles.ini``."""
-    ini = parse_ini(content)
-    result = ProfilesIniContent(problems=_ignored(ini))
+    ini = _read_ini(content, unread)
+    result = ProfilesIniContent(problems=[*_ignored(ini), *_empty_sections(ini)])
     profiles = dict(profile_sections(ini))
     # The sections Firefox reaches: Profile0, Profile1, … up to a gap
     reached = set()
@@ -151,6 +179,8 @@ def parse_profiles_ini(content: bytes) -> ProfilesIniContent:
             result.problems.extend(_unknown_keys("Install", values, _INSTALL_KEYS))
         elif section != "BackgroundTasksProfiles":
             result.problems.append(Problem(UNKNOWN_KEY, f"[{section}]", "section"))
+    if unread is not None:
+        unread.raise_if_nothing(result.profiles, result.installs)
     result.problems = _limited(result.problems)
     return result
 
@@ -159,14 +189,16 @@ def _install(install_hash: str, values: Mapping[str, str]) -> InstallEntry:
     return InstallEntry(install_hash, values.get("Default"), _flag(values.get("Locked")))
 
 
-def parse_installs_ini(content: bytes) -> ProfilesIniContent:
+def parse_installs_ini(content: bytes, *, unread: Optional[UnreadParts] = None) -> ProfilesIniContent:
     """Read an ``installs.ini``: every section is an installation. Firefox
     keeps it as a copy of the Install sections of ``profiles.ini``."""
-    ini = parse_ini(content)
-    result = ProfilesIniContent(problems=_ignored(ini))
+    ini = _read_ini(content, unread)
+    result = ProfilesIniContent(problems=[*_ignored(ini), *_empty_sections(ini)])
     for section, values in ini.sections.items():
         result.installs.append(_install(section, values))
         result.problems.extend(_unknown_keys("installation", values, _INSTALL_KEYS))
+    if unread is not None:
+        unread.raise_if_nothing(result.installs)
     result.problems = _limited(result.problems)
     return result
 
@@ -207,16 +239,21 @@ class Compatibility:
         }
 
 
-def parse_compatibility_ini(content: bytes) -> Compatibility:
+def parse_compatibility_ini(content: bytes, *, unread: Optional[UnreadParts] = None) -> Compatibility:
     """
     Read a ``compatibility.ini``.
 
     ``LastVersion`` is ``<version>_<build id of the application>/<build id of
     the platform>``. A value of another form is kept as it is.
     """
-    ini = parse_ini(content)
+    ini = _read_ini(content, unread)
     values = ini.sections.get("Compatibility", {})
-    problems = _ignored(ini)
+    if ini.headers and "Compatibility" not in ini.headers:
+        missing = PartNotRead("the file has no section Compatibility")
+        if unread is None:
+            raise missing
+        unread.add("Compatibility", missing)
+    problems = [*_ignored(ini), *_empty_sections(ini)]
     result = Compatibility(
         os_abi=_short(values, "LastOSABI", problems),
         platform_dir=_short(values, "LastPlatformDir", problems),
@@ -236,6 +273,8 @@ def parse_compatibility_ini(content: bytes) -> Compatibility:
     result.problems.extend(
         Problem(UNKNOWN_KEY, f"[{section}]", "section") for section in ini.sections if section != "Compatibility"
     )
+    if unread is not None:
+        unread.raise_if_nothing(sum(value is not None for value in result.values().values()))
     result.problems = _limited(result.problems)
     return result
 
@@ -250,6 +289,9 @@ _IDENTITY_KEYS = frozenset({
     "l10nID", "l10nId", "accessKey", "telemetryId",
 })
 _ASSOCIATION_KEYS = frozenset({"userContextId", "includeSubdomains"})
+# The parts of the file, for what of it could not be read
+_CONTAINERS = "containers"
+_SITES = "sites of the containers"
 
 
 @dataclass
@@ -294,12 +336,14 @@ _IDENTITY_COLUMNS = (
 )
 
 
-def parse_containers_json(content: bytes) -> ContainersContent:
+def parse_containers_json(content: bytes, *, unread: Optional[UnreadParts] = None) -> ContainersContent:
     """
     Read a ``containers.json`` of any version (1 to 9 are known).
 
     Raises:
         ValueError: If the file is no JSON object with a list of containers
+        PartNotRead: Something of it could not be read, and there is no
+            container
     """
     try:
         data = json.loads(content.decode("utf-8-sig", errors="replace"))
@@ -312,18 +356,28 @@ def parse_containers_json(content: bytes) -> ContainersContent:
     problems = [Problem(UNKNOWN_KEY, str(_text(key)), "file") for key in data if key not in _FILE_KEYS]
     version = _integer(data.get("version"))
     last_id = user_context_id_or_none(data.get("lastUserContextId"))
-    associations, association_problems = _site_associations(data.get("siteAssociations"))
+    for key, value in (("version", version), ("lastUserContextId", last_id)):
+        if value is None and data.get(key) is not None:
+            problems.append(Problem(WRONG_TYPE, key, "no valid number"))
+            value_not_read(PartNotRead(f"{key} is no valid number"), _CONTAINERS, unread, "container(s)")
+    associations, association_problems = _site_associations(data.get("siteAssociations"), unread)
     problems.extend(association_problems)
 
     numbers = set()
     for identity in data["identities"]:
         if not isinstance(identity, dict):
             problems.append(Problem(WRONG_TYPE, "identities", "an entry is no JSON object"))
+            row_not_read(
+                PartNotRead(f"the entry is {json_type(identity)}, not an object"), _CONTAINERS, unread, "container(s)",
+            )
             continue
         number = identity.get("userContextId")
         number = None if isinstance(number, str) else user_context_id_or_none(number)
         if number is None:
             problems.append(Problem(WRONG_TYPE, "userContextId", "a container has no valid number"))
+            row_not_read(
+                PartNotRead("the container has no valid number (userContextId)"), _CONTAINERS, unread, "container(s)",
+            )
             continue
         row: Dict[str, Any] = {
             "user_context_id": number,
@@ -336,6 +390,10 @@ def parse_containers_json(content: bytes) -> ContainersContent:
             value = read(identity[key])
             if value is None:
                 problems.append(Problem(WRONG_TYPE, key, f"container {number}"))
+                value_not_read(
+                    PartNotRead(f"{key} of container {number} is {json_type(identity[key])}"),
+                    _CONTAINERS, unread, "container(s)",
+                )
             else:
                 row[column] = value
         if number in numbers:
@@ -351,13 +409,18 @@ def parse_containers_json(content: bytes) -> ContainersContent:
     for number in sorted(set(associations) - numbers):
         problems.append(Problem(
             WRONG_TYPE, "siteAssociations",
-            f"{len(associations[number]):d} site(s) of container {number}, which the file does not have",
+            f"{len(associations[number]):d} site(s) of container {number}, which the file does not have: "
+            + ", ".join(str(site["site"]) for site in associations[number][:MAX_SITES_NAMED])[:MAX_VALUE_LENGTH],
         ))
+    if unread is not None:
+        unread.raise_if_nothing(result.containers)
     result.problems = _limited(problems)
     return result
 
 
-def _site_associations(value: Any) -> Tuple[Dict[int, List[Dict[str, Any]]], List[Problem]]:
+def _site_associations(
+    value: Any, unread: Optional[UnreadParts]
+) -> Tuple[Dict[int, List[Dict[str, Any]]], List[Problem]]:
     """
     The sites that open in a container, by its number.
 
@@ -369,6 +432,10 @@ def _site_associations(value: Any) -> Tuple[Dict[int, List[Dict[str, Any]]], Lis
     if value is None:
         return result, problems
     if not isinstance(value, dict):
+        error = PartNotRead(f"siteAssociations is {json_type(value)}, not an object")
+        if unread is None:
+            raise error
+        unread.add(_SITES, error)
         return result, [Problem(WRONG_TYPE, "siteAssociations", "no JSON object")]
     for host, target in value.items():
         subdomains = False
@@ -377,11 +444,20 @@ def _site_associations(value: Any) -> Tuple[Dict[int, List[Dict[str, Any]]], Lis
                 Problem(UNKNOWN_KEY, str(_text(key)), "siteAssociations")
                 for key in target if key not in _ASSOCIATION_KEYS
             )
-            subdomains = target.get("includeSubdomains") is True
+            subdomains = target.get("includeSubdomains")
+            if subdomains is not None and not isinstance(subdomains, bool):
+                # Stored as null: not known
+                error = PartNotRead(f"includeSubdomains of {_text(host)} is {json_type(subdomains)}, not true or false")
+                value_not_read(error, _SITES, unread, "site(s)")
+                problems.append(Problem(WRONG_TYPE, "includeSubdomains", f"site {_text(host)}"))
+                subdomains = None
+            else:
+                subdomains = subdomains is True
             target = target.get("userContextId")
         number = None if isinstance(target, str) else user_context_id_or_none(target)
         if number is None:
             problems.append(Problem(WRONG_TYPE, "siteAssociations", f"no valid container for {_text(host)}"))
+            row_not_read(PartNotRead(f"no valid container for {_text(host)}"), _SITES, unread, "site(s)")
             continue
         result.setdefault(number, []).append({"site": _text(host), "include_subdomains": subdomains})
     return result, problems

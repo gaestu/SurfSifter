@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List, Set, Tuple
 
 # Larger files are not read. profiles.ini has a few lines per profile.
 MAX_INI_BYTES = 1024 * 1024
@@ -32,12 +32,24 @@ class IniFile:
         sections: Section name -> key -> value, in the order of the file.
             Names are as written: Firefox compares them with their case.
         ignored: The lines Firefox does not use (line number, text): a line
-            before the first section, without ``=``, or a section that is
-            not closed, with everything up to the next section
+            before the first section, without ``=``, a section that is
+            not closed, with everything up to the next section, or the text
+            behind a zero byte (one entry)
+        headers: The names of all sections, also of one that has no key and
+            is not in ``sections``
+        is_empty: Whether the file has nothing but blanks
     """
 
     sections: Dict[str, Dict[str, str]] = field(default_factory=dict)
     ignored: List[Tuple[int, str]] = field(default_factory=list)
+    headers: Set[str] = field(default_factory=set)
+    is_empty: bool = False
+
+    def require_section(self) -> None:
+        """Raise ``ValueError`` for a file that has something in it and no
+        section: Firefox does not write one (#233)."""
+        if not self.headers and not self.is_empty:
+            raise ValueError("the file is not empty and has no section")
 
 
 def decode_ini(content: bytes) -> str:
@@ -62,11 +74,11 @@ def parse_ini(content: bytes) -> IniFile:
     - A section header that is not closed or has text behind it is not valid:
       the lines below it are not used, up to the next header.
     """
-    result = IniFile()
     section = None
     text = decode_ini(content)
+    result = IniFile(is_empty=not text.strip())
     # Firefox works with C strings: a zero byte ends the file
-    text = text.split("\x00", 1)[0]
+    text, _, cut_off = text.partition("\x00")
     number = 1
     position = 0
     for end in [*_LINE_ENDS.finditer(text), None]:
@@ -84,6 +96,7 @@ def parse_ini(content: bytes) -> IniFile:
             name, closed, behind = line[1:].partition("]")
             if closed and name and "[" not in name and not behind.strip(_BLANKS):
                 section = name
+                result.headers.add(name)
             else:
                 section = None
                 result.ignored.append((line_number, line))
@@ -93,4 +106,7 @@ def parse_ini(content: bytes) -> IniFile:
             result.ignored.append((line_number, line))
             continue
         result.sections.setdefault(section, {})[key] = value
+    cut_off = cut_off.strip("\x00 \t\r\n")
+    if cut_off:
+        result.ignored.append((number, f"behind a zero byte: {cut_off}"))
     return result

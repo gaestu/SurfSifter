@@ -7,6 +7,8 @@ import pytest
 
 from extractors._shared.unread_json import (
     JsonEntry,
+    UnusableLimit,
+    entries_within,
     json_type,
     list_at,
     load_json_object,
@@ -14,7 +16,7 @@ from extractors._shared.unread_json import (
     part_at,
     read_entries,
 )
-from extractors._shared.unread_parts import PartNotRead, UnreadParts
+from extractors._shared.unread_parts import PartNotRead, TextLimit, UnreadParts
 
 WEBKIT = 13_300_000_000_000_000
 WEBKIT_ISO = "2022-06-18T04:26:40+00:00"
@@ -207,3 +209,63 @@ class TestReadEntries:
     def test_without_the_collector_the_first_one_is_raised(self, entry, reason):
         with pytest.raises(PartNotRead, match=reason):
             read_entries([("key", entry)], self._record, part="things")
+
+
+class TestEntriesWithin:
+    """A list of a file that is decompressed can hold millions of entries."""
+
+    ENTRIES = ["x"] * 100
+
+    def _limit(self, entries: int) -> TextLimit:
+        """A limit that has ``entries`` entries of 1 MB left."""
+        limit = TextLimit()
+        for _ in range(64 - entries):
+            limit.take_size(1024 * 1024)
+        return limit
+
+    def test_all_of_them(self, unread):
+        assert list(entries_within([5, "a"], TextLimit(), 100, part="tabs", unread=unread)) == [(0, 5), (1, "a")]
+        assert not unread
+
+    def test_the_rest_is_a_part_that_was_not_read(self, unread):
+        read = list(entries_within(self.ENTRIES, self._limit(3), 1024 * 1024, part="tabs", unread=unread))
+        assert read == [(0, "x"), (1, "x"), (2, "x")]
+        assert unread.reasons == [
+            "tabs: 1 end(s) of a list not read, the first: reading stopped after 3 of 100 entries: "
+            "the entries of the file are together more than 67108864 characters"
+        ]
+
+    def test_without_unread_it_is_raised(self):
+        with pytest.raises(PartNotRead, match="reading stopped after 3 of 100 entries"):
+            list(entries_within(self.ENTRIES, self._limit(3), 1024 * 1024, part="tabs", unread=None))
+
+
+class TestUnusableLimit:
+    @pytest.fixture(autouse=True)
+    def _small(self, monkeypatch):
+        for name, value in (("PER_LIST", 3), ("IN_ALL", 5), ("LATER", 1)):
+            monkeypatch.setattr(UnusableLimit, name, value)
+
+    def _read(self, entries, unread, limit):
+        return read_entries(enumerate(entries), lambda key, _entry: key, part="tabs", unread=unread, limit=limit)
+
+    def test_a_list_ends_and_the_next_one_is_read(self, unread):
+        limit = UnusableLimit()
+        assert self._read([{}, 1, 1, {}, 1, {}, {}], unread, limit) == [0, 3]
+        assert self._read([1, 1, {}], unread, limit) == [2]
+        assert unread.reasons == [
+            "tabs: 5 record(s) not read, the first: the entry is a number, not an object",
+            "tabs: 1 end(s) of a list not read, the first: "
+            "reading stopped after 5 entries, 3 of them could not be used",
+        ]
+
+    def test_later_lists_end_earlier(self, unread):
+        limit = UnusableLimit()
+        for _ in range(2):
+            self._read([1] * 9, unread, limit)
+        assert self._read([{}, 1, {}], unread, limit) == [0]
+        # One reason, whatever the number of lists
+        assert len(unread.reasons) == 2 and unread.reasons[1].startswith("tabs: 3 end(s) of a list not read")
+
+    def test_without_a_limit_all_are_read(self, unread):
+        assert self._read([1] * 9 + [{}], unread, None) == [9]

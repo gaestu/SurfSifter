@@ -21,15 +21,17 @@ import json
 import math
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, KeysView, List, Mapping, Optional, Tuple, TypeVar, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, KeysView, List, Mapping, Optional, Tuple, TypeVar, Union
 
 from core.database.helpers.sql_utils import SQLITE_INT_MAX, SQLITE_INT_MIN
 
 from .timestamps import webkit_to_datetime
-from .unread_parts import PartNotRead, UnreadParts
+from .unread_parts import PartNotRead, TextLimit, UnreadParts, row_not_read
 
 __all__ = [
     "JsonEntry",
+    "UnusableLimit",
+    "entries_within",
     "json_object",
     "json_type",
     "list_at",
@@ -43,6 +45,10 @@ T = TypeVar("T")
 
 # Levels of a value that is kept as it is (``JsonEntry.value``)
 MAX_LEVELS = 100
+
+# What is counted when a list is not read to its end: a file can be made to
+# have thousands of such lists, and a reason for each would hide the others
+_LIST_END = "end(s) of a list"
 
 
 def json_type(value: object) -> str:
@@ -257,6 +263,52 @@ def _is_nested_deeper(value: Any, levels: int) -> bool:
     return True
 
 
+class UnusableLimit:
+    """
+    How many entries that cannot be used the lists of one file may have.
+
+    A small compressed file can be made to hold millions of them, and each
+    takes time. A list ends after ``PER_LIST``; when the file had ``IN_ALL``,
+    each further list ends after ``LATER``. So a list full of them does not
+    cost the other lists of the file theirs.
+    """
+
+    PER_LIST = 100_000
+    IN_ALL = 1_000_000
+    LATER = 1_000
+
+    def __init__(self) -> None:
+        self._count = 0
+
+    def ends(self, in_list: int) -> bool:
+        """Count one more; whether the list, which had ``in_list`` with it,
+        ends here."""
+        self._count += 1
+        return in_list >= (self.PER_LIST if self._count <= self.IN_ALL else self.LATER)
+
+
+def entries_within(
+    entries: List[Any], limit: TextLimit, size: int, *, part: str, unread: Optional[UnreadParts]
+) -> Iterator[Tuple[int, Any]]:
+    """
+    ``enumerate(entries)`` for a list of a file that is decompressed: each
+    entry counts ``size`` of ``limit``, also one that gives no record. Where
+    the limit is used up, reading the list ends, and that is counted. A small
+    file can be made to hold millions of entries. ``limit`` is one for the
+    entries alone: the rows have theirs, or entries that give none would cost
+    the readable ones.
+    """
+    for index, entry in enumerate(entries):
+        if not limit.allows(size):
+            row_not_read(PartNotRead(
+                f"reading stopped after {index} of {len(entries)} entries: the entries of the file "
+                f"are together more than {limit.limit} characters"
+            ), part, unread, _LIST_END)
+            return
+        limit.take_size(size)
+        yield index, entry
+
+
 def read_entries(
     entries: Iterable[Tuple[Any, Any]],
     convert: Callable[[Any, JsonEntry], Optional[T]],
@@ -264,6 +316,7 @@ def read_entries(
     part: str,
     unit: str = "record(s)",
     unread: Optional[UnreadParts] = None,
+    limit: Optional[UnusableLimit] = None,
 ) -> List[T]:
     """
     The records of the entries of an object (``items()``) or of a list
@@ -277,9 +330,12 @@ def read_entries(
         unit: What is counted
         unread: Counts the entries and values that cannot be used. Without it
             one raises ``PartNotRead``.
+        limit: Ends the list when too many entries cannot be used, and that
+            is counted
     """
     records: List[T] = []
-    for key, value in entries:
+    unusable = 0
+    for number, (key, value) in enumerate(entries, start=1):
         try:
             entry = JsonEntry(json_object(value, "the entry"))
             record = convert(key, entry)
@@ -289,6 +345,12 @@ def read_entries(
             if unread is None:
                 raise PartNotRead(f"an entry of {part} could not be read: {type(error).__name__}: {error}") from error
             unread.rows(part, unit).add(error)
+            unusable += 1
+            if limit is not None and limit.ends(unusable):
+                row_not_read(PartNotRead(
+                    f"reading stopped after {number} entries, {unusable} of them could not be used"
+                ), part, unread, _LIST_END)
+                break
             continue
         entry.hand_over(unread, part, unit)
         if record is not None:

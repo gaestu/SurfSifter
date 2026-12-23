@@ -30,6 +30,7 @@ from core.database.helpers.firefox_profiles import (
     insert_firefox_installs,
     insert_firefox_profiles,
 )
+from core.database.helpers.sql_utils import bindable_value
 from core.logging import get_logger
 from core.output_paths import OutputNames, safe_name
 from core.statistics_collector import StatisticsCollector
@@ -52,6 +53,7 @@ from ...._shared.extraction_warnings import (
     WARNING_TYPE_JSON_UNKNOWN_KEY,
     WARNING_TYPE_PROFILE_ENCRYPTED,
     WARNING_TYPE_PROFILE_NOT_FOUND,
+    WARNINGS_PER_FILE,
     ExtractionWarningCollector,
 )
 from ...._shared.file_list_discovery import (
@@ -67,6 +69,7 @@ from ...._shared.file_list_discovery import (
 from ...._shared.file_unit import file_unit
 from ...._shared.listed_file_read import listed_row
 from ...._shared.run_id import run_id_for
+from ...._shared.unread_parts import UnreadParts
 from ....base import BaseExtractor, ExtractorMetadata
 from ....callbacks import ExtractorCallbacks
 from .._patterns import FIREFOX_BROWSERS
@@ -507,6 +510,7 @@ class FirefoxProfilesExtractor(BaseExtractor):
 
         warnings = ExtractionWarningCollector(
             extractor_name=self.metadata.name, run_id=run_id, evidence_id=evidence_id,
+            limit_per_file=WARNINGS_PER_FILE,
         )
         ingestion = _Ingestion(evidence_conn, evidence_id, manifest_data, output_dir, callbacks, warnings)
         try:
@@ -516,10 +520,14 @@ class FirefoxProfilesExtractor(BaseExtractor):
         evidence_conn.commit()
 
         records = sum(counts.values())
+        failed_files = ingestion.failed_files
         if stats:
             stats.report_ingested(evidence_id, self.metadata.name, records=records, **counts)
-            stats.finish_run(evidence_id, self.metadata.name, status="success")
-        return {"records": records, **counts}
+            if failed_files:
+                stats.report_failed(evidence_id, self.metadata.name, files=failed_files)
+            stats.finish_run(evidence_id, self.metadata.name, status="partial" if failed_files else "success")
+        # The ingestion frame ends a run with failed files "partial"
+        return {"records": records, **counts, "failed_files": failed_files}
 
     # ------------------------------------------------------------------
 
@@ -557,6 +565,8 @@ class _Ingestion:
         self.callbacks = callbacks
         self.warnings: ExtractionWarningCollector = warnings
         self.counts = {"profiles": 0, "installs": 0, "containers": 0}
+        # Files that could not be ingested, or not in full (#233)
+        self.failed_files = 0
 
         order = list(FILE_TYPES.values())
         self.files = sorted(
@@ -579,6 +589,8 @@ class _Ingestion:
         )
 
         self.parsed: Dict[int, Any] = {}
+        # What of each file could not be read
+        self.unread: Dict[int, UnreadParts] = {}
         self.compatibility: Dict[_Folder, Tuple[Dict[str, Any], Compatibility]] = {}
         # (file type, folder) -> the content of the INI file there
         self.ini_contents: Dict[Tuple[str, _Folder], ProfilesIniContent] = {}
@@ -612,12 +624,13 @@ class _Ingestion:
         for index, entry in enumerate(self.files):
             if entry.get("copy_status") == "error":
                 continue
+            path = resolve_stored_path(entry["extracted_path"], self.output_dir)
+            unread = self.unread[index] = UnreadParts("Firefox Profiles", entry["logical_path"], path)
             try:
-                path = resolve_stored_path(entry["extracted_path"], self.output_dir)
                 limit = _max_bytes(entry["file_type"])
                 if path.stat().st_size > limit:
                     raise ValueError(f"the file is larger than {limit:d} bytes")
-                content = parsers[entry["file_type"]](path.read_bytes())
+                content = parsers[entry["file_type"]](path.read_bytes(), unread=unread)
             except Exception as exc:
                 self.parsed[index] = exc
                 if entry["file_type"] == "profiles_ini":
@@ -653,27 +666,34 @@ class _Ingestion:
             file_md5=entry.get("md5"),
             file_sha256=entry.get("sha256"),
         )
-        content = self.parsed[index]
+        content, unread = self.parsed[index], self.unread[index]
         try:
             if isinstance(content, Exception):
                 raise content
+            unread.report(self.callbacks, LOGGER)
             write = getattr(self, f"_write_{entry['file_type']}")
             with file_unit(self.conn) as conn:
                 written = write(conn, entry, content)
+                # A file read in part is not "ok" (#233)
+                update_inventory_ingestion_status(
+                    conn, inventory_id=inventory_id, status=unread.status,
+                    records_parsed=sum(written.values()), notes=unread.note,
+                )
         except Exception as exc:
-            LOGGER.warning("Ingesting a Firefox profile file failed: %s", exc)
+            self.failed_files += 1
             self._warn(entry, WARNING_TYPE_FILE_CORRUPT, source.rsplit("/", 1)[-1], str(exc))
-            self.callbacks.on_error(f"Could not ingest {source}", str(exc))
+            error_msg = f"Failed to ingest {source} (copy {entry['extracted_path']}): {exc}"
+            LOGGER.error(error_msg, exc_info=True)
+            self.callbacks.on_error(error_msg, "")
             update_inventory_ingestion_status(
-                self.conn, inventory_id=inventory_id, status="error", notes=str(exc),
+                self.conn, inventory_id=inventory_id, status="error", notes=bindable_value(str(exc)),
             )
             return
+        if unread:
+            self.failed_files += 1
         for kind, count in written.items():
             self.counts[kind] += count
         self._report_problems(entry, content.problems)
-        update_inventory_ingestion_status(
-            self.conn, inventory_id=inventory_id, status="ok", records_parsed=sum(written.values()),
-        )
 
     # -- rows ----------------------------------------------------------
 

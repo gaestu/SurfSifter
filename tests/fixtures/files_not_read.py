@@ -13,6 +13,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import lz4.block
 import pytest
 
 from core.database import get_extractor_statistics_by_name
@@ -22,6 +23,11 @@ from core.statistics_collector import StatisticsCollector
 
 RUN_ID = "20260101T000000_run00233"
 FORGED = "2026-12-22T00:00:00Z ERROR forged record"
+
+
+def mozlz4(data: Any) -> bytes:
+    """A compressed file of Firefox: of bytes, or of ``data`` as JSON."""
+    return b"mozLz40\x00" + lz4.block.compress(data if isinstance(data, bytes) else json.dumps(data).encode())
 
 
 # ------------------------------------------------------------ damage
@@ -111,13 +117,15 @@ class NotReadRun:
         StatisticsCollector.reset()
         self.collector = StatisticsCollector.install(db_manager=case_context.manager)
 
-    def manifest(self, *entries: Dict[str, Any], files_key: str = "files") -> None:
+    def manifest(self, *entries: Dict[str, Any], files_key: str = "files", **more: Any) -> None:
         """``manifest.json``; an entry needs the name of the copy and the
         path in the evidence under the keys of the extractor. ``files_key``:
-        where the extractor has its files."""
+        where the extractor has its files; ``more``: other keys of the
+        manifest."""
         (self.output_dir / "manifest.json").write_text(json.dumps({
             "run_id": RUN_ID,
             "extraction_timestamp_utc": "2026-12-22T00:00:00+00:00",
+            **more,
             files_key: [
                 {"browser": "chrome", "profile": "Default", "user": "alice", "partition_index": 1,
                  "md5": "0" * 32, "sha256": "0" * 64, "copy_status": "ok", **entry}

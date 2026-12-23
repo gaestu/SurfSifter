@@ -14,9 +14,24 @@ import base64
 import hashlib
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from .._parsers import load_mozlz4_json
+from extractors._shared.unread_json import entries_within, json_type, object_at
+from extractors._shared.unread_parts import PartNotRead, TextLimit, UnreadParts, row_not_read, value_not_read
+
+from .._parsers import decompressed_limit, load_mozlz4_json
+
+# The parts of the file, for what of it could not be read
+_PART_ENGINES = "search engines"
+_PART_ADDRESSES = "search addresses"
+_PART_DEFAULT = "default engine"
+_PART_PRIVATE = "default engine of private windows"
+
+# What a row counts of the ``TextLimit`` beside its texts: the JSON text of an
+# engine can have two characters, its row takes over a thousand bytes
+_ROW_SIZE = 1000
+# What each engine, address and parameter that is read counts
+_ENTRY_SIZE = 100
 
 KEY_DEFAULT = "search_default_engine"
 KEY_PRIVATE_DEFAULT = "search_default_engine_private"
@@ -65,9 +80,13 @@ def parse_search_engines(
     fs_type: Optional[str] = None,
     logical_path: Optional[str] = None,
     forensic_path: Optional[str] = None,
+    unread: Optional[UnreadParts] = None,
 ) -> List[Dict[str, Any]]:
     """
     Read the default engine and the added engines of a ``search.json.mozlz4``.
+
+    What cannot be read is added to ``unread`` (#233); without it the first
+    such thing raises ``PartNotRead``.
 
     Returns:
         Rows of ``browser_config``: the default engine, the one for private
@@ -78,18 +97,37 @@ def parse_search_engines(
         ValueError: If the file cannot be read as a list of search engines
     """
     data = _load(content)
-    engines = [engine for engine in data["engines"] if isinstance(engine, dict)]
-    meta = _dict(data.get("metaData"))
+    engines = _engines(data["engines"], unread, len(content))
+    version = data.get("version")
+    if version is not None and not _is_number(version):
+        value_not_read(PartNotRead(f"version is {json_type(version)}, not a number"), _PART_DEFAULT, unread)
     folder = source_path.replace("\\", "/").rstrip("/").rpartition("/")[0].rpartition("/")[2]
 
-    found = [_default_engine(data.get("version"), meta, engines, browser, folder)]
-    private = _private_default_engine(data.get("version"), meta, engines, browser, folder)
-    if private is not None:
-        found.append(private)
+    found: List[Row] = []
+    # A default that cannot be read gives no row: one would say that none is set
+    for part, default_engine in ((_PART_DEFAULT, _default_engine), (_PART_PRIVATE, _private_default_engine)):
+        try:
+            row = default_engine(version, object_at(data, "metaData"), engines, browser, folder)
+        except PartNotRead as error:
+            if unread is None:
+                raise
+            unread.add(part, error)
+            continue
+        if row is not None:
+            found.append(row)
+
+    limit = TextLimit(len(content))
     for engine in engines:
         origin = _added_by(engine)
-        if origin is not None:
-            found.append((KEY_ADDED, _text(engine.get("_name")), _added_note(engine, origin)))
+        if origin is None:
+            continue
+        row = (KEY_ADDED, _text(engine.get("_name")), _added_note(engine, origin))
+        try:
+            limit.take_size(_ROW_SIZE + sum(map(len, filter(None, row))))
+        except ValueError as error:
+            row_not_read(error, _PART_ENGINES, unread, "engine(s)")
+            continue
+        found.append(row)
 
     return [
         {
@@ -112,10 +150,79 @@ def parse_search_engines(
 
 
 def _load(content: bytes) -> Dict[str, Any]:
-    data = load_mozlz4_json(content, errors="replace")
+    data = load_mozlz4_json(content, errors="replace", limit=decompressed_limit(len(content)))
     if not isinstance(data, dict) or not isinstance(data.get("engines"), list):
         raise ValueError("the file is no JSON object with a list of search engines (engines)")
     return data
+
+
+def _engines(entries: List[Any], unread: Optional[UnreadParts], file_size: int) -> List[dict]:
+    """The engines of the list; what is none, and each value of an engine that
+    is of another type than Firefox writes, is counted."""
+    engines = []
+    # Two limits, and a third one for the rows: a list full of entries that
+    # give nothing costs no other part of the file
+    limit, value_limit = TextLimit(file_size), TextLimit(file_size)
+    for _, entry in entries_within(entries, limit, _ENTRY_SIZE, part=_PART_ENGINES, unread=unread):
+        if not isinstance(entry, dict):
+            row_not_read(
+                PartNotRead(f"the engine is {json_type(entry)}, not an object"), _PART_ENGINES, unread, "engine(s)",
+            )
+            continue
+        engines.append(entry)
+        # One at a time: an engine can be made to have millions
+        for error in _wrong_types(entry, value_limit, unread):
+            value_not_read(error, _PART_ENGINES, unread, "engine(s)")
+    return engines
+
+
+# Type -> how an error calls it
+_TYPE_NAMES = {str: "a text", dict: "an object", list: "a list", bool: "true or false"}
+_ENGINE_TYPES = {
+    **dict.fromkeys(("id", "_name", "_loadPath", "_extensionID", "extensionID"), str),
+    **dict.fromkeys(_SUPPLIED_FLAGS, bool),
+    "_metaData": dict,
+    "_urls": list,
+}
+_META_TYPES = {"alias": str, "hidden": bool, "user-installed": bool}
+_URL_TYPES = {"template": str, "type": str, "method": str, "params": list}
+_PARAM_TYPES = {"name": str, "value": str}
+
+
+def _wrong_types(engine: dict, limit: TextLimit, unread: Optional[UnreadParts]) -> Iterator[PartNotRead]:
+    """The values that are read of an engine and are of another type."""
+    def entries(found: Any) -> Iterator[Any]:
+        for _, entry in entries_within(_list(found), limit, _ENTRY_SIZE, part=_PART_ADDRESSES, unread=unread):
+            yield entry
+
+    yield from _wrong_values(engine, _ENGINE_TYPES, "")
+    yield from _wrong_values(_dict(engine.get("_metaData")), _META_TYPES, "_metaData.")
+    for url in entries(engine.get("_urls")):
+        yield from _wrong_entry(url, _URL_TYPES, "_urls")
+        for param in entries(_dict(url).get("params")):
+            yield from _wrong_entry(param, _PARAM_TYPES, "params")
+
+
+def _wrong_entry(entry: Any, types: Dict[str, type], name: str) -> Iterator[PartNotRead]:
+    if isinstance(entry, dict):
+        yield from _wrong_values(entry, types, f"{name}.")
+    else:
+        yield PartNotRead(f"an entry of {name} is {json_type(entry)}, not an object")
+
+
+def _wrong_values(data: dict, types: Dict[str, type], prefix: str) -> Iterator[PartNotRead]:
+    for key, type_ in types.items():
+        value = data.get(key)
+        if value is not None and not isinstance(value, type_):
+            yield PartNotRead(f"{prefix}{key} is {json_type(value)}, not {_TYPE_NAMES[type_]}")
+
+
+def _meta_text(meta: dict, key: str) -> Optional[str]:
+    """A text of ``metaData``; ``PartNotRead`` when it is something else."""
+    value = meta.get(key)
+    if value is not None and not isinstance(value, str):
+        raise PartNotRead(f"metaData.{key} is {json_type(value)}, not a text")
+    return _text(value)
 
 
 # ----------------------------------------------------------------- the default
@@ -124,15 +231,15 @@ Row = Tuple[str, Optional[str], str]
 
 def _default_engine(version: Any, meta: dict, engines: List[dict], browser: str, folder: str) -> Row:
     key = _default_key(version, meta, "defaultEngineId", "current")
-    wanted = _text(meta.get(key))
+    wanted = _meta_text(meta, key)
     if wanted:
         value, notes = _named_engine(key, wanted, meta, engines, browser, folder)
         return KEY_DEFAULT, value, "; ".join(notes)
 
     notes = ["no engine other than the browser's own default is set"]
-    own = _text(meta.get("appDefaultEngineId"))
+    own = _meta_text(meta, "appDefaultEngineId")
     if not own and _is_number(version) and version <= _LAST_VERSION_WITH_SEARCH_DEFAULT:
-        own = _text(meta.get("searchDefault"))
+        own = _meta_text(meta, "searchDefault")
     if not own:
         return KEY_DEFAULT, None, "; ".join([*notes, "the file does not name the browser's own default"])
     engine = _find_engine(own, engines)
@@ -141,7 +248,7 @@ def _default_engine(version: Any, meta: dict, engines: List[dict], browser: str,
 
 def _private_default_engine(version: Any, meta: dict, engines: List[dict], browser: str, folder: str) -> Optional[Row]:
     key = _default_key(version, meta, "privateDefaultEngineId", "private")
-    wanted = _text(meta.get(key))
+    wanted = _meta_text(meta, key)
     if not wanted:
         return None
     value, notes = _named_engine(key, wanted, meta, engines, browser, folder)
@@ -249,18 +356,16 @@ def _search_address(engine: dict) -> Tuple[Optional[str], Optional[str]]:
     The parameters of a POST are sent in the body; they are shown in the
     address too, so that the place of the search terms can be seen.
     """
-    urls = engine.get("_urls")
-    for url in urls if isinstance(urls, list) else ():
+    for url in _list(engine.get("_urls")):
         # An address without a type is the one of the results page
         if not isinstance(url, dict) or url.get("type", "text/html") != "text/html":
             continue
         address = _text(url.get("template"))
         if not address:
             continue
-        params = url.get("params")
         pairs = [
             f"{_text(param['name'])}={_text(param['value'])}"
-            for param in (params if isinstance(params, list) else ())
+            for param in _list(url.get("params"))
             if isinstance(param, dict) and isinstance(param.get("name"), str) and isinstance(param.get("value"), str)
         ]
         if pairs:
@@ -276,6 +381,10 @@ def _is_number(value: Any) -> bool:
 
 def _dict(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def _list(value: Any) -> list:
+    return value if isinstance(value, list) else []
 
 
 def _text(value: Any) -> Optional[str]:
