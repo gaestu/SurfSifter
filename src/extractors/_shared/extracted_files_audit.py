@@ -354,7 +354,8 @@ def _build_browser_metadata_json(file_info: Dict[str, Any]) -> Optional[str]:
 
     # A file recovered from a deleted file list row, whether its record was
     # allocated again, the check of its content against its name, and that
-    # its body is not verified (Firefox Cache, #121)
+    # its body is not verified (Firefox Cache, #121); that Windows stored it
+    # compressed, so that the copy is not its readable content (#254)
     if file_info.get("deleted"):
         metadata["deleted"] = True
     if file_info.get("realloc"):
@@ -363,5 +364,7 @@ def _build_browser_metadata_json(file_info: Dict[str, Any]) -> Optional[str]:
         metadata["content_check"] = file_info["content_check"]
     if file_info.get("body_verified") is not None:
         metadata["body_verified"] = file_info["body_verified"]
+    if file_info.get("stored_compressed"):
+        metadata["stored_compressed"] = True
 
     return json.dumps(metadata) if metadata else None

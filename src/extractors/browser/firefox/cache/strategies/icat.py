@@ -20,7 +20,7 @@ from extractors.system.file_list.sleuthkit_utils import (
     get_sleuthkit_version,
 )
 from core.subprocess_env import clean_subprocess_env
-from ..deleted_files import DeletedFileCounts, check_content
+from ..deleted_files import CHECK_MATCH, DeletedFileCounts, check_content
 from ..icat_audit import IcatCallLog
 from .base import (
     free_output_name,
@@ -278,6 +278,7 @@ class IcatExtractionStrategy(ExtractionStrategy):
                             realloc=file.realloc,
                             content_check=content_check,
                             body_verified=False if file.deleted else None,
+                            stored_compressed=file.stored_compressed and content_check != CHECK_MATCH,
                         )
 
                         # Write to manifest
@@ -285,7 +286,7 @@ class IcatExtractionStrategy(ExtractionStrategy):
                         extracted += 1
                         self.call_log.copied += 1
                         if file.deleted:
-                            self.deleted_counts.count_copy(content_check)
+                            self.deleted_counts.count_copy(content_check, file)
                     else:
                         entry = ExtractionResult(
                             success=False,

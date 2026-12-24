@@ -448,8 +448,8 @@ class CacheIngestionHandler:
         if stats["deleted_withheld"]:
             callbacks.on_log(
                 f"Not ingested: {stats['deleted_withheld']} recovered deleted cache "
-                "file(s) whose content may belong to another file "
-                "(content_check in the manifest)",
+                "file(s) whose content may belong to another file or was stored "
+                "compressed (content_check and stored_compressed in the manifest)",
                 level="warning",
             )
 

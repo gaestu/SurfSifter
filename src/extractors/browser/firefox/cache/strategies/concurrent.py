@@ -27,6 +27,7 @@ from .base import (
     ExtractionResult,
     DiscoveredFile,
     stream_copy_with_hash,
+    note_not_decompressed,
     stream_copy_with_hash_from_iterator,
     extract_profile_from_path,
     CHUNK_SIZE,
@@ -306,6 +307,7 @@ class ConcurrentExtractionStrategy(ExtractionStrategy):
                     compute_hash=context.compute_hash,
                 )
                 read_record = listed.record()
+                note_not_decompressed(file, listed.stored_as, context)
 
             except Exception as e:
                 # A missing file or a read that fails part-way leaves an

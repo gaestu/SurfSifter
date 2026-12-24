@@ -76,6 +76,7 @@ from .strategies import (
     extract_profile_from_path,
 )
 from .icat_audit import IcatRunRecord
+from .compressed_files import left_out_note, mark_compressed, not_compressed_note, stream_row_patterns
 from .deleted_files import (
     DeletedFileCounts,
     record_deleted_results,
@@ -392,13 +393,22 @@ class CacheFirefoxExtractor(BaseExtractor):
             if skip_reason:
                 skip_partitions([partition_index], skip_reason)
 
-        # Files without an inode, which icat cannot read: they are read by
-        # path from their own partition after the icat copy (#111, #92)
-        without_inode: List[DiscoveredFile] = []
+        # The streams of files that Windows stores compressed; they are
+        # copied only if the read of the file does not decompress it (#254)
+        stream_rows = sum(1 for f in files_to_extract if f.stream_row is not None)
+
+        # Files that icat cannot read: one without an inode, and one that
+        # Windows stores compressed, for which icat gives zeros (#254). They
+        # are read with their file list row from their own partition after
+        # the icat copy (#111, #92). Deleted files are read only with icat.
+        without_icat: List[DiscoveredFile] = []
         if strategy.name == "icat":
-            without_inode = [f for f in files_to_extract if f.inode is None]
-            if without_inode:
-                files_to_extract = [f for f in files_to_extract if f.inode is not None]
+            def not_for_icat(f: DiscoveredFile) -> bool:
+                return f.inode is None or f.stream_row is not None
+
+            without_icat = [f for f in files_to_extract if not_for_icat(f)]
+            if without_icat:
+                files_to_extract = [f for f in files_to_extract if not not_for_icat(f)]
 
             # icat reads the image at the offset of the partition. Offset 0
             # is the start of the disk: a partition whose offset is not known
@@ -524,12 +534,30 @@ class CacheFirefoxExtractor(BaseExtractor):
                 extracted, errors = strategy.run(files_to_extract, context)
             else:
                 extracted, errors = read_by_partition(strategy, files_to_extract)
-            if without_inode and not callbacks.is_cancelled():
-                callbacks.on_log(
-                    f"Reading {len(without_inode)} cache file(s) without an inode by path"
-                )
+            if without_icat and not callbacks.is_cancelled():
+                compressed_count = sum(1 for f in without_icat if f.stream_row is not None)
+                if len(without_icat) > compressed_count:
+                    callbacks.on_log(
+                        f"Reading {len(without_icat) - compressed_count} cache file(s) "
+                        "without an inode by path"
+                    )
+                if compressed_count:
+                    callbacks.on_log(
+                        f"Reading {compressed_count} cache file(s) with a WofCompressedData "
+                        "stream with their file list row, not with icat: icat gives zeros "
+                        "for a file that Windows stores compressed"
+                    )
                 more_extracted, more_errors = read_by_partition(
-                    SequentialExtractionStrategy(), without_inode
+                    SequentialExtractionStrategy(), without_icat
+                )
+                extracted += more_extracted
+                errors += more_errors
+            if context.streams_to_copy and not callbacks.is_cancelled():
+                # In a fixed order: the workers of the concurrent strategy
+                # add them as they come
+                more_extracted, more_errors = read_by_partition(
+                    SequentialExtractionStrategy(),
+                    sorted(context.streams_to_copy, key=lambda f: f.path),
                 )
                 extracted += more_extracted
                 errors += more_errors
@@ -558,6 +586,20 @@ class CacheFirefoxExtractor(BaseExtractor):
             counts=deleted_counts,
         )
 
+        # Files with the stream of a compressed file (#254)
+        not_decompressed = len(context.streams_to_copy)
+        if stream_rows > not_decompressed:
+            note = left_out_note(stream_rows - not_decompressed)
+            callbacks.on_log(note)
+            skip_record.setdefault("notes", []).append(note)
+        if not_decompressed:
+            note = not_compressed_note(not_decompressed)
+            callbacks.on_log(note, "warning")
+            LOGGER.warning(note)
+            skip_record.setdefault("notes", []).append(note)
+            if skip_record["status"] == "ok":
+                skip_record["status"] = "partial"
+
         # A cache file that could not be copied leaves the run partial (#90,
         # #111): one note with the count. Files the strategy tried have their
         # manifest entry with the error.
@@ -579,7 +621,10 @@ class CacheFirefoxExtractor(BaseExtractor):
         if callbacks.is_cancelled():
             # Files of skipped partitions have their own notes; the count
             # is of the files to copy
-            to_copy = len(files_to_extract) + len(without_inode) - unavailable_count
+            to_copy = (
+                len(files_to_extract) + len(without_icat) + len(context.streams_to_copy)
+                - unavailable_count
+            )
             note = (
                 f"Extraction cancelled: {extracted} of {to_copy} "
                 "cache file(s) copied before the cancel"
@@ -695,6 +740,8 @@ class CacheFirefoxExtractor(BaseExtractor):
             )
             return files, False
 
+        files = mark_compressed(files)
+
         profiles = load_profiles(evidence_fs, evidence_conn, evidence_id, get_all_browsers())
         for note in profiles.notes:
             note = f"{note}. The browser and profile of a cache in a folder it names may be missing."
@@ -705,6 +752,8 @@ class CacheFirefoxExtractor(BaseExtractor):
             labels = profiles.custom_labels(file.path, file.partition_index)
             if labels is not None:
                 file.browser, file.profile = labels
+                if file.stream_row is not None:
+                    file.stream_row.browser, file.stream_row.profile = labels
 
         return files, False
 
@@ -731,6 +780,8 @@ class CacheFirefoxExtractor(BaseExtractor):
         )
 
         path_patterns = get_cache_discovery_patterns()
+        # Whether Windows stores the index compressed is in a row of its own
+        path_patterns += stream_row_patterns(path_patterns)
         result = _discover(
             evidence_conn=evidence_conn,
             evidence_id=evidence_id,

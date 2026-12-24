@@ -112,7 +112,7 @@ A read by path can give the content of another file: The Sleuth Kit resolves a p
 - Read the file from the file system of the partition of its row (`open_listed_partition`): the address belongs to that partition.
 - The manifest entry of the file takes `record()` of the read: `read_by` (`metadata_address` or `path`) and, for a file that was stored compressed, `stored_as`.
 - Times and size that are recorded for a file come from the same entry as its content: `stat_listed_file(fs, path, row)`, not `fs.stat(path)`.
-- Firefox Cache with `icat` is the one read that does not go through the helper: `icat` reads by the inode of the row (#120). For the row of an alternate data stream it is given the address with the attribute (`DiscoveredFile.icat_address`), so that it reads the stream.
+- Firefox Cache with `icat` is the one read that does not go through the helper: `icat` reads by the inode of the row (#120). For the row of an alternate data stream it is given the address with the attribute (`DiscoveredFile.icat_address`), so that it reads the stream. A file that Windows stores compressed and that is not deleted is not read with `icat`, which gives zeros for it, but through the helper (#254).
 - No extractor asks what kind of evidence or file system it reads: a folder evidence reads by path whatever the row says.
 
 `tests/extractors/test_evidence_files_read_through_listed_read.py` scans `src/extractors` and fails on a read that does not go through the helper, also on `open_listed_for_stream` and `stat_listed` outside the helper and Filesystem Images. `tests/extractors/test_listed_row_reaches_the_read.py` runs every extractor and fails where the row of a file does not arrive at its read.

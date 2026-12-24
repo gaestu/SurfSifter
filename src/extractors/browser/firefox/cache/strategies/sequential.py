@@ -17,6 +17,7 @@ from .base import (
     ExtractionContext,
     ExtractionResult,
     DiscoveredFile,
+    note_not_decompressed,
     stream_copy_with_hash_from_iterator,
     extract_profile_from_path,
     CHUNK_SIZE,
@@ -149,6 +150,7 @@ class SequentialExtractionStrategy(ExtractionStrategy):
                     compute_hash=context.compute_hash,
                 )
                 read_record = listed.record()
+                note_not_decompressed(file, listed.stored_as, context)
 
             except FileNotFoundError:
                 # A streamed read creates the output before the first chunk

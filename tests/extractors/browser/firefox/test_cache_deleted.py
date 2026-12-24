@@ -1366,7 +1366,8 @@ class TestIngestion:
         assert notes[LIVE.lstrip("/")] == "URL: http://example.com/live.js"
         callbacks.on_log.assert_any_call(
             "Not ingested: 1 recovered deleted cache file(s) whose content may belong "
-            "to another file (content_check in the manifest)",
+            "to another file or was stored compressed (content_check and "
+            "stored_compressed in the manifest)",
             level="warning",
         )
 

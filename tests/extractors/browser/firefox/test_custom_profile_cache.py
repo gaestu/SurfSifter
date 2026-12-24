@@ -86,3 +86,16 @@ def test_rows_have_the_browser_of_the_manifest(tmp_path, case_context, evidence_
         "SELECT DISTINCT browser, profile FROM browser_cache_inventory WHERE artifact_type = 'cache_firefox'"
     ).fetchall()
     assert [tuple(row) for row in rows] == [("librewolf", "lw")]
+
+
+def test_stream_that_is_copied_after_its_file_has_the_same_labels(
+    evidence, output_dir, case_context, monkeypatch,  # noqa: F811
+):
+    """The file has the stream of a compressed file but is not decompressed,
+    so its stream is copied as well (#254)."""
+    evidence.add(INI, ini_text("D:\\Work\\lw"))
+    evidence.add(f"{CUSTOM}:WofCompressedData")
+    monkeypatch.setattr(
+        CacheFirefoxExtractor, "_select_strategy", lambda *args, **kwargs: SequentialExtractionStrategy())
+    _ok, manifest, _callbacks = partitions.run(evidence.fs, output_dir, case_context)
+    assert labels(manifest)[f"{CUSTOM}:WofCompressedData"] == ("librewolf", "lw")

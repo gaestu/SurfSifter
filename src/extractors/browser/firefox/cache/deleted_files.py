@@ -43,9 +43,15 @@ Reused records
     - ``not_checked``: the name is no entry hash (index, journal, doomed
       files), so the content cannot be checked.
 
+Stored compressed
+    The copy of a file that Windows stored compressed is zeros; the row of
+    its stream gives the compressed data (``compressed_files``, #254). Both
+    entries have ``stored_compressed``.
+
 What is ingested
-    Nothing from a file that fails the check (``withheld_from_ingestion``);
-    its copy stays with its hashes. No image is carved from a recovered
+    Nothing from a file that fails the check, or that was stored compressed
+    and does not match (``withheld_from_ingestion``); its copy stays with
+    its hashes. No image is carved from a recovered
     file, because its body is not verified. A recovered index or journal is
     not parsed into ``firefox_cache_index``, whose rows cannot be marked as
     coming from a deleted file (``withheld_from_index``), and a recovered
@@ -61,6 +67,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from core.logging import get_logger
+from .compressed_files import STREAM_SUFFIX, deleted_note
 from .parser import read_key_sha1
 
 if TYPE_CHECKING:
@@ -109,9 +116,17 @@ class DeletedFileCounts:
     copied: int = 0
     failed: int = 0
     content_checks: Dict[str, int] = field(default_factory=dict)
+    # Copies of files that Windows stored compressed (#254); their stream
+    # rows are not counted here
+    stored_compressed: int = 0
 
-    def count_copy(self, content_check: str) -> None:
+    def count_copy(self, content_check: str, file: Optional[DiscoveredFile] = None) -> None:
         self.copied += 1
+        if (
+            file is not None and file.stored_compressed
+            and content_check != CHECK_MATCH and not file.path.endswith(STREAM_SUFFIX)
+        ):
+            self.stored_compressed += 1
         self.content_checks[content_check] = self.content_checks.get(content_check, 0) + 1
 
 
@@ -199,8 +214,9 @@ def withheld_from_ingestion(file_entry: Mapping[str, Any]) -> bool:
     Whether nothing is ingested from a manifest entry.
 
     True for a recovered file whose content does not belong to its name
-    (``mismatch``), is no cache entry, or comes from a record allocated
-    again (``realloc``) and could not be shown to belong to its name.
+    (``mismatch``), is no cache entry, or could not be shown to belong to
+    its name although its record is allocated again (``realloc``) or Windows
+    stored it compressed (``stored_compressed``).
     Entries of files that are not deleted, and entries of older runs, are
     never withheld.
     """
@@ -209,7 +225,9 @@ def withheld_from_ingestion(file_entry: Mapping[str, Any]) -> bool:
     check = file_entry.get("content_check")
     if check in (CHECK_MISMATCH, CHECK_NOT_A_CACHE_ENTRY):
         return True
-    return bool(file_entry.get("realloc")) and check != CHECK_MATCH
+    return bool(
+        file_entry.get("realloc") or file_entry.get("stored_compressed")
+    ) and check != CHECK_MATCH
 
 
 def withheld_from_index(file_entry: Mapping[str, Any]) -> bool:
@@ -276,8 +294,8 @@ def record_deleted_results(
     """
     Add what happened to the deleted files to the run's manifest fields: a
     note for failed reads (which do not change the status; their entries
-    under files have the error and the icat record, #120) and the
-    ``deleted_files`` block. Nothing when no deleted file was discovered.
+    under files have the error and the icat record, #120), one for files
+    that were stored compressed (#254), and the ``deleted_files`` block. Nothing when no deleted file was discovered.
     """
     if not discovered:
         return
@@ -288,6 +306,11 @@ def record_deleted_results(
         )
         callbacks.on_log(note)
         LOGGER.info(note)
+        skip_record.setdefault("notes", []).append(note)
+    if counts.stored_compressed:
+        note = deleted_note(counts.stored_compressed)
+        callbacks.on_log(note, level="warning")
+        LOGGER.warning(note)
         skip_record.setdefault("notes", []).append(note)
     skip_record["deleted_files"] = deleted_block(
         discovered=discovered,

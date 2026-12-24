@@ -63,6 +63,9 @@ class ExtractionResult:
     realloc: bool = False
     content_check: Optional[str] = None
     body_verified: Optional[bool] = None
+    # Windows stored the deleted file compressed: the copy is not its
+    # readable content (compressed_files, #254)
+    stored_compressed: bool = False
     # How the sequential and concurrent strategies read the file
     # (``listed_file_read``, #227): ``read_by``, and ``stored_as`` for a file
     # that was stored compressed. None when the file was not read that way.
@@ -113,6 +116,8 @@ class ExtractionResult:
             result["content_check"] = self.content_check
         if self.body_verified is not None:
             result["body_verified"] = self.body_verified
+        if self.stored_compressed:
+            result["stored_compressed"] = True
         if self.read_record is not None:
             result.update(self.read_record)
         return result
@@ -164,6 +169,12 @@ class DiscoveredFile:
     # outside the default folders (#6): the path does not tell them
     browser: Optional[str] = None
     profile: Optional[str] = None
+    # Set by compressed_files.mark_compressed (#254). The row of the
+    # WofCompressedData stream of a file that is not deleted: icat gives
+    # zeros for the file if Windows stores it compressed
+    stream_row: Optional["DiscoveredFile"] = None
+    # A deleted file that has such a stream, and the row of that stream
+    stored_compressed: bool = False
 
     def __post_init__(self):
         # An inode below 1 is no inode: TSK gives 0 when an entry has no
@@ -233,6 +244,9 @@ class ExtractionContext:
     extractor_version: str = "1.12.0"  # For manifest metadata
     # Names given to the copies in the run folder (shared by the strategies)
     used_names: UsedNames = field(default_factory=UsedNames)
+    # The stream rows of files that were copied without being decompressed
+    # (compressed_files, #254); the extractor copies them after the files
+    streams_to_copy: List[DiscoveredFile] = field(default_factory=list)
 
     # Statistics
     extracted_count: int = 0
@@ -246,6 +260,13 @@ class ExtractionContext:
         if self.is_cancelled_callback and self.is_cancelled_callback():
             return True
         return False
+
+
+def note_not_decompressed(file: DiscoveredFile, stored_as: Optional[str], context: ExtractionContext) -> None:
+    """Have the stream row of a copied file copied too when the read did not
+    decompress the file (#254)."""
+    if file.stream_row is not None and not stored_as:
+        context.streams_to_copy.append(file.stream_row)
 
 
 class ExtractionStrategy(ABC):
