@@ -10,8 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.logging import get_logger
 from core.database import (
@@ -34,17 +33,20 @@ from ...._shared.extraction_warnings import (
     CATEGORY_BINARY,
     SEVERITY_INFO,
     SEVERITY_WARNING,
+    WARNINGS_PER_FILE,
 )
 from ....callbacks import ExtractorCallbacks
 
 from extractors._shared.file_unit import file_unit
+from extractors._shared.unread_parts import PartNotRead, TextLimit, UnreadParts, value_not_read
+from extractors._shared.urls import domain_and_scheme
 from .._patterns import detect_browser_from_path
-from .parser import parse_cache2_entry
+from .parser import Cache2ParseResult, parse_cache2_entry
 from .deleted_files import RECOVERED_NOTE, withheld_from_index, withheld_from_ingestion
-from .image_carver import carve_image_from_cache_entry
+from .image_carver import BodyCutOff, carve_image_from_cache_entry
+from .not_read import CacheFiles
 from .strategies import CHUNK_SIZE
-from ._index import parse_cache_index, parse_journal, CacheIndex
-from ._recovery import discover_all_cache_entries, correlate_index_with_files
+from ._index import CacheIndex, CacheIndexEntry, parse_cache_index, parse_journal
 from ._schemas import (
     KNOWN_ELEMENT_KEYS,
     ELEMENT_KEY_PATTERNS,
@@ -55,6 +57,9 @@ from ._schemas import (
 )
 
 LOGGER = get_logger("extractors.cache_firefox.ingestion")
+
+# Index rows that are written at once
+_INDEX_ROWS = 5000
 
 
 def _browser_of(file_entry: Dict[str, Any]) -> str:
@@ -123,7 +128,7 @@ class CacheIngestionHandler:
 
         evidence_label = config.get("evidence_label", "")
 
-        stats = {
+        stats: Dict[str, Any] = {
             "entries_parsed": 0,
             "urls_inserted": 0,
             "images_inserted": 0,
@@ -140,6 +145,8 @@ class CacheIngestionHandler:
             "index_entries": 0,
             "doomed_entries": 0,
             "trash_entries": 0,
+            # Files of which something could not be read (#233)
+            "failed_files": 0,
             "errors": [],
         }
 
@@ -202,6 +209,7 @@ class CacheIngestionHandler:
             extractor_name=self.extractor_name,
             run_id=run_id,
             evidence_id=evidence_id,
+            limit_per_file=WARNINGS_PER_FILE,
         )
 
         # Handle deferred hash computation (uses run_dir, not output_dir)
@@ -240,6 +248,7 @@ class CacheIngestionHandler:
             stats["doomed_entries"] = index_stats.get("doomed_count", 0)
             stats["trash_entries"] = index_stats.get("trash_count", 0)
             stats["deleted_index_withheld"] = index_stats.get("deleted_index_withheld", 0)
+            stats["failed_files"] += index_stats["failed_files"]
 
             # Flush collected warnings to database before commit
             warning_count = warning_collector.flush_to_database(evidence_conn)
@@ -257,14 +266,14 @@ class CacheIngestionHandler:
                 f"Ingestion complete: {stats['entries_parsed']} entries, "
                 f"{stats['urls_inserted']} URLs, {stats['images_inserted']} images"
                 f"{index_note}, "
-                f"{len(stats['errors'])} errors"
+                f"{stats['failed_files']} file(s) not read in full"
             )
 
         except Exception as e:
             evidence_conn.rollback()
             error_msg = f"Ingestion failed: {e}"
             LOGGER.error(error_msg, exc_info=True)
-            callbacks.on_log(error_msg)
+            callbacks.on_log(error_msg, level="error")
             stats["errors"].append(error_msg)
 
             if stats_collector:
@@ -285,7 +294,11 @@ class CacheIngestionHandler:
                 urls=stats.get("urls_inserted", 0),
                 images=stats.get("images_inserted", 0)
             )
-            stats_collector.finish_run(evidence_id, self.extractor_name, status="success")
+            if stats["failed_files"]:
+                stats_collector.report_failed(evidence_id, self.extractor_name, files=stats["failed_files"])
+            stats_collector.finish_run(
+                evidence_id, self.extractor_name, status="partial" if stats["failed_files"] else "success"
+            )
 
         return stats
 
@@ -387,7 +400,9 @@ class CacheIngestionHandler:
             Updated statistics dict
         """
         url_batch: List[Dict[str, Any]] = []
-        inventory_batch: List[Dict[str, Any]] = []
+        # Entries nothing is known of, entries read in part, and pictures
+        # whose download was cut off
+        failed, in_part, cut_off = CacheFiles(), CacheFiles(), CacheFiles()
 
         files = manifest.get("files", [])
         total_files = len(files)
@@ -397,47 +412,58 @@ class CacheIngestionHandler:
                 callbacks.on_log("Ingestion cancelled by user")
                 break
 
-            try:
-                # An error takes back the rows of the file
-                with file_unit(evidence_conn) as unit_conn:
-                    result = self._process_single_file(
+            skipped = self._why_skipped(file_entry)
+            if skipped:
+                stats[skipped] += 1
+            else:
+                try:
+                    url_record = self._process_single_file(
                         file_entry=file_entry,
                         output_dir=output_dir,
                         run_dir=run_dir,
                         run_id=run_id,
-                        evidence_conn=unit_conn,
+                        evidence_conn=evidence_conn,
                         evidence_id=evidence_id,
                         manifest=manifest,
                         stats=stats,
+                        failed=failed,
+                        in_part=in_part,
+                        cut_off=cut_off,
                         warning_collector=warning_collector,
                     )
-
-                if result.get("url_record"):
-                    url_batch.append(result["url_record"])
-
-                if result.get("inventory_entry"):
-                    inventory_batch.append(result["inventory_entry"])
-                    stats["inventory_entries"] += 1
-
-                if result.get("parsed"):
-                    stats["entries_parsed"] += 1
-
-                if result.get("skipped_supporting"):
-                    stats["supporting_files_skipped"] += 1
-
-                if result.get("skipped_failed"):
-                    stats["failed_extractions_skipped"] += 1
-
-                if result.get("withheld"):
-                    stats["deleted_withheld"] += 1
-
-            except Exception as e:
-                error_msg = f"Failed to parse {file_entry.get('source_path', 'unknown')}: {e}"
-                LOGGER.warning(error_msg, exc_info=True)
-                callbacks.on_log(error_msg)
-                stats["errors"].append(error_msg)
+                except Exception as exc:
+                    # Its Browser Inventory row could not be written
+                    source_path = file_entry.get("source_path", "unknown")
+                    LOGGER.error("Failed to ingest %s", source_path, exc_info=True)
+                    failed.add(source_path, f"{type(exc).__name__}: {exc}")
+                    url_record = None
+                if url_record:
+                    url_batch.append(url_record)
 
             callbacks.on_progress(idx + 1, total_files)
+
+        # One line for all: the reason of each is in the Browser Inventory
+        stats["failed_files"] += failed.count + in_part.count
+        if failed:
+            message = failed.line("could not be ingested")
+            LOGGER.error("%s", message)
+            callbacks.on_error(message, "")
+        if in_part:
+            message = in_part.line("were not read in full")
+            LOGGER.warning("%s", message)
+            callbacks.on_log(message, "warning")
+        if cut_off:
+            callbacks.on_log(cut_off.line(
+                "hold only the beginning of a compressed picture, which is not saved (probably an "
+                "interrupted download, no fault)"
+            ))
+
+        if stats["failed_extractions_skipped"]:
+            callbacks.on_log(
+                f"Not ingested: {stats['failed_extractions_skipped']} cache file(s) that could not be "
+                "copied at the extraction",
+                "warning",
+            )
 
         if stats.get("deleted_images_not_carved"):
             callbacks.on_log(
@@ -463,21 +489,26 @@ class CacheIngestionHandler:
         if stats.get("images_inserted", 0) > 0:
             callbacks.on_log(f"Inserted {stats['images_inserted']} carved images")
 
-        # Update inventory status
-        for inv_entry in inventory_batch:
-            update_inventory_ingestion_status(
-                evidence_conn,
-                inv_entry["id"],
-                status="ok",
-                urls_parsed=1 if inv_entry["has_url"] else 0,
-                records_parsed=1,
-                notes=None,
-            )
-
         if stats["inventory_entries"] > 0:
             callbacks.on_log(f"Registered {stats['inventory_entries']} cache entries in inventory")
 
         return stats
+
+    @staticmethod
+    def _why_skipped(file_entry: Dict[str, Any]) -> Optional[str]:
+        """The count of the statistics that a file nothing is ingested from
+        goes to; None for a cache entry."""
+        # Failed extractions (success=False in the manifest, or no copy)
+        if not file_entry.get("success", True) or not file_entry.get("extracted_path"):
+            return "failed_extractions_skipped"
+        # A recovered deleted file whose record may hold another file: the
+        # copy stays, nothing is ingested from it (#121)
+        if withheld_from_ingestion(file_entry):
+            return "deleted_withheld"
+        # Supporting files (index, doomed, trash)
+        if file_entry.get("artifact_type", "cache_firefox") != "cache_firefox":
+            return "supporting_files_skipped"
+        return None
 
     def _process_single_file(
         self,
@@ -490,10 +521,13 @@ class CacheIngestionHandler:
         manifest: Dict[str, Any],
         stats: Dict[str, Any],
         *,
+        failed: CacheFiles,
+        in_part: CacheFiles,
+        cut_off: CacheFiles,
         warning_collector: Optional[ExtractionWarningCollector] = None,
-    ) -> Dict[str, Any]:
+    ) -> Optional[Dict[str, Any]]:
         """
-        Process a single extracted cache file.
+        Ingest one cache entry: its Browser Inventory row and its picture.
 
         Args:
             file_entry: File entry from manifest
@@ -504,95 +538,40 @@ class CacheIngestionHandler:
             evidence_id: Evidence ID
             manifest: Full manifest dict
             stats: Statistics dict to update
+            failed: Gets the file when nothing could be ingested from it
+            in_part: Gets the file when something of it could not be read
+            cut_off: Gets the file when its picture is only a beginning
+            warning_collector: Optional warning collector for schema discovery
 
         Returns:
-            Dict with processing results
+            The row for the URL list, None when the entry has no address or
+            could not be ingested
         """
-        result = {
-            "parsed": False,
-            "skipped_supporting": False,
-            "skipped_failed": False,
-            "withheld": False,
-            "url_record": None,
-            "inventory_entry": None,
-        }
-
-        # Skip failed extractions (success=False in manifest)
-        if not file_entry.get("success", True):
-            result["skipped_failed"] = True
-            LOGGER.debug("Skipping failed extraction: %s", file_entry.get("source_path", "unknown"))
-            return result
-
-        # Skip entries without extracted_path (failed extractions)
-        if not file_entry.get("extracted_path"):
-            result["skipped_failed"] = True
-            LOGGER.debug("Skipping entry without extracted_path: %s", file_entry.get("source_path", "unknown"))
-            return result
-
-        # A recovered deleted file whose record may hold another file: the
-        # copy stays, nothing is ingested from it (#121)
-        if withheld_from_ingestion(file_entry):
-            result["withheld"] = True
-            return result
-        deleted = bool(file_entry.get("deleted"))
-
-        # Skip supporting files (index, doomed, trash)
-        artifact_type = file_entry.get("artifact_type", "cache_firefox")
-        if artifact_type != "cache_firefox":
-            result["skipped_supporting"] = True
-            return result
-
+        source_path = file_entry.get("logical_path") or file_entry.get("source_path") or ""
         # The path is relative to run_dir (not output_dir); an absolute one
         # of an earlier version is mapped to it (#174)
         extracted_path = resolve_stored_path(file_entry["extracted_path"], run_dir)
-        cache_filename = file_entry.get(
-            "cache_filename",
-            Path(file_entry.get("source_path", "")).name
-        )
+        cache_filename = file_entry.get("cache_filename", Path(file_entry.get("source_path", "")).name)
+        deleted = bool(file_entry.get("deleted"))
 
-        if not extracted_path.exists():
-            raise FileNotFoundError(f"Extracted file missing: {extracted_path}")
+        unread = UnreadParts("Firefox Cache", source_path, extracted_path)
+        parsed: Optional[Cache2ParseResult] = None
+        error: Optional[Exception] = None
+        note: Optional[str] = None
+        try:
+            parsed = parse_cache2_entry(extracted_path, file_entry, unread)
+        except PartNotRead as exc:
+            if not isinstance(exc.__cause__, OSError):
+                note = self._no_entry_note(extracted_path, cache_filename, deleted)
+            if note is None:
+                error = exc
+        except Exception as exc:
+            error = exc
+        if deleted and unread:
+            # What follows the key can be of another file: no fault either
+            note = unread.note
+            unread = UnreadParts("Firefox Cache", source_path, extracted_path)
 
-        # Parse cache2 entry
-        parse_result = parse_cache2_entry(extracted_path, file_entry)
-
-        # Collect schema warnings for unknown elements and headers
-        if warning_collector:
-            self._collect_schema_warnings(
-                parse_result=parse_result,
-                source_file=file_entry.get("source_path", cache_filename),
-                warning_collector=warning_collector,
-            )
-
-        # Build URL record if URL found
-        if parse_result.url:
-            result["url_record"] = self._build_url_record(
-                parse_result=parse_result,
-                file_entry=file_entry,
-                run_id=run_id,
-                cache_filename=cache_filename,
-                deleted=deleted,
-            )
-
-        # Carve images from response body. Not from a recovered file: its
-        # body can be in clusters another file reuses, and the content check
-        # covers the key only (#121)
-        if parse_result.is_image and parse_result.body_size > 0 and deleted:
-            stats["deleted_images_not_carved"] = stats.get("deleted_images_not_carved", 0) + 1
-        elif parse_result.is_image and parse_result.body_size > 0:
-            carved = self._carve_and_insert_image(
-                extracted_path=extracted_path,
-                parse_result=parse_result,
-                run_dir=run_dir,
-                run_id=run_id,
-                cache_filename=cache_filename,
-                evidence_conn=evidence_conn,
-                evidence_id=evidence_id,
-            )
-            if carved:
-                stats["images_inserted"] = stats.get("images_inserted", 0) + 1
-
-        # Register in inventory
         inventory_id = insert_browser_inventory(
             evidence_conn,
             evidence_id=evidence_id,
@@ -608,20 +587,96 @@ class CacheIngestionHandler:
             fs_type=file_entry.get("fs_type"),
             forensic_path=file_entry.get("forensic_path"),
             extraction_tool=f"cache_firefox:{self.extractor_version}",
-            extraction_notes=self._inventory_notes(parse_result.url, deleted),
+            extraction_notes=self._inventory_notes(parsed.url if parsed else None, deleted),
             file_size_bytes=file_entry.get("size_bytes"),
             file_md5=file_entry.get("md5"),
             file_sha256=file_entry.get("sha256"),
         )
+        stats["inventory_entries"] += 1
 
-        result["inventory_entry"] = {
-            "id": inventory_id,
-            "has_url": bool(parse_result.url),
-            "is_image": parse_result.is_image,
-        }
+        url_record = None
+        carved = False
+        if parsed is not None:
+            try:
+                if parsed.url:
+                    url_record = self._build_url_record(
+                        parse_result=parsed,
+                        file_entry=file_entry,
+                        run_id=run_id,
+                        cache_filename=cache_filename,
+                        deleted=deleted,
+                    )
+                if parsed.is_image and parsed.body_size > 0:
+                    if deleted:
+                        # Not from a recovered file: its body can be in clusters
+                        # another file reuses, and the content check covers the
+                        # key only (#121)
+                        stats["deleted_images_not_carved"] += 1
+                    else:
+                        # An error takes back the rows of the picture
+                        with file_unit(evidence_conn) as unit_conn:
+                            carved = self._carve_and_insert_image(
+                                extracted_path=extracted_path,
+                                parse_result=parsed,
+                                run_dir=run_dir,
+                                run_id=run_id,
+                                cache_filename=cache_filename,
+                                evidence_conn=unit_conn,
+                                evidence_id=evidence_id,
+                            )
+            except PartNotRead as exc:
+                unread.add("picture", exc)
+            except BodyCutOff:
+                note = "the picture is not saved: only the beginning of it is there, probably an interrupted download"
+                cut_off.add(source_path)
+            except Exception as exc:
+                error = exc
 
-        result["parsed"] = True
-        return result
+        if error is not None:
+            if not isinstance(error, PartNotRead):
+                LOGGER.error("Failed to ingest %s (copy %s)", source_path, extracted_path, exc_info=error)
+            unread = UnreadParts("Firefox Cache", source_path, extracted_path)
+            unread.add("cache entry", error)
+            failed.add(source_path, unread.note or "")
+        elif unread:
+            in_part.add(source_path, unread.note or "")
+
+        read = parsed is not None and error is None
+        update_inventory_ingestion_status(
+            evidence_conn,
+            inventory_id,
+            status="error" if error is not None else unread.status,
+            urls_parsed=1 if read and parsed.url else 0,
+            records_parsed=1 if read else 0,
+            notes=unread.note or note,
+        )
+        if not read:
+            return None
+
+        stats["entries_parsed"] += 1
+        if carved:
+            stats["images_inserted"] += 1
+        if warning_collector:
+            # Unknown elements and headers
+            self._collect_schema_warnings(
+                parse_result=parsed,
+                source_file=file_entry.get("source_path", cache_filename),
+                warning_collector=warning_collector,
+            )
+        return url_record
+
+    @staticmethod
+    def _no_entry_note(extracted_path: Path, cache_filename: str, deleted: bool) -> Optional[str]:
+        """The note for a file that is no cache entry and no fault; None for
+        one that should be an entry."""
+        if deleted:
+            # Recovered with icat: its content can be that of any file (#121)
+            return "the recovered file holds no cache entry"
+        if ":" in cache_filename:
+            return "an alternate data stream, no cache entry"
+        if extracted_path.is_file() and extracted_path.stat().st_size == 0:
+            return "the file is empty"
+        return None
 
     @staticmethod
     def _inventory_notes(url: Optional[str], deleted: bool) -> Optional[str]:
@@ -644,7 +699,7 @@ class CacheIngestionHandler:
     ) -> Dict[str, Any]:
         """Build URL record for database insertion. ``deleted``: the file
         was recovered from a deleted file list row (#121)."""
-        parsed_url = urlparse(parse_result.url)
+        domain, scheme = domain_and_scheme(parse_result.url)
         meta = parse_result.metadata
 
         # Derive timestamps
@@ -666,8 +721,8 @@ class CacheIngestionHandler:
 
         return {
             "url": parse_result.url,
-            "domain": parsed_url.netloc or None,
-            "scheme": parsed_url.scheme or None,
+            "domain": domain,
+            "scheme": scheme,
             "discovered_by": f"cache_firefox:{self.extractor_version}:{run_id}",
             "first_seen_utc": first_seen,
             "last_seen_utc": last_seen,
@@ -696,7 +751,12 @@ class CacheIngestionHandler:
         Carve image from cache entry and insert into database.
 
         Returns:
-            True if image was successfully carved and inserted
+            True if image was successfully carved and inserted, False when the
+            body is no picture
+
+        Raises:
+            PartNotRead: The body is damaged, or the picture cannot be saved
+            BodyCutOff: The body is only the beginning of a compressed one
         """
         data = extracted_path.read_bytes()
 
@@ -707,6 +767,7 @@ class CacheIngestionHandler:
             content_type=parse_result.content_type,
             run_dir=run_dir,
             cache_filename=cache_filename,
+            content_length=parse_result.content_length,
         )
 
         if not carved_result:
@@ -911,6 +972,7 @@ class CacheIngestionHandler:
             Statistics dict with index/doomed/trash counts.
         """
         stats: Dict[str, Any] = {
+            "failed_files": 0,
             "index_entries_inserted": 0,
             "journal_entries": 0,
             "doomed_count": 0,
@@ -991,174 +1053,146 @@ class CacheIngestionHandler:
             ):
                 _hash_to_file_entry[source_name] = fe
 
-        # Process each index file
-        all_db_rows: List[Dict[str, Any]] = []
+        # Folder of an index -> its version: a journal does not name its own
+        versions: Dict[Tuple[Any, str], int] = {}
+        urls: Dict[str, Optional[str]] = {}
+        removed = metadata_only = 0
+        # Index files can be made so that many rows share one address. The
+        # first row is not counted: the entry file holds the text once. One
+        # limit for all, because every index can name the same entry.
+        copies = [resolve_stored_path(entry["extracted_path"], run_dir) for entry in index_files]
+        limit = TextLimit(sum(copy.stat().st_size for copy in copies if copy.is_file()))
 
-        for idx_entry in index_files:
-            idx_path = resolve_stored_path(idx_entry["extracted_path"], run_dir)
-            if not idx_path.exists():
-                LOGGER.warning("Index file missing: %s", idx_path)
-                callbacks.on_error("Cache index file missing", str(idx_path))
+        for file_entry in [*index_files, *journal_files]:
+            is_journal = file_entry.get("artifact_type") == "cache_journal"
+            source_path = file_entry.get("source_path") or file_entry["extracted_path"]
+            copy = resolve_stored_path(file_entry["extracted_path"], run_dir)
+            folder = (file_entry.get("partition_index"), source_path.rpartition("/")[0])
+            what = "cache journal" if is_journal else "cache index"
+            if copy.is_file() and copy.stat().st_size == 0:
+                callbacks.on_log(f"The {what} {source_path} is empty")
                 continue
 
-            index_result, parse_warnings = parse_cache_index(
-                idx_path, warning_collector=warning_collector,
-            )
-            if index_result is None:
-                LOGGER.warning(
-                    "Failed to parse index %s: %s",
-                    idx_path, "; ".join(parse_warnings),
-                )
-                callbacks.on_error(
-                    f"Could not read the cache index {idx_entry.get('source_path', idx_path.name)}",
-                    "; ".join(parse_warnings),
-                )
-                continue
-
-            callbacks.on_log(
-                f"Parsed cache index: {len(index_result.entries)} entries "
-                f"(v0x{index_result.version:X}, "
-                f"{'dirty' if index_result.is_dirty else 'clean'})"
-            )
-
-            source_path = idx_entry.get("source_path", str(idx_path))
-            profile_path = idx_entry.get("profile")
-            browser = _browser_of(idx_entry)
-            partition_index = idx_entry.get("partition_index", 0)
-
-            total_entries = len(index_result.entries)
-            for entry_idx, entry in enumerate(index_result.entries):
-                # --- Cancellation check (every 200 entries) ---
-                if entry_idx % 200 == 0:
-                    if callbacks.is_cancelled():
-                        callbacks.on_log(
-                            "Index processing cancelled by user"
+            unread = UnreadParts(f"Firefox {what}", source_path, copy)
+            index: Optional[CacheIndex] = None
+            try:
+                if is_journal:
+                    if folder not in versions:
+                        raise PartNotRead(
+                            "the format of its records is not known: its folder has no index that could be read"
                         )
-                        break
-                    if entry_idx > 0:
-                        callbacks.on_progress(
-                            entry_idx, total_entries,
-                            f"Correlating index entries ({entry_idx}/{total_entries})",
-                        )
-
-                file_source = entry_file_lookup.get(entry.hash)
-                # O(1) URL lookup via pre-built hash map
-                url = self._find_url_for_hash_fast(
-                    entry.hash, _hash_to_file_entry, run_dir,
-                )
-                all_db_rows.append({
-                    "run_id": run_id,
-                    "partition_index": partition_index,
-                    "source_path": source_path,
-                    "entry_hash": entry.hash,
-                    "frecency": entry.frecency,
-                    "origin_attrs_hash": entry.origin_attrs_hash,
-                    "on_start_time": entry.on_start_time,
-                    "on_stop_time": entry.on_stop_time,
-                    "content_type": entry.content_type,
-                    "content_type_name": entry.content_type_name,
-                    "file_size_kb": entry.file_size_kb,
-                    "raw_flags": entry.flags,
-                    "is_initialized": entry.is_initialized,
-                    "is_anonymous": entry.is_anonymous,
-                    "is_removed": entry.is_removed,
-                    "is_pinned": entry.is_pinned,
-                    "has_alt_data": entry.has_alt_data,
-                    "index_version": index_result.version,
-                    "index_timestamp": index_result.timestamp,
-                    "index_dirty": index_result.is_dirty,
-                    "has_entry_file": file_source is not None,
-                    "entry_source": file_source,
-                    "url": url,
-                    "browser": browser,
-                    "profile_path": profile_path,
-                })
-            else:
-                # Only emit completion if loop wasn't broken by cancel
-                if total_entries > 0:
-                    callbacks.on_progress(
-                        total_entries, total_entries,
-                        f"Index correlation complete ({total_entries} entries)",
+                    entries = parse_journal(
+                        copy, versions[folder], warning_collector=warning_collector, unread=unread
                     )
-
-        # Process journal files
-        for jnl_entry in journal_files:
-            jnl_path = resolve_stored_path(jnl_entry["extracted_path"], run_dir)
-            if not jnl_path.exists():
+                else:
+                    index = parse_cache_index(copy, warning_collector=warning_collector, unread=unread)
+                    versions[folder] = index.version
+                    entries = index.entries
+                unread.raise_if_nothing(entries)
+            except PartNotRead as error:
+                stats["failed_files"] += 1
+                message = f"Could not read the {what} {source_path} (copy {copy})"
+                LOGGER.error("%s: %s", message, error)
+                callbacks.on_error(message, str(error))
                 continue
-
-            journal_entries, jnl_warnings = parse_journal(
-                jnl_path, warning_collector=warning_collector,
-            )
-
-            if journal_entries:
+            if entries:
                 callbacks.on_log(
-                    f"Parsed cache journal: {len(journal_entries)} entries"
+                    f"Parsed {what}: {len(entries)} entries"
+                    + (f" (v0x{index.version:X}, {'dirty' if index.is_dirty else 'clean'})" if index else "")
                 )
-                source_path = jnl_entry.get("source_path", str(jnl_path))
-                profile_path = jnl_entry.get("profile")
-                browser = _browser_of(jnl_entry)
-                partition_index = jnl_entry.get("partition_index", 0)
+            if is_journal:
+                stats["journal_entries"] += len(entries)
 
-                total_jnl = len(journal_entries)
-                for jnl_idx, entry in enumerate(journal_entries):
-                    # --- Cancellation check (every 200 entries) ---
-                    if jnl_idx % 200 == 0 and callbacks.is_cancelled():
-                        callbacks.on_log(
-                            "Journal processing cancelled by user"
-                        )
-                        break
-
+            of_file = {
+                "run_id": run_id,
+                "partition_index": file_entry.get("partition_index", 0),
+                "source_path": source_path,
+                "browser": _browser_of(file_entry),
+                "profile_path": file_entry.get("profile"),
+                # A journal has no header
+                "index_version": index.version if index else None,
+                "index_timestamp": index.timestamp if index else None,
+                "index_dirty": index.is_dirty if index else None,
+            }
+            cancelled = False
+            for start in range(0, len(entries), _INDEX_ROWS):
+                cancelled = callbacks.is_cancelled()
+                if cancelled:
+                    break
+                rows = []
+                for entry in entries[start:start + _INDEX_ROWS]:
                     file_source = entry_file_lookup.get(entry.hash)
-                    all_db_rows.append({
-                        "run_id": run_id,
-                        "partition_index": partition_index,
-                        "source_path": source_path,
-                        "entry_hash": entry.hash,
-                        "frecency": entry.frecency,
-                        "origin_attrs_hash": entry.origin_attrs_hash,
-                        "on_start_time": entry.on_start_time,
-                        "on_stop_time": entry.on_stop_time,
-                        "content_type": entry.content_type,
-                        "content_type_name": entry.content_type_name,
-                        "file_size_kb": entry.file_size_kb,
-                        "raw_flags": entry.flags,
-                        "is_initialized": entry.is_initialized,
-                        "is_anonymous": entry.is_anonymous,
-                        "is_removed": entry.is_removed,
-                        "is_pinned": entry.is_pinned,
-                        "has_alt_data": entry.has_alt_data,
-                        "index_version": None,  # Journal has no header
-                        "index_timestamp": None,
-                        "index_dirty": None,
+                    url = None
+                    if not is_journal:
+                        # A file is read once, however often the index names it
+                        again = entry.hash in urls
+                        if not again:
+                            urls[entry.hash] = self._find_url_for_hash_fast(
+                                entry.hash, _hash_to_file_entry, run_dir, unread
+                            )
+                        url = urls[entry.hash]
+                        try:
+                            if again and url:
+                                limit.take_size(len(url))
+                        except ValueError as error:
+                            value_not_read(error, "addresses", unread)
+                            url = None
+                    rows.append({
+                        **of_file,
+                        **self._index_values(entry),
                         "has_entry_file": file_source is not None,
-                        "entry_source": "journal" if file_source is None else file_source,
-                        "url": None,
-                        "browser": browser,
-                        "profile_path": profile_path,
+                        "entry_source": file_source or ("journal" if is_journal else None),
+                        "url": url,
                     })
+                stats["index_entries_inserted"] += insert_firefox_cache_index_entries(
+                    evidence_conn, evidence_id, rows,
+                )
+                removed += sum(1 for row in rows if row["is_removed"])
+                metadata_only += sum(1 for row in rows if not row["has_entry_file"])
+                callbacks.on_progress(
+                    min(start + _INDEX_ROWS, len(entries)), len(entries), f"Storing the records of the {what}"
+                )
+            if unread:
+                stats["failed_files"] += 1
+                unread.report(callbacks, LOGGER)
+            if cancelled:
+                callbacks.on_log(f"Processing of the {what} cancelled by user")
+                return stats
 
-                stats["journal_entries"] += len(journal_entries)
-
-        # Batch insert all index records
-        if all_db_rows:
-            inserted = insert_firefox_cache_index_entries(
-                evidence_conn, evidence_id, all_db_rows,
-            )
-            stats["index_entries_inserted"] = inserted
+        if stats["index_entries_inserted"]:
             callbacks.on_log(
-                f"Inserted {inserted} cache index entries "
-                f"({sum(1 for r in all_db_rows if r['is_removed'])} removed, "
-                f"{sum(1 for r in all_db_rows if not r['has_entry_file'])} metadata-only)"
+                f"Inserted {stats['index_entries_inserted']} cache index entries "
+                f"({removed} removed, {metadata_only} metadata-only)"
             )
 
         return stats
+
+    @staticmethod
+    def _index_values(entry: CacheIndexEntry) -> Dict[str, Any]:
+        """The columns of an index row that come from its record."""
+        return {
+            "entry_hash": entry.hash,
+            "frecency": entry.frecency,
+            "origin_attrs_hash": entry.origin_attrs_hash,
+            "on_start_time": entry.on_start_time,
+            "on_stop_time": entry.on_stop_time,
+            "content_type": entry.content_type,
+            "content_type_name": entry.content_type_name,
+            "file_size_kb": entry.file_size_kb,
+            "raw_flags": entry.flags,
+            "is_initialized": entry.is_initialized,
+            "is_anonymous": entry.is_anonymous,
+            "is_removed": entry.is_removed,
+            "is_pinned": entry.is_pinned,
+            "has_alt_data": entry.has_alt_data,
+        }
 
     @staticmethod
     def _find_url_for_hash_fast(
         entry_hash: str,
         hash_to_file_entry: Dict[str, Dict[str, Any]],
         run_dir: Path,
+        unread_of_index: Optional[UnreadParts] = None,
     ) -> Optional[str]:
         """Look up the URL for a cache entry by hash (O(1) via pre-built map).
 
@@ -1171,6 +1205,9 @@ class CacheIngestionHandler:
             hash_to_file_entry: Pre-built mapping of uppercase hash →
                 manifest file entry dict.
             run_dir: Run directory containing extracted files.
+            unread_of_index: Counts a doomed or trash file that cannot be
+                read: nothing else is taken from it. One of the cache itself
+                is reported where it is ingested.
 
         Returns:
             URL string or ``None``.
@@ -1183,7 +1220,11 @@ class CacheIngestionHandler:
         if not extracted_path.exists():
             return None
         try:
-            result = parse_cache2_entry(extracted_path, fe)
-            return result.url
-        except Exception:
+            unread = UnreadParts("Firefox Cache", fe.get("source_path"), extracted_path)
+            return parse_cache2_entry(extracted_path, fe, unread).url
+        except Exception as error:
+            of_cache = fe.get("artifact_type", "cache_firefox") == "cache_firefox"
+            reported = of_cache or fe.get("deleted") or unread_of_index is None
+            if not reported and extracted_path.stat().st_size:
+                value_not_read(error, "addresses", unread_of_index)
             return None

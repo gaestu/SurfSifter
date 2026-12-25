@@ -21,6 +21,9 @@ Firefox cache2 layout:
 │ Metadata Offset (4 bytes, big-endian uint32)                │  ← LAST 4 bytes
 └─────────────────────────────────────────────────────────────┘
 
+Version 4 (Firefox 153) puts the version a second time before the offset. The
+highest bit of the offset says that body and metadata are encrypted.
+
 Reference:
 - https://www.forensicswiki.org/wiki/Mozilla_Cache2
 - https://firefox-source-docs.mozilla.org/netwerk/cache2/cache2.html
@@ -35,14 +38,16 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from core.logging import get_logger
+from extractors._shared.unread_parts import PartNotRead, UnreadParts, value_not_read
 
 LOGGER = get_logger("extractors.cache_firefox.parser")
 
 # Firefox cache2 constants
-CACHE2_VERSIONS = {1, 2, 3}  # Supported versions
+CACHE2_VERSIONS = {1, 2, 3, 4}  # Supported versions
+_VERSIONS_END = 100  # From here on no version, but other data read as one
 CACHE2_CHUNK_SIZE = 262144  # 256 KB chunks for hash array
 
 
@@ -56,24 +61,10 @@ class Cache2ParseResult:
     is_image: bool = False
     content_type: Optional[str] = None
     content_encoding: Optional[str] = None
+    content_length: Optional[int] = None
     response_code: Optional[int] = None
     body_offset: int = 0
     body_size: int = 0
-
-    def to_dict(self) -> Dict[str, Any]:
-        """Convert to dictionary for backward compatibility."""
-        return {
-            "url": self.url,
-            "cache_key": self.cache_key,
-            "metadata": self.metadata,
-            "elements": self.elements,
-            "is_image": self.is_image,
-            "content_type": self.content_type,
-            "content_encoding": self.content_encoding,
-            "response_code": self.response_code,
-            "body_offset": self.body_offset,
-            "body_size": self.body_size,
-        }
 
 
 @dataclass
@@ -102,157 +93,150 @@ class HttpMetadata:
         }
 
 
-def parse_cache2_entry(file_path: Path, file_entry: Optional[dict] = None) -> Cache2ParseResult:
+def parse_cache2_entry(
+    file_path: Path, file_entry: Optional[dict] = None, unread: Optional[UnreadParts] = None
+) -> Cache2ParseResult:
     """
     Parse Firefox cache2 entry file (metadata at END, big-endian).
 
     Args:
         file_path: Path to extracted cache entry file
         file_entry: Optional manifest entry dict (for context)
+        unread: Counts a value the entry is kept without. Without it one
+            raises ``PartNotRead``.
 
     Returns:
-        Cache2ParseResult with parsed data
+        Cache2ParseResult with parsed data. A key that is no http address (an
+        internal key of Firefox) gives one without ``url``.
+
+    Raises:
+        PartNotRead: The file is no cache entry, or a damaged one
     """
     try:
         data = file_path.read_bytes()
-        file_size = len(data)
+    except OSError as error:
+        raise PartNotRead(f"the copy could not be read: {error}") from error
+    file_size = len(data)
 
-        # Minimum size: at least 4 bytes for meta_offset
-        if file_size < 4:
-            LOGGER.warning("Cache2 entry too small: %s (%d bytes)", file_path, file_size)
-            return Cache2ParseResult()
+    # Minimum size: at least 4 bytes for meta_offset
+    if file_size < 4:
+        raise PartNotRead(f"the file is too small for a cache entry ({file_size} bytes)")
 
-        # 1. Read metadata offset from LAST 4 bytes (BIG ENDIAN)
-        meta_offset = struct.unpack(">I", data[-4:])[0]
+    # 1. Read metadata offset from LAST 4 bytes (BIG ENDIAN). 0: no body
+    version_word, meta_offset = struct.unpack(">II", data[-8:].rjust(8, b"\0"))
+    if version_word == 4 and meta_offset & 0x80000000:
+        raise PartNotRead("the entry is encrypted (Firefox 153 and later can encrypt its disk cache)")
+    if meta_offset != 0 and meta_offset >= file_size - 4:
+        raise PartNotRead(f"the offset of the metadata ({meta_offset}) is beyond the end of the file")
 
-        # Validate meta_offset
-        if meta_offset == 0:
-            # Empty body - metadata starts at 0
-            LOGGER.debug("Empty body in cache entry: %s", file_path)
-        elif meta_offset >= file_size - 4:
-            # meta_offset should point within file before the last 4 bytes
-            LOGGER.warning("Invalid meta_offset %d for file size %d: %s",
-                          meta_offset, file_size, file_path)
-            return Cache2ParseResult()
+    # 2. Body is from 0 to meta_offset
+    body_size = meta_offset
 
-        # 2. Body is from 0 to meta_offset
-        body_size = meta_offset
+    # 3. Calculate hash array size
+    hash_count = (meta_offset + CACHE2_CHUNK_SIZE - 1) // CACHE2_CHUNK_SIZE if meta_offset > 0 else 0
+    hashes_len = hash_count * 2
 
-        # 3. Calculate hash array size
-        hash_count = (meta_offset + CACHE2_CHUNK_SIZE - 1) // CACHE2_CHUNK_SIZE if meta_offset > 0 else 0
-        hashes_len = hash_count * 2
+    # 4. Calculate offsets for metadata components
+    checksum_offset = meta_offset
+    hashes_offset = checksum_offset + 4
+    header_offset = hashes_offset + hashes_len
 
-        # 4. Calculate offsets for metadata components
-        checksum_offset = meta_offset
-        hashes_offset = checksum_offset + 4
-        header_offset = hashes_offset + hashes_len
+    # Check if we have enough data for minimum header
+    if file_size < header_offset + 28 + 4:  # +4 for meta_offset at end
+        raise PartNotRead("the file is too small for the header of a cache entry")
 
-        # Check if we have enough data for minimum header
-        min_required = header_offset + 28  # 28-byte minimum header
-        if file_size < min_required + 4:  # +4 for meta_offset at end
-            LOGGER.warning("Not enough data for header in %s", file_path)
-            return Cache2ParseResult()
+    # 5. Parse header (BIG ENDIAN)
+    header_data = data[header_offset:header_offset + 32]
+    (
+        version,
+        fetch_count,
+        last_fetched,
+        last_modified,
+        frecency,
+        expiration,
+        key_size,
+    ) = struct.unpack(">7I", header_data[0:28])
 
-        # 5. Parse header (BIG ENDIAN)
-        header_data = data[header_offset:header_offset + 32]
-        if len(header_data) < 28:
-            LOGGER.warning("Incomplete header in %s", file_path)
-            return Cache2ParseResult()
+    # Version 1: 28-byte header (no flags)
+    # Version 2+: 32-byte header (with flags)
+    header_size = 28 if version == 1 else 32
 
-        try:
-            version = struct.unpack(">I", header_data[0:4])[0]
-        except struct.error:
-            LOGGER.warning("Failed to read version from %s", file_path)
-            return Cache2ParseResult()
+    # A later version is read like the last one that is known
+    if not 1 <= version < _VERSIONS_END:
+        raise PartNotRead(f"the version of the entry ({version}) is none of Firefox: its end is damaged")
+    if version not in CACHE2_VERSIONS:
+        LOGGER.debug("Unusual cache2 version %d in %s (continuing anyway)", version, file_path)
 
-        # Version 1: 28-byte header (no flags)
-        # Version 2+: 32-byte header (with flags)
-        header_size = 28 if version == 1 else 32
+    flags = 0
+    if version >= 2 and len(header_data) >= 32:
+        flags = struct.unpack(">I", header_data[28:32])[0]
 
-        if version not in CACHE2_VERSIONS:
-            LOGGER.debug("Unusual cache2 version %d in %s (continuing anyway)", version, file_path)
+    # 6. Extract key (URL)
+    key_offset = header_offset + header_size
 
-        try:
-            (
-                version,
-                fetch_count,
-                last_fetched,
-                last_modified,
-                frecency,
-                expiration,
-                key_size,
-            ) = struct.unpack(">7I", header_data[0:28])
-        except struct.error as e:
-            LOGGER.warning("Failed to parse cache2 header: %s: %s", file_path, e)
-            return Cache2ParseResult()
+    # Validate key_size
+    if key_size == 0:
+        raise PartNotRead("the entry has no key")
+    if key_offset + key_size > file_size - 4:
+        raise PartNotRead(f"the key ({key_size} bytes) goes beyond the end of the file")
 
-        flags = 0
-        if version >= 2 and len(header_data) >= 32:
-            flags = struct.unpack(">I", header_data[28:32])[0]
+    key_bytes = data[key_offset:key_offset + key_size]
+    if data[key_offset + key_size]:
+        raise PartNotRead(f"the key does not end after {key_size} bytes, where the header says")
+    if b'\x00' in key_bytes:
+        raise PartNotRead(f"the key ({key_size} bytes) has zeros in it")
+    cache_key = key_bytes.decode('utf-8', errors='replace')
 
-        # 6. Extract key (URL)
-        key_offset = header_offset + header_size
+    # Extract URL from cache key
+    url = extract_url_from_key(cache_key)
 
-        # Validate key_size
-        if key_size == 0:
-            LOGGER.debug("Zero key_size in %s", file_path)
-            return Cache2ParseResult()
-
-        if key_offset + key_size > file_size - 4:
-            LOGGER.warning("key_size %d exceeds file bounds in %s", key_size, file_path)
-            return Cache2ParseResult()
-
-        key_bytes = data[key_offset:key_offset + key_size]
-        cache_key = key_bytes.rstrip(b'\x00').decode('utf-8', errors='replace')
-
-        # Extract URL from cache key
-        url = extract_url_from_key(cache_key)
-
-        # 7. Parse elements (key\0value\0 pairs)
-        elements_offset = key_offset + key_size + 1  # +1 for null terminator
-        elements_end = file_size - 4  # Before the meta_offset field
-        elements = parse_elements(data[elements_offset:elements_end])
-
-        # 8. Extract HTTP metadata from elements
-        http_meta = extract_http_metadata(elements)
-
-        # Determine if image based on content type or URL extension
-        is_image = _is_image_content(http_meta.content_type, url)
-
-        # Convert timestamps to ISO format
-        metadata = {
-            "version": version,
-            "fetch_count": fetch_count,
-            "frecency": frecency,
-            "flags": flags,
-        }
-
-        if last_fetched > 0 and last_fetched < 2000000000:  # Reasonable Unix timestamp
-            metadata["last_fetched"] = datetime.fromtimestamp(last_fetched, tz=timezone.utc).isoformat()
-            metadata["last_fetched_unix"] = last_fetched
-        if last_modified > 0 and last_modified < 2000000000:
-            metadata["last_modified"] = datetime.fromtimestamp(last_modified, tz=timezone.utc).isoformat()
-            metadata["last_modified_unix"] = last_modified
-        if expiration > 0 and expiration != 0xFFFFFFFF and expiration < 2000000000:
-            metadata["expiration"] = datetime.fromtimestamp(expiration, tz=timezone.utc).isoformat()
-            metadata["expiration_unix"] = expiration
-
-        return Cache2ParseResult(
-            url=url,
-            cache_key=cache_key,
-            metadata=metadata,
-            elements=elements,
-            is_image=is_image,
-            content_type=http_meta.content_type,
-            content_encoding=http_meta.content_encoding,
-            response_code=http_meta.response_code,
-            body_offset=0,
-            body_size=body_size,
+    # 7. Parse elements (key\0value\0 pairs)
+    elements_offset = key_offset + key_size + 1  # +1 for null terminator
+    # Before the meta_offset field, and since version 4 the version before it
+    elements_end = file_size - (8 if version >= 4 else 4)
+    elements, rest = _read_elements(data[elements_offset:elements_end])
+    if rest:
+        value_not_read(
+            PartNotRead(f"its last {rest} byte(s) are no name with a value"), "metadata", unread, "cache entry"
         )
 
-    except Exception as e:
-        LOGGER.error("Failed to parse cache2 entry %s: %s", file_path, e, exc_info=True)
-        return Cache2ParseResult()
+    # 8. Extract HTTP metadata from elements
+    http_meta = extract_http_metadata(elements, unread)
+
+    # Determine if image based on content type or URL extension
+    is_image = _is_image_content(http_meta.content_type, url)
+
+    # Convert timestamps to ISO format
+    metadata = {
+        "version": version,
+        "fetch_count": fetch_count,
+        "frecency": frecency,
+        "flags": flags,
+    }
+
+    if last_fetched > 0 and last_fetched < 2000000000:  # Reasonable Unix timestamp
+        metadata["last_fetched"] = datetime.fromtimestamp(last_fetched, tz=timezone.utc).isoformat()
+        metadata["last_fetched_unix"] = last_fetched
+    if last_modified > 0 and last_modified < 2000000000:
+        metadata["last_modified"] = datetime.fromtimestamp(last_modified, tz=timezone.utc).isoformat()
+        metadata["last_modified_unix"] = last_modified
+    if expiration > 0 and expiration != 0xFFFFFFFF and expiration < 2000000000:
+        metadata["expiration"] = datetime.fromtimestamp(expiration, tz=timezone.utc).isoformat()
+        metadata["expiration_unix"] = expiration
+
+    return Cache2ParseResult(
+        url=url,
+        cache_key=cache_key,
+        metadata=metadata,
+        elements=elements,
+        is_image=is_image,
+        content_type=http_meta.content_type,
+        content_encoding=http_meta.content_encoding,
+        content_length=http_meta.content_length,
+        response_code=http_meta.response_code,
+        body_offset=0,
+        body_size=body_size,
+    )
 
 
 def read_key_sha1(file_path: Path) -> Optional[str]:
@@ -326,18 +310,23 @@ def parse_elements(data: bytes) -> Dict[str, str]:
     Returns:
         Dict mapping element keys to values (text keys only)
     """
-    elements = {}
-    if not data:
-        return elements
+    return _read_elements(data)[0]
+
+
+def _read_elements(data: bytes) -> Tuple[Dict[str, str], int]:
+    """The elements, and how many bytes after them are none. Firefox writes
+    nothing after the last one."""
+    elements: Dict[str, str] = {}
 
     # Binary keys to skip (contain non-text data)
     binary_keys = {"security-info", "alt-data", "alt-data-info"}
 
-    i = 0
+    i = rest = 0
     while i < len(data):
         # Find key (null-terminated)
         null_pos = data.find(b'\x00', i)
         if null_pos == -1 or null_pos == i:
+            rest = len(data) - i
             break
 
         key = data[i:null_pos].decode('utf-8', errors='replace')
@@ -346,8 +335,9 @@ def parse_elements(data: bytes) -> Dict[str, str]:
         # Find value (null-terminated)
         null_pos = data.find(b'\x00', i)
         if null_pos == -1:
-            # Last value may not have trailing null
+            # Its end is missing: what is there is kept, and counted
             value_bytes = data[i:]
+            rest = len(value_bytes)
             i = len(data)
         else:
             value_bytes = data[i:null_pos]
@@ -365,15 +355,17 @@ def parse_elements(data: bytes) -> Dict[str, str]:
             # Skip values that can't be decoded
             pass
 
-    return elements
+    return elements, rest
 
 
-def extract_http_metadata(elements: Dict[str, str]) -> HttpMetadata:
+def extract_http_metadata(elements: Dict[str, str], unread: Optional[UnreadParts] = None) -> HttpMetadata:
     """
     Parse response-head element for HTTP metadata.
 
     Args:
         elements: Parsed elements dict
+        unread: Counts a status code that cannot be read. Without it one
+            raises ``PartNotRead``.
 
     Returns:
         HttpMetadata with parsed values
@@ -392,11 +384,18 @@ def extract_http_metadata(elements: Dict[str, str]) -> HttpMetadata:
     if lines:
         status_line = lines[0]
         parts = status_line.split()
-        if len(parts) >= 2:
-            try:
-                result.response_code = int(parts[1])
-            except ValueError:
-                pass
+        if len(parts) < 2:
+            value_not_read(
+                PartNotRead(f"the status line is {status_line[:50]!r}"), "response head", unread, "cache entry"
+            )
+        else:
+            code = parts[1]
+            if code.isascii() and code.isdigit() and len(code) <= 3:
+                result.response_code = int(code)
+            else:
+                value_not_read(
+                    PartNotRead(f"the status code is {code[:50]!r}"), "response head", unread, "cache entry"
+                )
 
     # Parse headers
     for line in lines[1:]:
@@ -419,13 +418,7 @@ def extract_http_metadata(elements: Dict[str, str]) -> HttpMetadata:
         elif header_name == "cache-control":
             result.cache_control = header_value
         elif header_name == "date":
-            # Parse HTTP date format (e.g., "Thu, 01 Jan 2026 12:00:00 GMT")
-            try:
-                dt = parsedate_to_datetime(header_value)
-                result.date = dt.isoformat()
-            except (ValueError, TypeError):
-                # Fallback: store raw value
-                result.date = header_value
+            result.date = _http_date(header_value)
         elif header_name == "age":
             # Age is cache age in seconds
             try:
@@ -433,15 +426,19 @@ def extract_http_metadata(elements: Dict[str, str]) -> HttpMetadata:
             except ValueError:
                 pass
         elif header_name == "last-modified":
-            # Parse HTTP date format
-            try:
-                dt = parsedate_to_datetime(header_value)
-                result.last_modified = dt.isoformat()
-            except (ValueError, TypeError):
-                # Fallback: store raw value
-                result.last_modified = header_value
+            result.last_modified = _http_date(header_value)
 
     return result
+
+
+def _http_date(value: str) -> str:
+    """An HTTP date ("Thu, 01 Jan 2026 12:00:00 GMT") in ISO format; the text
+    as it is when it is none."""
+    try:
+        return parsedate_to_datetime(value).isoformat()
+    except (ValueError, TypeError, OverflowError):
+        # OverflowError: a year or a time zone with 20 digits
+        return value
 
 
 def extract_url_from_key(key_str: str) -> Optional[str]:
@@ -472,7 +469,7 @@ def extract_url_from_key(key_str: str) -> Optional[str]:
             if idx != -1:
                 url_part = key_str[idx + len(marker):]
                 # Clean up: take until first whitespace or null
-                url = re.split(r'[\s\x00]', url_part)[0]
+                url = re.split(r'[\s\x00]', url_part, maxsplit=1)[0]
                 if url.startswith(('http://', 'https://')):
                     return url
 
@@ -482,14 +479,14 @@ def extract_url_from_key(key_str: str) -> Optional[str]:
         # Remove any leading digits and comma (e.g., "0,")
         if url_part and url_part[0].isdigit() and ',' in url_part:
             url_part = url_part.split(',', 1)[1] if ',' in url_part else url_part
-        url = re.split(r'[\s\x00]', url_part)[0]
+        url = re.split(r'[\s\x00]', url_part, maxsplit=1)[0]
         if url.startswith(('http://', 'https://')):
             return url
 
     # Strategy 3: Handle ":" prefix without slash
     if key_str.startswith(':') and not key_str.startswith(':/'):
         url_part = key_str[1:]
-        url = re.split(r'[\s\x00]', url_part)[0]
+        url = re.split(r'[\s\x00]', url_part, maxsplit=1)[0]
         if url.startswith(('http://', 'https://')):
             return url
 
@@ -500,7 +497,7 @@ def extract_url_from_key(key_str: str) -> Optional[str]:
 
     # Strategy 5: If key looks like a URL directly
     if key_str.startswith(('http://', 'https://')):
-        url = re.split(r'[\s\x00]', key_str)[0]
+        url = re.split(r'[\s\x00]', key_str, maxsplit=1)[0]
         return url
 
     LOGGER.debug("Could not extract URL from key: %s", key_str[:100] if len(key_str) > 100 else key_str)
@@ -530,9 +527,3 @@ def _is_image_content(content_type: Optional[str], url: Optional[str]) -> bool:
             return True
 
     return False
-
-
-# Backward compatibility: dict-based API
-def empty_parse_result() -> dict:
-    """Return empty parse result dict (for backward compatibility)."""
-    return Cache2ParseResult().to_dict()

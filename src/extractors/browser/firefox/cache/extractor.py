@@ -60,7 +60,6 @@ from .._patterns import get_all_browsers
 from .._profile_search import load_profiles
 
 # New modular imports
-from .parser import parse_cache2_entry, Cache2ParseResult
 from .manifest import ManifestWriter, create_extraction_summary, load_manifest
 from .strategies import (
     CHUNK_SIZE,
@@ -968,14 +967,6 @@ class CacheFirefoxExtractor(BaseExtractor):
     # Backward Compatibility Methods (for tests that call these directly)
     # -------------------------------------------------------------------------
 
-    def _parse_cache2_entry(self, file_path, file_entry=None):
-        """Parse cache2 entry file (backward compatibility wrapper)."""
-        result = parse_cache2_entry(
-            file_path if isinstance(file_path, Path) else Path(file_path),
-            file_entry
-        )
-        return result.to_dict()
-
     def _extract_url_from_key(self, key_str):
         """Extract URL from cache key (backward compatibility wrapper)."""
         from .parser import extract_url_from_key as _extract_url
@@ -995,30 +986,3 @@ class CacheFirefoxExtractor(BaseExtractor):
 
 # Backward compatibility alias
 FirefoxCacheExtractor = CacheFirefoxExtractor
-
-
-# Backward compatibility: expose parser functions as module-level
-# These were previously methods on the extractor class
-def _parse_cache2_entry_compat(file_path, file_entry=None):
-    """Backward compatibility wrapper for parse_cache2_entry."""
-    result = parse_cache2_entry(file_path if isinstance(file_path, Path) else Path(file_path), file_entry)
-    return result.to_dict()
-
-
-def _extract_url_from_key_compat(key_str):
-    """Backward compatibility wrapper for extract_url_from_key."""
-    from .parser import extract_url_from_key
-    return extract_url_from_key(key_str)
-
-
-def _parse_elements_compat(data):
-    """Backward compatibility wrapper for parse_elements."""
-    from .parser import parse_elements
-    return parse_elements(data)
-
-
-def _extract_http_metadata_compat(elements):
-    """Backward compatibility wrapper for extract_http_metadata."""
-    from .parser import extract_http_metadata
-    result = extract_http_metadata(elements)
-    return result.to_dict()

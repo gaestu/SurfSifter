@@ -24,7 +24,8 @@ from typing import Dict, Set
 # - Version 1: Firefox 32-38 (28-byte header, no flags)
 # - Version 2: Firefox 39-89 (32-byte header with flags)
 # - Version 3: Firefox 90+ (32-byte header, zstd compression support)
-KNOWN_CACHE2_VERSIONS: Set[int] = {1, 2, 3}
+# - Version 4: Firefox 153+ (the header is that of version 3; can be encrypted)
+KNOWN_CACHE2_VERSIONS: Set[int] = {1, 2, 3, 4}
 
 # Cache2 chunk size for hash array calculation (256 KB)
 CACHE2_CHUNK_SIZE = 262144

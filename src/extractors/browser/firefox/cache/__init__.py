@@ -66,8 +66,9 @@ from ._index import (
     CacheIndexEntry,
     INDEX_VERSION_9,
     INDEX_VERSION_A,
+    INDEX_VERSION_C,
+    INDEX_VERSION_D,
     KNOWN_VERSIONS,
-    RECORD_SIZE,
     CONTENT_TYPES,
     FLAG_INITIALIZED,
     FLAG_ANONYMOUS,
@@ -75,12 +76,6 @@ from ._index import (
     FLAG_PINNED,
     FLAG_HAS_ALT_DATA,
     FLAG_FILE_SIZE_MASK,
-)
-
-# Doomed/trash recovery
-from ._recovery import (
-    discover_all_cache_entries,
-    correlate_index_with_files,
 )
 
 # Image carving (existing module)

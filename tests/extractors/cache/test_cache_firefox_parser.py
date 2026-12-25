@@ -6,11 +6,21 @@ with big-endian byte order.
 """
 
 import struct
+from dataclasses import asdict
+
 import pytest
 from pathlib import Path
 from datetime import datetime, timezone
 from io import BytesIO
 from unittest.mock import MagicMock, patch
+
+from extractors._shared.unread_parts import PartNotRead
+
+
+def parsed_entry(path: Path) -> dict:
+    from extractors.browser.firefox.cache.parser import parse_cache2_entry
+
+    return asdict(parse_cache2_entry(path))
 
 
 def create_cache2_entry(
@@ -123,9 +133,6 @@ class TestCache2Parser:
 
     def test_parse_valid_entry_version_3(self, tmp_path):
         """Test parsing a valid version 3 cache2 entry."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
-
-        extractor = CacheFirefoxExtractor()
 
         # Create test entry
         entry_data = create_cache2_entry(
@@ -143,7 +150,7 @@ class TestCache2Parser:
         entry_path = tmp_path / "ABCDEF123456"
         entry_path.write_bytes(entry_data)
 
-        result = extractor._parse_cache2_entry(entry_path, {"source_path": str(entry_path)})
+        result = parsed_entry(entry_path)
 
         assert result["url"] == "https://example.com/test.jpg"
         assert result["cache_key"] == "https://example.com/test.jpg"
@@ -160,10 +167,6 @@ class TestCache2Parser:
 
     def test_parse_valid_entry_version_1(self, tmp_path):
         """Test parsing older version 1 format (28-byte header, no flags)."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
-
-        extractor = CacheFirefoxExtractor()
-
         entry_data = create_cache2_entry(
             url="http://old.example.com/page.html",
             body=b"old cached content",
@@ -173,17 +176,13 @@ class TestCache2Parser:
         entry_path = tmp_path / "OLD123"
         entry_path.write_bytes(entry_data)
 
-        result = extractor._parse_cache2_entry(entry_path, {})
+        result = parsed_entry(entry_path)
 
         assert result["url"] == "http://old.example.com/page.html"
         assert result["metadata"]["version"] == 1
 
     def test_parse_empty_body(self, tmp_path):
         """Test parsing entry with empty body (meta_offset = 0)."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
-
-        extractor = CacheFirefoxExtractor()
-
         entry_data = create_cache2_entry(
             url="https://example.com/empty.txt",
             body=b"",  # Empty body
@@ -192,30 +191,22 @@ class TestCache2Parser:
         entry_path = tmp_path / "EMPTY123"
         entry_path.write_bytes(entry_data)
 
-        result = extractor._parse_cache2_entry(entry_path, {})
+        result = parsed_entry(entry_path)
 
         assert result["url"] == "https://example.com/empty.txt"
         assert result["body_size"] == 0
 
     def test_parse_corrupted_too_small(self, tmp_path):
-        """Test graceful handling of file too small to be valid."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
-
-        extractor = CacheFirefoxExtractor()
+        """A file too small to be an entry is one that cannot be read."""
 
         entry_path = tmp_path / "TINY"
         entry_path.write_bytes(b"ab")  # Too small
 
-        result = extractor._parse_cache2_entry(entry_path, {})
-
-        assert result["url"] is None
-        assert result["cache_key"] is None
+        with pytest.raises(PartNotRead, match="too small"):
+            parsed_entry(entry_path)
 
     def test_parse_corrupted_invalid_meta_offset(self, tmp_path):
         """Test handling of invalid meta_offset pointing beyond file."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
-
-        extractor = CacheFirefoxExtractor()
 
         # Create file with meta_offset pointing past end
         body = b"small body"
@@ -227,9 +218,8 @@ class TestCache2Parser:
         entry_path = tmp_path / "INVALID"
         entry_path.write_bytes(entry_data)
 
-        result = extractor._parse_cache2_entry(entry_path, {})
-
-        assert result["url"] is None
+        with pytest.raises(PartNotRead, match="99999999"):
+            parsed_entry(entry_path)
 
 
 class TestUrlExtraction:
@@ -641,14 +631,13 @@ class TestImageCarver:
         assert extracted == original
 
     def test_extract_body_invalid_gzip(self):
-        """Test graceful handling of invalid gzip data."""
+        """A body that is no gzip data is not taken for the picture."""
         from extractors.browser.firefox.cache.image_carver import extract_body
 
-        not_gzip = b"This is not gzip data"
+        not_gzip = b"\0\x01This is not gzip data"
 
-        # Should return raw data on decompression failure
-        extracted = extract_body(not_gzip, len(not_gzip), "gzip")
-        assert extracted == not_gzip
+        with pytest.raises(PartNotRead, match="could not be decompressed"):
+            extract_body(not_gzip, len(not_gzip), "gzip")
 
     def test_compute_hashes(self):
         """Test MD5 and SHA-256 hash computation."""
@@ -695,9 +684,6 @@ class TestIngestionIntegration:
 
     def test_url_record_format(self, tmp_path):
         """Test that URL records match expected schema format."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
-
-        extractor = CacheFirefoxExtractor()
 
         # Create a test cache entry
         entry_data = create_cache2_entry(
@@ -711,7 +697,7 @@ class TestIngestionIntegration:
         entry_path = tmp_path / "TEST123"
         entry_path.write_bytes(entry_data)
 
-        result = extractor._parse_cache2_entry(entry_path, {"cache_filename": "TEST123"})
+        result = parsed_entry(entry_path)
 
         # Verify all expected fields are present
         assert result["url"] is not None
@@ -722,9 +708,6 @@ class TestIngestionIntegration:
 
     def test_url_record_has_cache_metadata(self, tmp_path):
         """Test that URL records include cache metadata for tags."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
-
-        extractor = CacheFirefoxExtractor()
 
         # Create entry with specific metadata
         entry_data = create_cache2_entry(
@@ -739,7 +722,7 @@ class TestIngestionIntegration:
         entry_path = tmp_path / "META_TEST"
         entry_path.write_bytes(entry_data)
 
-        result = extractor._parse_cache2_entry(entry_path, {"cache_filename": "META_TEST"})
+        result = parsed_entry(entry_path)
 
         # Verify metadata needed for tags
         assert result["metadata"]["fetch_count"] == 42
@@ -801,9 +784,6 @@ class TestTimestampHandling:
         Verifies fix for bug where first_seen_utc/last_seen_utc were incorrectly
         set to extraction timestamp instead of cache last_fetched/last_modified.
         """
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
-
-        extractor = CacheFirefoxExtractor()
 
         # Create entry with specific timestamps (Nov 2023)
         last_fetched_unix = 1700000000  # Nov 14, 2023
@@ -819,7 +799,7 @@ class TestTimestampHandling:
         entry_path = tmp_path / "TIMESTAMP_TEST"
         entry_path.write_bytes(entry_data)
 
-        result = extractor._parse_cache2_entry(entry_path, {"cache_filename": "TIMESTAMP_TEST"})
+        result = parsed_entry(entry_path)
 
         # Verify timestamps are extracted from cache metadata
         meta = result["metadata"]
@@ -837,9 +817,6 @@ class TestTimestampHandling:
         Verifies fix for bug where extraction timestamp was used as fallback.
         NULL is more forensically accurate than incorrect extraction time.
         """
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
-
-        extractor = CacheFirefoxExtractor()
 
         # Create entry with zero timestamps (invalid/missing)
         entry_data = create_cache2_entry(
@@ -852,7 +829,7 @@ class TestTimestampHandling:
         entry_path = tmp_path / "NO_TIMESTAMP_TEST"
         entry_path.write_bytes(entry_data)
 
-        result = extractor._parse_cache2_entry(entry_path, {"cache_filename": "NO_TIMESTAMP_TEST"})
+        result = parsed_entry(entry_path)
 
         # Verify timestamps are NOT present (were 0, so filtered out)
         meta = result["metadata"]
@@ -928,14 +905,12 @@ class TestCache2Fixtures:
 
     def test_parse_valid_jpeg_v2(self, cache2_fixtures_dir):
         """Test parsing valid JPEG cache2 entry (version 2)."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
 
         entry_path = cache2_fixtures_dir / "valid_jpeg_v2.cache2"
         if not entry_path.exists():
             pytest.skip("Fixture not generated")
 
-        extractor = CacheFirefoxExtractor()
-        result = extractor._parse_cache2_entry(entry_path, {"cache_filename": "JPEG_TEST"})
+        result = parsed_entry(entry_path)
 
         assert result["url"] == "http://example.com/image.jpg"
         assert result["is_image"] is True
@@ -945,14 +920,12 @@ class TestCache2Fixtures:
 
     def test_parse_valid_png_v2(self, cache2_fixtures_dir):
         """Test parsing valid PNG cache2 entry with origin attributes."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
 
         entry_path = cache2_fixtures_dir / "valid_png_v2.cache2"
         if not entry_path.exists():
             pytest.skip("Fixture not generated")
 
-        extractor = CacheFirefoxExtractor()
-        result = extractor._parse_cache2_entry(entry_path, {"cache_filename": "PNG_TEST"})
+        result = parsed_entry(entry_path)
 
         # URL extracted from origin attributes format
         assert result["url"] == "https://example.com/logo.png"
@@ -961,14 +934,12 @@ class TestCache2Fixtures:
 
     def test_parse_gzip_compressed(self, cache2_fixtures_dir):
         """Test parsing cache2 entry with gzip-compressed body."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
 
         entry_path = cache2_fixtures_dir / "valid_gzip_v2.cache2"
         if not entry_path.exists():
             pytest.skip("Fixture not generated")
 
-        extractor = CacheFirefoxExtractor()
-        result = extractor._parse_cache2_entry(entry_path, {"cache_filename": "GZIP_TEST"})
+        result = parsed_entry(entry_path)
 
         assert result["url"] == "http://example.com/data.txt"
         assert result["content_encoding"] == "gzip"
@@ -977,43 +948,32 @@ class TestCache2Fixtures:
 
     def test_parse_invalid_small(self, cache2_fixtures_dir):
         """Test graceful handling of too-small files."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
 
         entry_path = cache2_fixtures_dir / "invalid_small.cache2"
         if not entry_path.exists():
             pytest.skip("Fixture not generated")
 
-        extractor = CacheFirefoxExtractor()
-        result = extractor._parse_cache2_entry(entry_path, {"cache_filename": "SMALL_TEST"})
-
-        # Should return empty result, not crash
-        assert result["url"] is None
-        assert result["cache_key"] is None
+        with pytest.raises(PartNotRead):
+            parsed_entry(entry_path)
 
     def test_parse_invalid_offset(self, cache2_fixtures_dir):
         """Test graceful handling of invalid metadata offset."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
 
         entry_path = cache2_fixtures_dir / "invalid_offset.cache2"
         if not entry_path.exists():
             pytest.skip("Fixture not generated")
 
-        extractor = CacheFirefoxExtractor()
-        result = extractor._parse_cache2_entry(entry_path, {"cache_filename": "BAD_OFFSET"})
-
-        # Should return empty result for invalid offset
-        assert result["url"] is None
+        with pytest.raises(PartNotRead):
+            parsed_entry(entry_path)
 
     def test_parse_empty_body(self, cache2_fixtures_dir):
         """Test parsing entry with empty body (meta_offset = 0)."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
 
         entry_path = cache2_fixtures_dir / "empty_body.cache2"
         if not entry_path.exists():
             pytest.skip("Fixture not generated")
 
-        extractor = CacheFirefoxExtractor()
-        result = extractor._parse_cache2_entry(entry_path, {"cache_filename": "EMPTY_BODY"})
+        result = parsed_entry(entry_path)
 
         # Empty body should still have valid metadata
         assert result["body_size"] == 0
@@ -1021,14 +981,12 @@ class TestCache2Fixtures:
 
     def test_parse_version_1(self, cache2_fixtures_dir):
         """Test parsing version 1 cache2 entry (28-byte header, no flags)."""
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
 
         entry_path = cache2_fixtures_dir / "valid_jpeg_v1.cache2"
         if not entry_path.exists():
             pytest.skip("Fixture not generated")
 
-        extractor = CacheFirefoxExtractor()
-        result = extractor._parse_cache2_entry(entry_path, {"cache_filename": "V1_TEST"})
+        result = parsed_entry(entry_path)
 
         assert result["url"] == "http://example.com/old_image.jpg"
         assert result["metadata"]["version"] == 1
@@ -1043,15 +1001,13 @@ class TestImageCarverWithFixtures:
         from extractors.browser.firefox.cache.image_carver import (
             extract_body, detect_image_type, save_carved_image
         )
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
 
         entry_path = cache2_fixtures_dir / "valid_jpeg_v2.cache2"
         if not entry_path.exists():
             pytest.skip("Fixture not generated")
 
         # Parse entry to get body info
-        extractor = CacheFirefoxExtractor()
-        parsed = extractor._parse_cache2_entry(entry_path, {"cache_filename": "CARVE_TEST"})
+        parsed = parsed_entry(entry_path)
 
         # Read body
         data = entry_path.read_bytes()
@@ -1083,15 +1039,13 @@ class TestImageCarverWithFixtures:
     def test_decompress_gzip_fixture(self, cache2_fixtures_dir):
         """Test decompressing gzip body from fixture."""
         from extractors.browser.firefox.cache.image_carver import extract_body
-        from extractors.browser.firefox.cache import CacheFirefoxExtractor
 
         entry_path = cache2_fixtures_dir / "valid_gzip_v2.cache2"
         if not entry_path.exists():
             pytest.skip("Fixture not generated")
 
         # Parse entry to get body info
-        extractor = CacheFirefoxExtractor()
-        parsed = extractor._parse_cache2_entry(entry_path, {"cache_filename": "GZIP_DECOMP"})
+        parsed = parsed_entry(entry_path)
 
         # Read and decompress body
         data = entry_path.read_bytes()

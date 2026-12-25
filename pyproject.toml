@@ -36,7 +36,7 @@ regipy = "^5.2.0"
 tldextract = "^5.1.0"
 
 # Decompression support for Chromium simple cache
-brotli = "^1.1.0"
+brotli = "^1.2.0"
 zstandard = "^0.23.0"
 lz4 = "^4.4.5"
 
@@ -83,7 +83,7 @@ types-PyYAML = "^6.0.12.12"
 types-requests = "^2.31.0.10"
 pytest-xdist = "^3.8.0"
 pyinstaller = "^6.16.0"
-brotli = "^1.1.0"
+brotli = "^1.2.0"
 cyclonedx-bom = "^4.1.6"
 pip-audit = "^2.9.0"
 pip-licenses = "^5.0.0"
