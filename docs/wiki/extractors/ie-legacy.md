@@ -41,7 +41,7 @@ Source: `src/extractors/browser/ie_legacy/`
 - Ingestion (transform + store): Parses containers with "cookie" in name; FILETIME to ISO; flags to secure/httponly; inserts cookies with empty value and note "webcache_metadata:url_reference_only".
 - Outputs: Cookies table rows only; no files emitted.
 - Special behavior: Cookie name derived from URL (Cookie:user@domain/path) for uniqueness.
-- Notes: Requires ESE parsing library; actual cookie values come from IEINetCookiesExtractor.
+- Notes: Requires ESE parsing library; actual cookie values come from IEINetCookiesExtractor, for systems before Windows 10 version 1709 (see there).
 
 ### IEDownloadsExtractor
 - Purpose: Ingest download history from WebCache iedownload container.
@@ -60,19 +60,22 @@ Source: `src/extractors/browser/ie_legacy/`
 - Notes: Requires ESE parsing library; does not extract cached file content.
 
 ### IEDOMStorageExtractor
-- Purpose: Extract and ingest DOM Storage from IE WebCache DOMStore and Edge Legacy DOMStore files.
-- Extraction (source): Edge Legacy DOMStore files via ie_legacy/_patterns ("dom_storage"); copied per partition/user into ie_dom_storage output.
-- Ingestion (transform + store): Parses extracted Edge DOMStore (XML or key=value) into local_storage; also parses WebCache DOMStore containers from ie_webcache manifest when ESE available.
+- Purpose: Extract and ingest DOM Storage from IE WebCache DOMStore and from the DOMStore files of IE and Edge Legacy.
+- Extraction (source): DOMStore files via ie_legacy/_patterns ("dom_storage"); copied per partition/user into ie_dom_storage output.
+- Ingestion (transform + store): Parses extracted DOMStore files (XML or key=value) into local_storage; also parses WebCache DOMStore containers from ie_webcache manifest when ESE available.
 - Outputs: Copied DOMStore files, manifest.json, extracted_files audit; local_storage rows.
-- Special behavior: Skips WebCache DOMStore when ESE missing; WebCache values decoded from Data bytes or hex fallback.
+- Special behavior: Skips WebCache DOMStore when ESE missing; WebCache values decoded from Data bytes or hex fallback. The address of a WebCache entry has the form `DOMStore:http://host/`: it is stored as the key, and `http://host` as the origin. The entries of a DOMStore file do not name their website, so they have no origin. The browser is that of the path of the file or database (Internet Explorer, also of a system profile or in `Windows.old`, or Legacy Edge).
+- Before #273, the origin of every WebCache entry was `domstore://`, and the browser was always `ie` for a WebCache entry and `edge_legacy` for an entry of a DOMStore file. A case ingested before gets the right values when the results of IE DOM Storage are ingested again.
 - Notes: Depends on IEWebCacheExtractor output for IE DOMStore; ESE optional.
 
 ### IEINetCookiesExtractor
 - Purpose: Extract and ingest file-based cookies (.cookie/.txt) outside WebCache.
 - Extraction (source): INetCookies/Cookies patterns from ie_legacy/_patterns ("inetcookies"), including Low integrity paths; copied per partition/user with hashes.
-- Ingestion (transform + store): Parses .cookie (Windows format) and .txt (Netscape) cookies; FILETIME/Unix timestamps to ISO; inserts cookies with values.
+- Ingestion (transform + store): Parses `.cookie` and `.txt` files in the layout of Internet Explorer, nine lines per cookie: name, value, host and path, flags, expiry (two lines), creation (two lines), `*`. Stores name, value, domain, path, expiry, creation time, Secure and HttpOnly. A `.txt` file without such a cookie is read as a Netscape cookie file (tab-separated), which has no creation time and no HttpOnly.
 - Outputs: Copied cookie files, manifest.json, extracted_files audit; cookies rows.
-- Special behavior: Flags low-integrity via path and stores note; decoding attempts utf-8/utf-16/latin-1.
+- Special behavior: Flags low-integrity via path and stores note. A cookie that is cut off after its host is stored with what is there; its missing times and flags are empty, and so is a path that is cut off. SameSite is empty: the files do not have it. The Cookies table still shows an empty Secure or HttpOnly flag as "No", an empty SameSite value as "unset" and an empty expiry as "Session". In the nine-line layout, a part whose third line is no host and path (host, then a slash) is no cookie.
+- Windows 10 since version 1709: cookies are no longer stored in files. The folder holds only `deprecated.cookie` with a sentence that says so, which gives no row. The cookies are in tables `CookieEntryEx_…` of `WebCacheV01.dat`, which SurfSifter does not read yet (#274).
+- Before #273, the lines were read in the wrong order: the expiry was missing or wrong, Secure and HttpOnly said nothing about the cookie, the creation time was not stored, SameSite was `None` for every cookie, and `.txt` files of Windows Vista and 7 gave no cookie. A case ingested before gets the right values when the results of IE INetCookies are ingested again (**Ingest Results**); the ingestion reads the copies in the output folder.
 - Notes: Complements WebCache cookie metadata; no external tools required.
 
 ### IEFavoritesExtractor

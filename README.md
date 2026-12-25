@@ -139,7 +139,7 @@ surfsifter
 - Cookies (WebCache metadata + file-based INetCookies with low-integrity tracking)
 - Favorites (.url files with folder hierarchy)
 - Typed URLs (registry NTUSER.DAT extraction)
-- DOM Storage (WebCache DOMStore containers + Edge Legacy DOMStore files)
+- DOM Storage (WebCache DOMStore containers + DOMStore files of IE and Edge Legacy)
 - Tab recovery (IE Recovery .dat files, Edge session data)
 - Legacy Edge container.dat (UWP ESE databases for history/cookies/storage)
 - Reading list (Edge reading list as bookmarks)

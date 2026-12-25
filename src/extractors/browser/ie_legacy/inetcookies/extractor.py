@@ -9,8 +9,10 @@ While WebCache contains cookie metadata, these files contain the actual
 cookie content including values.
 
 Cookie File Formats:
-- .cookie (Windows 10+): Binary/text hybrid format
-- .txt (Windows 7/8): Plain text cookie format
+- .cookie and .txt: text with nine lines per cookie (``_parse_ie_format``)
+- .txt: also the tab-separated Netscape format
+- Since Windows 10 1709 the folder holds one file only, deprecated.cookie,
+  with a sentence that says that cookies are no longer stored in files
 
 Locations:
 - Windows 10+: Users/*/AppData/Local/Microsoft/Windows/INetCookies/
@@ -30,7 +32,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
@@ -75,6 +78,22 @@ from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.ie_legacy.inetcookies")
 
+# Bits of the flags line, INTERNET_COOKIE_* of wininet.h (0x2 is a session
+# cookie)
+_FLAG_SECURE = 0x1
+_FLAG_HTTPONLY = 0x2000
+
+# Lines of one cookie, the last one is "*"
+_COOKIE_LINES = 9
+# Third line of a cookie: host and path, always with a slash. Only the path
+# can hold spaces (~~local~~/C:\some folder\)
+_HOST_PATH = re.compile(r"[^\s/#\x00-\x1f\x7f]+/[^\x00-\x1f\x7f]*")
+# Fourth line of a cookie that is not whole: a number, also one that is cut
+# off, or nothing; zeros can be the rest of a damaged file
+_FLAGS_OR_END = re.compile(r"[0-9]*\x00*|\*")
+
+_FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
+
 
 class IEINetCookiesExtractor(BaseExtractor):
     """
@@ -93,6 +112,11 @@ class IEINetCookiesExtractor(BaseExtractor):
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
     ingestion_tables = ("cookies", "browser_cache_inventory")
+    # Earlier versions read these from the wrong lines, and gave every cookie
+    # the SameSite value "None", which the files do not have (#273)
+    ingestion_not_compared = {
+        "cookies": ("expires_utc", "creation_utc", "is_secure", "is_httponly", "samesite")
+    }
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -521,22 +545,10 @@ class IEINetCookiesExtractor(BaseExtractor):
         is_low_integrity = file_entry.get("is_low_integrity", False)
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
 
-        content = file_path.read_bytes()
-
-        # Try to decode as text
-        try:
-            text = content.decode("utf-8")
-        except UnicodeDecodeError:
-            try:
-                text = content.decode("utf-16-le")
-            except UnicodeDecodeError:
-                text = content.decode("latin-1", errors="replace")
-
-        # Parse based on format
-        if file_path.suffix.lower() == ".cookie":
-            cookies = self._parse_cookie_format(text, file_entry)
-        else:
-            cookies = self._parse_txt_format(text, file_entry)
+        text = self._decode(file_path.read_bytes())
+        cookies = self._parse_ie_format(text)
+        if not cookies and file_path.suffix.lower() == ".txt":
+            cookies = self._parse_netscape_format(text)
 
         # Insert cookies
         inserted = 0
@@ -548,14 +560,13 @@ class IEINetCookiesExtractor(BaseExtractor):
                 profile=user,
                 domain=cookie.get("domain", ""),
                 name=cookie.get("name", ""),
-                path=cookie.get("path", "/"),
+                path=cookie.get("path"),
                 value=cookie.get("value", ""),
                 creation_utc=cookie.get("creation_utc"),
                 last_access_utc=cookie.get("last_access_utc"),
                 expires_utc=cookie.get("expires_utc"),
-                is_secure=cookie.get("is_secure", False),
-                is_httponly=cookie.get("is_httponly", False),
-                samesite="None",
+                is_secure=cookie.get("is_secure"),
+                is_httponly=cookie.get("is_httponly"),
                 source_path=source_path,
                 discovered_by=discovered_by,
                 run_id=run_id,
@@ -566,81 +577,127 @@ class IEINetCookiesExtractor(BaseExtractor):
 
         return inserted
 
-    def _parse_cookie_format(self, text: str, file_entry: Dict) -> List[Dict]:
-        """
-        Parse Windows .cookie format.
+    @staticmethod
+    def _decode(content: bytes) -> str:
+        """The text of a cookie file, which is not UTF-16 as a rule. Zero
+        bytes alone do not make it that: the end of a damaged file can be
+        zeros (#273)."""
+        if content.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return content.decode("utf-16", errors="replace")
+        if content[1:2] == content[3:4] == b"\x00" and content[0] and content[2]:
+            return content.decode("utf-16-le", errors="replace")
+        try:
+            return content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return content.decode("latin-1")
 
-        Format (newline-separated):
-        - Line 1: Cookie name
-        - Line 2: Cookie value
-        - Line 3: Domain/path (e.g., example.com/)
-        - Line 4-7: Expiry info (FILETIME low, high, etc.)
-        - Line 8: Flags (* delimiter)
-
-        Multiple cookies separated by * on its own line.
+    def _parse_ie_format(self, text: str) -> List[Dict]:
         """
+        Parse the cookie files of Internet Explorer and legacy Edge.
+
+        Nine lines per cookie:
+        1. name
+        2. value
+        3. host and path (example.com/)
+        4. flags
+        5. 6. expiry, FILETIME, low and high part
+        7. 8. creation, FILETIME, low and high part
+        9. *
+
+        A part without a host and path in its third line is no cookie, nor is
+        one of another length whose fourth line is no number. Of a cookie
+        that ends early, what is missing is None; the last line of a file
+        that has no line end is taken for one that is cut off.
+        """
+        lines = [line.removesuffix("\r") for line in text.split("\n")]
         cookies = []
-
-        # Split by cookie delimiter
-        parts = text.split("\n*\n")
-
-        for part in parts:
-            lines = part.strip().split("\n")
-            if len(lines) < 3:
+        start = 0
+        while start < len(lines):
+            begin = start = self._start_of_cookie(lines, start)
+            complete = self._is_complete(lines, start)
+            if complete:
+                end = start + _COOKIE_LINES - 1
+            else:
+                # Name and value can be "*" too: the end is looked for after them
+                end = next(
+                    (i for i in range(start + 3, len(lines)) if lines[i] == "*"), len(lines)
+                )
+            part = lines[start:end]
+            start = end + 1
+            if not complete and not self._is_cookie(lines, begin):
                 continue
 
-            name = lines[0].strip() if len(lines) > 0 else ""
-            value = lines[1].strip() if len(lines) > 1 else ""
-            domain_path = lines[2].strip() if len(lines) > 2 else ""
-
-            # Parse domain and path
-            if "/" in domain_path:
-                domain, path = domain_path.split("/", 1)
-                path = "/" + path
-            else:
-                domain = domain_path
-                path = "/"
-
-            # Parse expiry (FILETIME format in lines 4-5)
-            expires_utc = None
-            if len(lines) >= 5:
-                try:
-                    low = int(lines[3].strip())
-                    high = int(lines[4].strip())
-                    if high > 0:  # Non-zero means has expiry
-                        filetime = (high << 32) | low
-                        # Convert FILETIME to datetime
-                        from .._timestamps import filetime_to_iso
-                        expires_utc = filetime_to_iso(filetime)
-                except (ValueError, IndexError):
-                    pass
-
-            # Parse flags
-            flags = 0
-            if len(lines) >= 8:
-                try:
-                    flags = int(lines[7].strip())
-                except (ValueError, IndexError):
-                    pass
-
-            is_secure = bool(flags & 0x01)
-            is_httponly = bool(flags & 0x02)
-
+            cut_off = end == len(lines)
+            lines_after_host = part[3:-1] if cut_off else part[3:]
+            numbers = [self._number(line) for line in lines_after_host[:5]]
+            flags, *times = numbers + [None] * (5 - len(numbers))
+            domain, _, path = part[2].partition("/")
             cookies.append({
-                "name": name,
-                "value": value,
+                "name": part[0],
+                "value": part[1],
                 "domain": domain,
-                "path": path,
-                "expires_utc": expires_utc,
-                "is_secure": is_secure,
-                "is_httponly": is_httponly,
+                "path": None if cut_off and len(part) == 3 else f"/{path}",
+                "expires_utc": self._filetime(*times[:2]),
+                "creation_utc": self._filetime(*times[2:]),
+                "is_secure": None if flags is None else bool(flags & _FLAG_SECURE),
+                "is_httponly": None if flags is None else bool(flags & _FLAG_HTTPONLY),
             })
 
         return cookies
 
-    def _parse_txt_format(self, text: str, file_entry: Dict) -> List[Dict]:
+    @staticmethod
+    def _is_complete(lines: List[str], start: int) -> bool:
+        """Whether the nine lines of a cookie begin at ``start``."""
+        part = lines[start:start + _COOKIE_LINES]
+        return (
+            len(part) == _COOKIE_LINES and part[-1] == "*" and "*" not in part[3:-1]
+            and _HOST_PATH.fullmatch(part[2]) is not None
+        )
+
+    @staticmethod
+    def _is_cookie(lines: List[str], start: int) -> bool:
+        """Whether a cookie that is not whole can begin at ``start``."""
+        return (
+            start + 2 < len(lines) and _HOST_PATH.fullmatch(lines[start + 2]) is not None
+            and (start + 3 == len(lines) or _FLAGS_OR_END.fullmatch(lines[start + 3]) is not None)
+        )
+
+    def _start_of_cookie(self, lines: List[str], start: int) -> int:
+        """``start``, or a line after it when empty lines come before the
+        cookie. The first line of a cookie without a name is empty too."""
+        if lines[start]:
+            return start
+        first_text = next((i for i in range(start, len(lines)) if lines[i]), start)
+        candidates = (start, max(start, first_text - 1), first_text)
+        for fits in (self._is_complete, self._is_cookie):
+            for candidate in candidates:
+                if fits(lines, candidate):
+                    return candidate
+        return start
+
+    @staticmethod
+    def _number(line: str) -> Optional[int]:
+        """An unsigned number of 32 bits, or None."""
+        if not re.fullmatch(r"[0-9]{1,10}", line):
+            return None
+        number = int(line)
+        return number if number <= 0xFFFFFFFF else None
+
+    @staticmethod
+    def _filetime(low: Optional[int], high: Optional[int]) -> Optional[str]:
+        """A time as ISO 8601 text. Cookies often have an expiry far in the
+        future (the year 9999), which ``filetime_to_iso`` does not convert."""
+        if low is None or high is None or not (low or high):
+            return None
+        try:
+            time = _FILETIME_EPOCH + timedelta(microseconds=((high << 32) | low) // 10)
+        except OverflowError:
+            return None
+        return time.isoformat()
+
+    def _parse_netscape_format(self, text: str) -> List[Dict]:
         """
-        Parse legacy .txt cookie format (Netscape format).
+        Parse a cookie file in the Netscape format.
 
         Format (tab-separated):
         domain\tflag\tpath\tsecure\texpiration\tname\tvalue
@@ -670,7 +727,7 @@ class IEINetCookiesExtractor(BaseExtractor):
                 exp_ts = int(expiration)
                 if exp_ts > 0:
                     expires_utc = datetime.fromtimestamp(exp_ts, tz=timezone.utc).isoformat()
-            except (ValueError, OSError):
+            except (ValueError, OSError, OverflowError):
                 pass
 
             cookies.append({
@@ -680,7 +737,7 @@ class IEINetCookiesExtractor(BaseExtractor):
                 "path": path,
                 "expires_utc": expires_utc,
                 "is_secure": is_secure,
-                "is_httponly": False,  # Not in Netscape format
+                "is_httponly": None,  # Not in Netscape format
             })
 
         return cookies

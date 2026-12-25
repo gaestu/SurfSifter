@@ -3,11 +3,11 @@ IE/Legacy Edge DOM Storage Extractor.
 
 Extracts DOM Storage (localStorage/sessionStorage) data from:
 1. WebCache database DOMStore containers (IE)
-2. File-based DOMStore in Legacy Edge UWP paths
+2. DOMStore files of Internet Explorer and of Legacy Edge (UWP paths)
 
 DOM Storage Format:
 - IE stores DOM Storage in WebCache ESE database containers named "DOMStore*"
-- Legacy Edge stores in XML files at User/Default/DOMStore/
+- The DOMStore files are XML; those of Legacy Edge are in User/Default/DOMStore/
 
 Forensic Value:
 - Contains persistent website data that survives cache clears
@@ -76,6 +76,25 @@ from ...._shared.run_id import run_id_for
 
 LOGGER = get_logger("extractors.browser.ie_legacy.dom_storage")
 
+# Before the address of the website in the DOMStore containers of a WebCache
+_DOMSTORE_PREFIX = "domstore:"
+
+
+def _origin(url: Any) -> str:
+    """The origin of an entry of a DOMStore container
+    (``DOMStore:https://example.com/``). An address without a host is
+    returned as it is. The database says which type the column has, so the
+    address can be bytes or a number."""
+    if not isinstance(url, str):
+        url = url.decode("utf-8", errors="replace") if isinstance(url, bytes) else str(url)
+    if url.lower().startswith(_DOMSTORE_PREFIX):
+        url = url[len(_DOMSTORE_PREFIX):]
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return url
+    return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else url
+
 
 class IEDOMStorageExtractor(BaseExtractor):
     """
@@ -83,13 +102,17 @@ class IEDOMStorageExtractor(BaseExtractor):
 
     This extractor handles two sources:
     1. WebCache DOMStore containers (IE) - via IEWebCacheExtractor output
-    2. Edge Legacy DOMStore files (XML format)
+    2. DOMStore files (XML format)
 
     Output goes to local_storage table (shared with Chromium/Firefox).
     """
 
     # Tables the ingestion writes; its earlier rows there are replaced (#155)
     ingestion_tables = ("local_storage", "browser_cache_inventory", "extraction_warnings")
+    # Earlier versions stored the origin "domstore://" for every WebCache entry,
+    # and the browser by the kind of file ("ie", "edge_legacy"), not by its
+    # path (#273)
+    ingestion_not_compared = {"local_storage": ("origin", "browser")}
 
     @property
     def metadata(self) -> ExtractorMetadata:
@@ -142,10 +165,10 @@ class IEDOMStorageExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks
     ) -> bool:
         """
-        Extract DOM Storage files from Edge Legacy paths.
+        Extract the DOMStore files of Internet Explorer and Edge Legacy.
 
         Note: IE DOM Storage is in WebCache, processed via IEWebCacheExtractor.
-        This extractor discovers Edge Legacy DOMStore files.
+        This extractor discovers DOMStore files.
         """
         callbacks.on_step("Initializing DOM Storage extraction")
 
@@ -177,11 +200,11 @@ class IEDOMStorageExtractor(BaseExtractor):
             "notes": [],
         }
 
-        # Get both IE and Edge Legacy DOMStore patterns
+        # Get the DOMStore patterns of IE and Edge Legacy
         patterns = get_all_patterns("dom_storage")
         if not patterns:
-            manifest_data["notes"].append("No Edge Legacy DOMStore patterns")
-            callbacks.on_log("No Edge Legacy DOMStore patterns defined", "warning")
+            manifest_data["notes"].append("No DOMStore patterns")
+            callbacks.on_log("No DOMStore patterns defined", "warning")
 
         callbacks.on_step(f"Searching {len(patterns)} DOM Storage patterns")
 
@@ -225,8 +248,8 @@ class IEDOMStorageExtractor(BaseExtractor):
         ]
 
         if not discovered_files:
-            manifest_data["notes"].append("No Edge Legacy DOMStore files found")
-            callbacks.on_log("No Edge Legacy DOMStore files found", "info")
+            manifest_data["notes"].append("No DOMStore files found")
+            callbacks.on_log("No DOMStore files found", "info")
             # This is OK - IE uses WebCache instead
             if collector:
                 collector.finish_run(evidence_id, self.metadata.name, status="no_artifacts")
@@ -357,7 +380,7 @@ class IEDOMStorageExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks
     ) -> Dict[str, int]:
         """
-        Parse DOM Storage from Edge Legacy files AND WebCache database.
+        Parse DOM Storage from DOMStore files AND WebCache database.
         """
         callbacks.on_step("Reading manifest")
         manifest_path = output_dir / "manifest.json"
@@ -395,10 +418,10 @@ class IEDOMStorageExtractor(BaseExtractor):
         total_entries = 0
         failed_files = 0
 
-        # Process Edge Legacy files
+        # Process DOMStore files
         files = manifest_data.get("files", [])
         if files:
-            callbacks.on_progress(0, len(files), "Parsing Edge Legacy DOMStore files")
+            callbacks.on_progress(0, len(files), "Parsing DOMStore files")
 
             for i, file_entry in enumerate(files):
                 if callbacks.is_cancelled():
@@ -524,11 +547,12 @@ class IEDOMStorageExtractor(BaseExtractor):
         callbacks: ExtractorCallbacks,
     ) -> int:
         """
-        Parse Edge Legacy DOMStore XML file.
+        Parse DOMStore XML file of Internet Explorer or Edge Legacy.
 
-        Edge Legacy stores DOM data in XML format.
+        They store the entries in XML.
         """
         user = file_entry.get("user", "unknown")
+        browser = file_entry.get("browser", "edge_legacy")
         source_path = file_entry.get("logical_path", "")
         partition_index = file_entry.get("partition_index", 0)
         discovered_by = f"{self.metadata.name}:{self.metadata.version}:{run_id}"
@@ -551,7 +575,7 @@ class IEDOMStorageExtractor(BaseExtractor):
             for item in root.iter():
                 # Try attributes first (alternative XML formats)
                 key = item.get("key") or item.get("name")
-                # Fall back to child elements (Edge Legacy DOMStore format)
+                # Fall back to child elements (DOMStore format)
                 if not key:
                     key_elem = next(
                         (e for tag in ("Key", "key", "Name", "name")
@@ -588,7 +612,7 @@ class IEDOMStorageExtractor(BaseExtractor):
                     insert_local_storage(
                         evidence_conn,
                         evidence_id=evidence_id,
-                        browser="edge_legacy",
+                        browser=browser,
                         profile=user,
                         origin=origin,
                         key=key,
@@ -603,7 +627,7 @@ class IEDOMStorageExtractor(BaseExtractor):
         except ET.ParseError:
             # Not XML - try key-value parsing
             entries = self._parse_keyvalue_format(
-                text, user, source_path, discovered_by,
+                text, browser, user, source_path, discovered_by,
                 run_id, evidence_id, evidence_conn, partition_index
             )
 
@@ -612,6 +636,7 @@ class IEDOMStorageExtractor(BaseExtractor):
     def _parse_keyvalue_format(
         self,
         text: str,
+        browser: str,
         user: str,
         source_path: str,
         discovered_by: str,
@@ -633,7 +658,7 @@ class IEDOMStorageExtractor(BaseExtractor):
                     insert_local_storage(
                         evidence_conn,
                         evidence_id=evidence_id,
-                        browser="edge_legacy",
+                        browser=browser,
                         profile=user,
                         origin="",
                         key=key,
@@ -735,6 +760,7 @@ class IEDOMStorageExtractor(BaseExtractor):
                             continue
 
                         user = file_entry.get("user", "unknown")
+                        browser = file_entry.get("browser", "ie")
                         source_path = file_entry.get("logical_path", "")
                         partition_index = file_entry.get("partition_index", 0)
 
@@ -754,12 +780,7 @@ class IEDOMStorageExtractor(BaseExtractor):
                                 if not url:
                                     continue
 
-                                # Extract origin from URL
-                                try:
-                                    parsed = urlparse(url)
-                                    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme else url
-                                except Exception:
-                                    origin = url
+                                origin = _origin(url)
 
                                 # Extract key and value
                                 key = record.get("Key") or url
@@ -779,7 +800,7 @@ class IEDOMStorageExtractor(BaseExtractor):
                                 insert_local_storage(
                                     conn,
                                     evidence_id=evidence_id,
-                                    browser="ie",
+                                    browser=browser,
                                     profile=user,
                                     origin=origin,
                                     key=key,
